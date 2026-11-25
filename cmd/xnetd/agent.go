@@ -16,13 +16,11 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-func run(ctx context.Context) (err error) {
-	fmt.Println("XNet v0.1")
-
-	var conf subnet.Config
-	if err := parseArg(&conf); err != nil {
+func run(ctx context.Context, opts options) (err error) {
+	if err := opts.validateAndDefault(); err != nil {
 		return err
 	}
+	conf := opts.config
 
 	var configured bool
 	var installed []string
@@ -31,7 +29,7 @@ func run(ctx context.Context) (err error) {
 			err = nil
 		}
 		if configured {
-			err = errors.Join(err, removeFile(*argSubnetFile), datapath.Clean())
+			err = errors.Join(err, removeFile(opts.subnetFile), datapath.Clean())
 		}
 		for _, path := range installed {
 			err = errors.Join(err, removeFile(path))
@@ -52,7 +50,7 @@ func run(ctx context.Context) (err error) {
 			return err
 		}
 		// The old subnet file must not advertise a device we are about to rebuild.
-		if err := removeFile(*argSubnetFile); err != nil {
+		if err := removeFile(opts.subnetFile); err != nil {
 			return err
 		}
 		if err := datapath.UpdateXNetDev(conf, nodeAddr, serviceNet); err != nil {
@@ -60,8 +58,8 @@ func run(ctx context.Context) (err error) {
 		}
 		firstApply := !configured
 		configured = true
-		if err := subnet.WriteConf(*argSubnetFile, conf); err != nil {
-			return fmt.Errorf("publish subnet file %q: %w", *argSubnetFile, err)
+		if err := subnet.WriteConf(opts.subnetFile, conf); err != nil {
+			return fmt.Errorf("publish subnet file %q: %w", opts.subnetFile, err)
 		}
 		if firstApply {
 			installed, err = installFiles()
@@ -70,21 +68,20 @@ func run(ctx context.Context) (err error) {
 			}
 		}
 		fmt.Printf("Published %s: podCIDR=%s serviceCIDR=%s nodeCIDR=%s %s/%s mode=%s\n",
-			*argSubnetFile, conf.PodCIDR, conf.ServiceCIDR, conf.NodeCIDR,
+			opts.subnetFile, conf.PodCIDR, conf.ServiceCIDR, conf.NodeCIDR,
 			conf.Master.Type, conf.Master.Master, conf.Master.Mode)
 		return nil
 	}
 
-	if *argPodCIDR != "" {
-		conf.PodCIDR, conf.ServiceCIDR = *argPodCIDR, *argServiceCIDR
-		if err := apply(*argNodeCIDR); err != nil {
+	if conf.PodCIDR != "" {
+		if err := apply(opts.requestedNodeCIDR); err != nil {
 			return err
 		}
 		<-ctx.Done()
 		return nil
 	}
 
-	client, err := kube.GetClientSet(*argKubeconfig)
+	client, err := kube.GetClientSet(opts.kubeconfig)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,16 +24,16 @@ func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			oldFlags, oldArgs := flag.CommandLine, os.Args
-			t.Cleanup(func() { flag.CommandLine, os.Args = oldFlags, oldArgs })
-			flag.CommandLine = flag.NewFlagSet("xnetd", flag.PanicOnError)
 			// Linux cannot have an interface with this name, so the test cannot mutate it.
-			os.Args = []string{"xnetd", "-stick-cni-master=" + strings.Repeat("x", 256),
+			opts, err := parseOptions([]string{"-stick-cni-master=" + strings.Repeat("x", 256),
 				"-subnet-file=" + path, "-node-cidr=172.24.7.0/24",
-				"-pod-cidr=" + tt.pod, "-service-cidr=" + tt.service}
+				"-pod-cidr=" + tt.pod, "-service-cidr=" + tt.service})
+			if err != nil {
+				t.Fatal(err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := run(ctx); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			if err := run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("run error = %v, want %q", err, tt.wantErr)
 			}
 			data, err := os.ReadFile(path)
