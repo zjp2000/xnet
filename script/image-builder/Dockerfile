@@ -6,8 +6,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY build.sh ./
-COPY cni-plugins/ cni-plugins/
-COPY xnetd/ xnetd/
+COPY cmd/ cmd/
+COPY internal/ internal/
 RUN CGO_ENABLED=0 bash build.sh -mod=readonly -trimpath -ldflags="-s -w"
 
 FROM debian:bookworm-slim

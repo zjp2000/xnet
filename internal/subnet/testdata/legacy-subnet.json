@@ -1,0 +1,1 @@
+{"podCIDR":"172.24.0.0/21","serviceCIDR":"172.23.0.0/24","nodeCIDR":"172.24.7.0/24","Master":{"Type":"ipvlan","Master":"eth0","Mode":"l2"},"DefaultNeighMac":"00:11:11:22:22:33"}

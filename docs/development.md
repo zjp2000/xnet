@@ -5,9 +5,10 @@
 ## 构建与部署示例
 
 ```bash
-make                         # 生成 bin/xnet 和 bin/xnetd
-CNI_COMMAND=VERSION ./bin/xnet
+make build                   # 生成 bin/xnet 和 bin/xnetd
+make smoke                   # 构建并运行 CNI VERSION，无需 root
 make test                    # 检查 macvlan / ipvlan 的 host-local 委托配置
+make check-scripts           # 只检查 Shell 和 JSON 配置语法，需要 jq
 ```
 
 如需在测试集群验证 DaemonSet，从仓库根目录直接构建镜像，无需先在宿主机编译：
@@ -23,6 +24,19 @@ make image                        # 构建 xnet:dev
 - 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
 
 首版的 `CHECK` 不检查网络状态；上游行为中，`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。回滚、清理、重启恢复和真实连通性均未验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
+
+## 单机 CNI 测试脚本
+
+[`script/test/`](../script/test/) 同步自 [Glue @ `afb7491`](https://github.com/understanding-k8s-network-system/glue/tree/afb7491e311cc7d03697dc4c6d67f1889392ba12/script/test)，用来在不启动 Agent 的情况下手动验证 CNI。**仅在可回滚的 Linux 测试机运行**。先执行 `make build`，准备 `jq`、`iproute2` 和 `/opt/cni/bin/` 下的 `ipvlan`、`host-local`，再按实际父接口和测试网段修改 [`subnet-example.json`](../script/test/subnet-example.json)。
+
+```bash
+sudo ./script/test/priv-net-run.sh ip addr
+sudo ./script/test/docker-run.sh busybox ip addr  # 需要本机 Docker，前台运行
+```
+
+脚本默认只执行 `basic-test.conf`，从仓库 `bin/` 和 `/opt/cni/bin/` 查找插件。可用 `CNI_PATH` 指定其他绝对路径，或用 `NETCONFPATH` 显式指定独立的测试配置目录（读取其中所有 `.conf`，不要指向集群配置）。`ipvlan-ext.conf` 是上游参考，不会默认执行；XNet 不提供 `ipvlan-ext` 二进制。
+
+`cleanup.sh` 只清除 `test-xnet` 的委托缓存和 IPAM 分配记录。仅在测试容器与网络命名空间都已清理后使用，避免释放仍在使用的地址。
 
 ## 开发前提
 
@@ -49,11 +63,11 @@ make image                        # 构建 xnet:dev
 
 ```bash
 gofmt -w ./path/to/changed.go
-make check build
+make check smoke
 git diff --check
 ```
 
-将 `./path/to/changed.go` 替换为本次修改的 Go 文件路径。需要 root 或内核资源的测试应单独标记，避免普通单元测试隐式修改宿主机。
+将 `./path/to/changed.go` 替换为本次修改的 Go 文件路径。`make check` 需要 `jq`，但不会执行网络测试脚本。需要 root 或内核资源的测试应单独标记，避免普通单元测试隐式修改宿主机。
 
 ## CNI 手工验收清单
 

@@ -16,8 +16,8 @@ XNet 是一个面向 Kubernetes 的 CNI 网络插件项目，目标是通过 Lin
 
 XNet 首版沿用 Glue 的组件划分：
 
-- [**CNI 插件 `xnet`**](cni-plugins/xnet/)：读取节点子网配置，将 `ADD` / `DEL` 委托给标准 `macvlan` 或 `ipvlan` 插件，由 `host-local` 分配地址。`CHECK` 沿用上游空实现。
-- [**节点 Agent `xnetd`**](xnetd/)：从显式参数或 kubeadm 配置取 CIDR，准备宿主机接口和规则，并写出 `/run/xnet/subnet.json`。提供 DaemonSet 示例。
+- [**CNI 插件 `xnet`**](cmd/xnet/)：读取节点子网配置，将 `ADD` / `DEL` 委托给标准 `macvlan` 或 `ipvlan` 插件，由 `host-local` 分配地址。`CHECK` 沿用上游空实现。
+- [**节点 Agent `xnetd`**](cmd/xnetd/)：从显式参数或 kubeadm 配置取 CIDR，准备宿主机接口和规则，并写出 `/run/xnet/subnet.json`。提供 DaemonSet 示例。
 
 首版保留 Glue 的 IPv4 数据面。host-gw 路由和 NetworkPolicy 是后续规划，未在本版实现。
 
@@ -37,12 +37,12 @@ XNet 首版沿用 Glue 的组件划分：
 在装有 Go 和 Make 的 Linux 上运行：
 
 ```bash
-make
-make check
-CNI_COMMAND=VERSION ./bin/xnet
+make         # 构建 bin/xnet 和 bin/xnetd
+make check   # Go 测试、vet、Shell 和 JSON 配置语法检查（需要 jq）
+make smoke   # 构建并运行 CNI VERSION，无需 root
 ```
 
-`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建 `xnet:dev`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
+未安装 `jq` 时可单独运行 `make test vet`。`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建 `xnet:dev`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
 
 ## 代码来源
 

@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/containernetworking/plugins/plugins/ipam/host-local/backend/allocator"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func TestDelegateIPAM(t *testing.T) {
@@ -19,12 +21,12 @@ func TestDelegateIPAM(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			subnet := XNetSubnetConf{
+			network := subnet.Config{
 				PodCIDR: "172.24.0.0/21", NodeCIDR: tt.nodeCIDR, ServiceCIDR: "172.23.0.0/24",
 			}
-			subnet.Master.Type = tt.device
-			subnet.Master.Master = "eth0"
-			if _, err := genDelegateInfo(conf, &subnet); err != nil {
+			network.Master.Type = tt.device
+			network.Master.Master = "eth0"
+			if _, err := genDelegateInfo(conf, &network); err != nil {
 				t.Fatal(err)
 			}
 			data, err := json.Marshal(conf.Delegate)

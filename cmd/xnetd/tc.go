@@ -5,11 +5,13 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"net"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func addClsact(link netlink.Link) error {
@@ -97,7 +99,7 @@ tc qdisc add dev eth0 clsact
 tc filter add dev eth0 egress proto ip u32 match ip dst 172.23.0.0/24 action tunnel_key unset pipe action mirred ingress redirect dev xnet
 tc filter show dev eth0 parent ffff:fff3
 */
-func UpdateIpvlanTcConfig(conf XNetSubnetConf) error {
+func UpdateIpvlanTcConfig(conf subnet.Config) error {
 	fmt.Printf("UpdateIpvlanTcConfig: check clsact for master card %v\n", conf.Master.Master)
 
 	link, _ := netlink.LinkByName(conf.Master.Master)

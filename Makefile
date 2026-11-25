@@ -2,7 +2,8 @@ GO ?= go
 IMAGE ?= xnet:dev
 export GO
 
-.PHONY: build test vet check image clean help
+.DEFAULT_GOAL := build
+.PHONY: build test vet check-scripts check smoke image clean help
 
 build:
 	./build.sh
@@ -13,7 +14,23 @@ test:
 vet:
 	"$(GO)" vet ./...
 
-check: test vet
+check-scripts:
+	@set -e; for script in build.sh script/test/*.sh; do \
+		case "$$script" in \
+			*/cleanup.sh) sh -n "$$script" ;; \
+			*) bash -n "$$script" ;; \
+		esac; \
+	done
+	@for config in script/test/*.conf script/test/*.json; do \
+		jq -es 'length == 1 and (.[0] | type == "object")' "$$config" >/dev/null || { \
+			printf 'JSON 配置检查失败：%s\n' "$$config" >&2; exit 1; \
+		}; \
+	done
+
+check: test vet check-scripts
+
+smoke: build
+	CNI_COMMAND=VERSION ./bin/xnet
 
 image:
 	docker build -f script/image-builder/Dockerfile -t "$(IMAGE)" .
@@ -26,6 +43,8 @@ help:
 		'make / make build     构建 bin/xnet 和 bin/xnetd' \
 		'make test             运行 Go 测试' \
 		'make vet              运行 Go 静态检查' \
-		'make check            运行 test 和 vet' \
+		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
+		'make check            运行 test、vet 和 check-scripts' \
+		'make smoke            构建并检查 CNI VERSION（无需 root）' \
 		'make image            构建镜像（IMAGE=$(IMAGE)）' \
-		'make clean            删除本地二进制'
+		'make clean            仅删除本地二进制'

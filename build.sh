@@ -3,5 +3,5 @@
 set -e
 cd "$(dirname "$0")"
 
-"${GO:-go}" build -o bin/xnet "$@" ./cni-plugins/xnet
-"${GO:-go}" build -o bin/xnetd "$@" ./xnetd
+"${GO:-go}" build -o bin/xnet "$@" ./cmd/xnet
+"${GO:-go}" build -o bin/xnetd "$@" ./cmd/xnetd
