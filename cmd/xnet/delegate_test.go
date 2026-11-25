@@ -26,8 +26,12 @@ func TestDelegateIPAM(t *testing.T) {
 			}
 			network.Master.Type = tt.device
 			network.Master.Master = "eth0"
-			if _, err := genDelegateInfo(conf, &network); err != nil {
+			neighs, err := genDelegateInfo(conf, &network)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if tt.device == "ipvlan" && neighs["172.24.7.253"] != "08:60:83:00:00:00" {
+				t.Fatalf("unexpected ipvlan neighbours: %v", neighs)
 			}
 			data, err := json.Marshal(conf.Delegate)
 			if err != nil {

@@ -5,8 +5,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
-	"os"
 
 	"github.com/containernetworking/cni/pkg/types"
 
@@ -49,35 +47,4 @@ func loadNetConf(bytes []byte) (*NetConf, error) {
 
 	n.Delegate["cniVersion"] = n.CNIVersion
 	return n, nil
-}
-
-func loadXNetSubnet(path string) (*subnet.Config, error) {
-	netConfBytes, err := ioutil.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Per spec should ignore error if resources are missing / already removed
-			return nil, err
-		}
-		return nil, err
-	}
-
-	conf := &subnet.Config{}
-	if err = json.Unmarshal(netConfBytes, conf); err != nil {
-		return nil, fmt.Errorf("failed to parse netconf: %v", err)
-	}
-
-	if conf.PodCIDR == "" || conf.NodeCIDR == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no PodCIDR/NodeCIDR found")
-	}
-	if conf.Master.Type == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no 'type' field found")
-	}
-	if conf.Master.Master == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no 'master' field found")
-	}
-	if conf.DefaultNeighMac == "" {
-		conf.DefaultNeighMac = "08:60:83:00:00:00"
-	}
-
-	return conf, nil
 }

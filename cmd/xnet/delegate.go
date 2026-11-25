@@ -73,7 +73,11 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 	// 计算neighs
 	nei := make(map[string]string)
 	if conf.Master.Type == "ipvlan" {
-		nei[ipvlanSvcGW.String()] = conf.DefaultNeighMac
+		mac := conf.DefaultNeighMac
+		if mac == "" {
+			mac = "08:60:83:00:00:00"
+		}
+		nei[ipvlanSvcGW.String()] = mac
 	}
 
 	return nei, nil

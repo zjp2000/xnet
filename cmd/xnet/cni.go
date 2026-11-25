@@ -11,6 +11,8 @@ import (
 	"github.com/containernetworking/cni/pkg/invoke"
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func cmdAdd(args *skel.CmdArgs) error {
@@ -21,12 +23,12 @@ func cmdAdd(args *skel.CmdArgs) error {
 	}
 	//fmt.Printf("Netconf info: %+v\n", n)
 
-	subnet, err := loadXNetSubnet(n.SubnetFile)
+	conf, err := subnet.ReadConf(n.SubnetFile)
 	if err != nil {
 		return err
 	}
 
-	neighs, err := genDelegateInfo(n, subnet)
+	neighs, err := genDelegateInfo(n, conf)
 	if err != nil {
 		return fmt.Errorf("failed to generate delegate info: %w", err)
 	}
