@@ -1,16 +1,14 @@
-package main
+package subnet
 
 import (
 	"bytes"
-	"io/ioutil"
+	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-func TestWriteSubnetConfPreservesLegacyJSON(t *testing.T) {
-	conf := subnet.Config{
+func TestWriteConfPreservesLegacyJSON(t *testing.T) {
+	conf := Config{
 		PodCIDR:         "172.24.0.0/21",
 		ServiceCIDR:     "172.23.0.0/24",
 		NodeCIDR:        "172.24.7.0/24",
@@ -18,14 +16,14 @@ func TestWriteSubnetConfPreservesLegacyJSON(t *testing.T) {
 	}
 	conf.Master.Type, conf.Master.Master, conf.Master.Mode = "ipvlan", "eth0", "l2"
 	path := filepath.Join(t.TempDir(), "xnet", "subnet.json")
-	if err := writeSubnetConf(path, conf); err != nil {
+	if err := WriteConf(path, conf); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ioutil.ReadFile(path)
+	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := ioutil.ReadFile("../../internal/subnet/testdata/legacy-subnet.json")
+	want, err := os.ReadFile("testdata/legacy-subnet.json")
 	if err != nil {
 		t.Fatal(err)
 	}

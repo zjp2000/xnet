@@ -1,6 +1,6 @@
 // Modified for XNet.
 
-package main
+package datapath
 
 import (
 	"errors"
@@ -13,7 +13,7 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-const DefaltXNetDeviceName = "xnet"
+const DeviceName = "xnet"
 
 func mapMacvlanMode(mode string) netlink.MacvlanMode {
 	switch {
@@ -38,7 +38,7 @@ func mapIPVlanMode(mode string) netlink.IPVlanMode {
 }
 
 func CleanDevices() error {
-	link, err := netlink.LinkByName(DefaltXNetDeviceName)
+	link, err := netlink.LinkByName(DeviceName)
 	if err != nil {
 		fmt.Printf("CleanDevices: no xnet device found, ignore\n")
 		return nil
@@ -55,7 +55,7 @@ func AddDevice(conf subnet.Config) error {
 	}
 
 	la := netlink.NewLinkAttrs()
-	la.Name = DefaltXNetDeviceName
+	la.Name = DeviceName
 	la.ParentIndex = link.Attrs().Index
 
 	if conf.Master.Type == "macvlan" {
@@ -106,7 +106,7 @@ func UpdateXNetDev(conf subnet.Config) error {
 		return fmt.Errorf("ERROR: Add xnet device fail, err=%+v\n", err)
 	}
 
-	xnetDev, err := netlink.LinkByName(DefaltXNetDeviceName)
+	xnetDev, err := netlink.LinkByName(DeviceName)
 	if err != nil {
 		fmt.Printf("AddDevice: Cannot get xnet device err = %v\n", err)
 		return err

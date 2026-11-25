@@ -1,6 +1,6 @@
 // Modified for XNet.
 
-package main
+package datapath
 
 import (
 	"fmt"
@@ -42,7 +42,7 @@ func UpdateIptables(conf subnet.Config) error {
 	err = ipt.Append("nat", DefaultXNetPREChainName,
 		"-s", conf.NodeCIDR,
 		"-d", conf.ServiceCIDR,
-		"-i", DefaltXNetDeviceName, "-j", "KUBE-MARK-MASQ")
+		"-i", DeviceName, "-j", "KUBE-MARK-MASQ")
 	if err != nil {
 		fmt.Printf("iptables append rule to chain %v fail - %v\n", DefaultXNetPREChainName, err)
 		return err

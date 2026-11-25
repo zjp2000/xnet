@@ -3,18 +3,18 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ip"
 
+	"github.com/zjp2000/xnet/internal/datapath"
+	"github.com/zjp2000/xnet/internal/kube"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
@@ -81,13 +81,13 @@ func run() {
 		UpdateXNetConf()
 	} else {
 		// 获取 clientset
-		clientset, err := getClientSet()
+		clientset, err := kube.GetClientSet(*argKubeconfig)
 		if err != nil {
 			fmt.Printf("Error: getClientSet fail\n")
 			return
 		}
 
-		conf, err := getClusterCIDR(clientset)
+		conf, err := kube.GetClusterCIDR(clientset)
 		if err != nil {
 			fmt.Printf("Error: getKubeAdminConfig fail\n")
 			return
@@ -100,7 +100,21 @@ func run() {
 		fmt.Printf("    podCIDR is %v\n", subnetConf.PodCIDR)
 		fmt.Printf("    serviceCIDR is %v\n", subnetConf.ServiceCIDR)
 
-		if err := watchNodeCIDR(clientset); err != nil {
+		hn, _ := os.Hostname()
+		err = kube.WatchNodeCIDR(clientset, func(nodeName, podCIDR string) {
+			if nodeName != hn {
+				return
+			}
+			fmt.Printf("Node %+v changed\n", hn)
+			if subnetConf.NodeCIDR == podCIDR {
+				return
+			}
+			// POD CIDR有更新
+			subnetConf.NodeCIDR = podCIDR
+			showXNetRunning(&subnetConf)
+			UpdateXNetConf()
+		})
+		if err != nil {
 			fmt.Printf("Error: Get pod list fail!!!\n")
 			return
 		}
@@ -124,24 +138,10 @@ func showXNetRunning(g *subnet.Config) {
 	fmt.Printf("    ipvlan default neigh mac : %s\n", g.DefaultNeighMac)
 }
 
-func writeSubnetConf(path string, conf subnet.Config) error {
-	fmt.Printf("update subnet file : %v\n", path)
-
-	// 处理文件
-	subNetfileDir := filepath.Dir(path)
-	if exist, err := FileExists(subNetfileDir); err != nil || !exist {
-		if err := os.MkdirAll(subNetfileDir, 0700); err != nil {
-			return fmt.Errorf("Error: create subnet dir [%s] fail\n", subNetfileDir)
-		}
-	}
-
-	buf, _ := json.Marshal(conf)
-	return ioutil.WriteFile(path, buf, 0600)
-}
-
 func UpdateXNetConf() {
-	UpdateXNetDev(subnetConf)
-	writeSubnetConf(*argSubnetFile, subnetConf)
+	datapath.UpdateXNetDev(subnetConf)
+	fmt.Printf("update subnet file : %v\n", *argSubnetFile)
+	subnet.WriteConf(*argSubnetFile, subnetConf)
 }
 
 func MainLoop() {
@@ -166,9 +166,9 @@ func tearDown(s os.Signal) {
 	switch s {
 	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT:
 		fmt.Printf("\n\nReceived %s, cleaning resources...\n", s)
-		CleanDevices()
-		CleanIptables()
-		CleanTcConfig()
+		datapath.CleanDevices()
+		datapath.CleanIptables()
+		datapath.CleanTcConfig(subnetConf.Master.Master)
 
 		// 清理待删除的文件
 		fmt.Printf("delete subnet file %v\n", *argSubnetFile)
@@ -214,16 +214,4 @@ func copyFile(src string, dst string) error {
 		return fmt.Errorf("creat file %v err - %v", dst, err)
 	}
 	return nil
-}
-
-func FileExists(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
-	//isnotexist来判断，是不是不存在的错误
-	if os.IsNotExist(err) { //如果返回的错误类型使用os.isNotExist()判断为true，说明文件或者文件夹不存在
-		return false, nil
-	}
-	return false, err //如果有错误了，但是不是不存在的错误，所以把这个错误原封不动的返回
 }

@@ -1,6 +1,6 @@
 // Modified for XNet.
 
-package main
+package kube
 
 import (
 	"context"
@@ -15,18 +15,17 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-type CMClusterConfig struct {
+type ClusterConfig struct {
 	Networking struct {
 		PodSubnet     string `yaml:"podSubnet"`
 		ServiceSubnet string `yaml:"serviceSubnet"`
 	}
 }
 
-func getClientSet() (*kubernetes.Clientset, error) {
+func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 	fmt.Printf("Try to get client set.\n")
 	// in-cluster
-	saok, err := FileExists("/var/run/secrets/kubernetes.io/serviceaccount")
-	if err == nil && saok {
+	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount"); err == nil {
 		fmt.Printf("Found k8s serviceaccount, try...\n")
 		config, err := rest.InClusterConfig()
 		if err == nil {
@@ -41,14 +40,14 @@ func getClientSet() (*kubernetes.Clientset, error) {
 
 	fmt.Printf("use kubeconfig\n")
 	// 如果输入了kubeconfig参数，就使用用户指定的，否则就用home目录的
-	if *argKubeconfig != "" {
-		if exist, err := FileExists(*argKubeconfig); err != nil || !exist {
-			return nil, fmt.Errorf("Cannot access kubeconfig file %v\n", *argKubeconfig)
+	if kubeconfig != "" {
+		if _, err := os.Stat(kubeconfig); err != nil {
+			return nil, fmt.Errorf("Cannot access kubeconfig file %v\n", kubeconfig)
 		}
 	}
 
 	// 加载kubeconfig配置文件，因此第一个参数为空字符串
-	config, err := clientcmd.BuildConfigFromFlags("", *argKubeconfig)
+	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot create client-go config\n")
 	}
@@ -59,8 +58,8 @@ func getClientSet() (*kubernetes.Clientset, error) {
 }
 
 // 获取cluster配置
-func getClusterCIDR(clientset *kubernetes.Clientset) (*CMClusterConfig, error) {
-	conf := &CMClusterConfig{}
+func GetClusterCIDR(clientset *kubernetes.Clientset) (*ClusterConfig, error) {
+	conf := &ClusterConfig{}
 
 	// kubectl get cm -n kube-system kubeadm-config
 	cm, err := clientset.CoreV1().ConfigMaps("kube-system").Get(context.TODO(), "kubeadm-config", metav1.GetOptions{})
@@ -73,7 +72,7 @@ func getClusterCIDR(clientset *kubernetes.Clientset) (*CMClusterConfig, error) {
 	return nil, fmt.Errorf("ERROR: no Kubeadm ClusterConfiguration found\n")
 }
 
-func watchNodeCIDR(clientset *kubernetes.Clientset) error {
+func WatchNodeCIDR(clientset *kubernetes.Clientset, onChange func(nodeName, podCIDR string)) error {
 	// watch node配置
 	fmt.Printf("Now watch nodes...\n")
 	nodeWatcher, err := clientset.CoreV1().Nodes().Watch(context.TODO(), metav1.ListOptions{})
@@ -86,22 +85,9 @@ func watchNodeCIDR(clientset *kubernetes.Clientset) error {
 			p, ok := event.Object.(*apiv1.Node)
 			if !ok {
 				fmt.Printf("unexpected type\n")
-			}
-			//fmt.Printf("Node Name is %+v\n", p.ObjectMeta.Name)
-			hn, _ := os.Hostname()
-			if p.ObjectMeta.Name != hn {
 				continue
 			}
-
-			fmt.Printf("Node %+v changed\n", hn)
-			if subnetConf.NodeCIDR == p.Spec.PodCIDR {
-				continue
-			}
-
-			// POD CIDR有更新
-			subnetConf.NodeCIDR = p.Spec.PodCIDR
-			showXNetRunning(&subnetConf)
-			UpdateXNetConf()
+			onChange(p.ObjectMeta.Name, p.Spec.PodCIDR)
 		}
 	}()
 	return nil

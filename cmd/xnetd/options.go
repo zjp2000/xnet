@@ -10,6 +10,7 @@ import (
 
 	"k8s.io/client-go/util/homedir"
 
+	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
@@ -68,7 +69,7 @@ func parseArg() error {
 	}
 
 	if *argStickCniMaster == "" {
-		master, err := GetDefaultGatewayInterface()
+		master, err := datapath.GetDefaultGatewayInterface()
 		if err != nil {
 			return fmt.Errorf("ERROR: Must specify Master netcard, use 'stick-cni-master'\n")
 		}

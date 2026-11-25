@@ -1,6 +1,6 @@
 // Modified for XNet.
 
-package main
+package datapath
 
 import (
 	"encoding/binary"
@@ -103,7 +103,7 @@ func UpdateIpvlanTcConfig(conf subnet.Config) error {
 	fmt.Printf("UpdateIpvlanTcConfig: check clsact for master card %v\n", conf.Master.Master)
 
 	link, _ := netlink.LinkByName(conf.Master.Master)
-	linkto, _ := netlink.LinkByName(DefaltXNetDeviceName)
+	linkto, _ := netlink.LinkByName(DeviceName)
 
 	// 增加clsact
 	err := addClsact(link)
@@ -140,9 +140,13 @@ func UpdateIpvlanTcConfig(conf subnet.Config) error {
 	return nil
 }
 
-func CleanTcConfig() {
+func CleanTcConfig(master string) {
 	//tc filter show dev eth0 parent ffff:fff3
-	link, _ := netlink.LinkByName(subnetConf.Master.Master)
+	link, err := netlink.LinkByName(master)
+	if err != nil || link == nil {
+		fmt.Printf("Clean TC Config: master device %q not found, ignore - %v\n", master, err)
+		return
+	}
 
 	filter := &netlink.U32{
 		FilterAttrs: netlink.FilterAttrs{
@@ -151,8 +155,7 @@ func CleanTcConfig() {
 		},
 	}
 
-	err := netlink.FilterDel(filter)
-	if err != nil {
+	if err := netlink.FilterDel(filter); err != nil {
 		fmt.Printf("Clean TC Config fail - %v\n", err)
 	} else {
 		fmt.Printf("Clean TC Config success\n")
