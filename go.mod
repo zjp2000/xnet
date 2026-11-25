@@ -1,4 +1,4 @@
-// Modified for XNet; see NOTICE.
+// Modified for XNet.
 module github.com/zjp2000/xnet
 
 go 1.15

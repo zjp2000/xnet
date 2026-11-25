@@ -46,7 +46,7 @@ make smoke   # 构建并运行 CNI VERSION，无需 root
 
 ## 许可证
 
-本项目采用 [Apache 2.0](LICENSE) 许可证，第三方声明见 [NOTICE](NOTICE)。
+本项目采用 [Apache 2.0](LICENSE) 许可证。镜像本身不包含许可证文件；重新分发镜像时，请同时提供许可证副本。
 
 ## 开发文档
 

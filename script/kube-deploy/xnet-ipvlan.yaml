@@ -1,4 +1,4 @@
-# Modified for XNet; see NOTICE.
+# Modified for XNet.
 
 kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1

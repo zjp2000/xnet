@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified for XNet; see NOTICE.
+# Modified for XNet.
 set -e
 if [[ ${DEBUG:-0} == 1 ]]; then set -x; fi
 

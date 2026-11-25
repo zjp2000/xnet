@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modified for XNet; see NOTICE.
+# Modified for XNet.
 set -e
 
 # Example: ./docker-run.sh busybox ip addr

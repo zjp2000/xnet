@@ -1,4 +1,4 @@
-// Modified for XNet; see NOTICE.
+// Modified for XNet.
 
 package subnet
 
