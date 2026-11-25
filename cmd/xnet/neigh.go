@@ -12,7 +12,7 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// NeighList: [{LinkIndex:2 Family:2 State:2 Type:1 Flags:0 IP:172.24.0.212 HardwareAddr:08:00:27:7b:78:5b LLIPAddr:<nil> Vlan:0 VNI:0 MasterIndex:0}]
+// updateNeigh 在 Pod 的网络命名空间内查找接口并写入永久 IPv4 邻居项。
 func updateNeigh(neighs map[string]string, args *skel.CmdArgs) error {
 	netns, err := ns.GetNS(args.Netns)
 	if err != nil {
@@ -20,6 +20,7 @@ func updateNeigh(neighs map[string]string, args *skel.CmdArgs) error {
 	}
 	defer netns.Close()
 
+	// shortcut: 目前只处理 eth0；支持其他接口名时应使用运行时传入的 args.IfName。
 	ifName := "eth0"
 	for k, v := range neighs {
 		ip := net.ParseIP(k)

@@ -26,8 +26,8 @@ func ParseIPv4CIDR(field, value string) (*net.IPNet, error) {
 	return nil, fmt.Errorf("%s must be an IPv4 CIDR, got %q", field, value)
 }
 
-// NetworkInfo returns the Pod allocation range, node address with the Pod mask,
-// and ipvlan gateways.
+// NetworkInfo 计算本节点的 Pod 分配范围、宿主机接口地址和 ipvlan 网关。
+// NodeCIDR 划分可分配范围，但宿主机接口仍使用集群 PodCIDR 的掩码。
 func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGateway, ipvlanServiceGateway net.IP, err error) {
 	podNet, err := ParseIPv4CIDR("podCIDR", conf.PodCIDR)
 	if err != nil {
@@ -43,24 +43,19 @@ func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGa
 		return nil, nil, nil, nil, nil, fmt.Errorf("nodeCIDR %s is outside podCIDR %s", nodeNet, podNet)
 	}
 
-	/* 将pod地址段和node地址段转换成UINT32类型，方便计算 */
+	// 反转掩码得到主机位全为 1 的偏移，加到网段起始地址即可得到末地址。
 	nodeIpv4Int := ipv4ToUint32(nodeNet.IP)
 	nodeMaskInt := ^ipv4ToUint32(nodeNet.Mask)
 
 	podIpv4Int := ipv4ToUint32(podNet.IP)
 	podMaskInt := ^ipv4ToUint32(podNet.Mask)
 
-	/*
-		计算本节点负责的地址范围：
-		1. 第一个节点上的第一个地址 和 最后一个节点的最后一个地址 不可用，需要排除掉；
-		2. 每个节点上的第一个有效地址留给节点用，pod从第2个地址开始分配；
-		3. 整个pod网段的最后一个有效地址预留，可以考虑作为全网的默认网关 172.24.7.254
-		4. 整个pod网段的倒数第二个有效地址预留，作为服务网络的默认网关：172.24.7.253
-	*/
+	// 每个节点的首个可用地址留给宿主机的 xnet 接口；首段还要跳过集群网段的网络地址。
 	var rangeStartOff uint32 = 1
 	if nodeIpv4Int == podIpv4Int {
-		rangeStartOff++ // 第一个节点减掉一个地址
+		rangeStartOff++
 	}
+	// 末段跳过集群网段的广播地址；ipvlan 还保留此前两个地址作为默认网关和 Service 网关。
 	var reservedEnd uint32
 	if nodeIpv4Int+nodeMaskInt == podIpv4Int+podMaskInt {
 		if conf.Master.Type == "macvlan" {

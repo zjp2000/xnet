@@ -13,6 +13,7 @@ import (
 const xnetPreChain = "XNET-PREROUTING"
 
 func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
+	// 为经 xnet 进入的本节点 Pod 到 Service 的流量打标记，供 kube-proxy 后续做 SNAT。
 	rule := []string{"-s", conf.NodeCIDR, "-d", conf.ServiceCIDR, "-i", deviceName, "-j", "KUBE-MARK-MASQ"}
 	chainExists, err := ipt.ChainExists("nat", xnetPreChain)
 	if err != nil {
@@ -24,7 +25,7 @@ func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
 		if err != nil {
 			return err
 		}
-		// -S includes the chain definition followed by its rules.
+		// iptables -S 返回链定义和规则；只有一条规则且内容匹配时才复用。
 		if len(rules) == 2 {
 			ruleMatches, err = ipt.Exists("nat", xnetPreChain, rule...)
 			if err != nil {
@@ -40,6 +41,7 @@ func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
 			return err
 		}
 	}
+	// 首次挂接时插到链首，在 Service DNAT 改写目的地址之前匹配原始 Service IP。
 	return ipt.InsertUnique("nat", "PREROUTING", 1, "-j", xnetPreChain)
 }
 

@@ -77,7 +77,8 @@ func addDevice(master netlink.Link, conf subnet.Config) error {
 	return netlink.LinkAdd(&netlink.IPVlan{LinkAttrs: attrs, Mode: mapIPVlanMode(conf.Master.Mode)})
 }
 
-// UpdateXNetDev applies an already validated subnet configuration.
+// UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和转发规则。
+// 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
 func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err error) {
 	if conf.Master.Type != "macvlan" && conf.Master.Type != "ipvlan" {
 		return fmt.Errorf("unsupported device type %q", conf.Master.Type)
@@ -96,6 +97,7 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err err
 	if err := cleanDevice(); err != nil {
 		return err
 	}
+	// 后续步骤失败时，清理残留接口和规则，但不恢复旧配置。
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, Clean())

@@ -31,6 +31,7 @@ func hasClsact(link netlink.Link) (bool, error) {
 	return false, nil
 }
 
+// updateTC 将父接口出方向的 Service 流量重定向到宿主机 xnet 接口的入方向。
 func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
 	hasQdisc, err := hasClsact(master)
 	if err != nil {
@@ -65,7 +66,7 @@ func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
 			Keys: []netlink.TcU32Key{{
 				Mask: binary.BigEndian.Uint32(serviceNet.Mask),
 				Val:  binary.BigEndian.Uint32(serviceNet.IP.To4()),
-				Off:  16,
+				Off:  16, // IPv4 目的地址在报头中的字节偏移为 16。
 			}},
 		},
 		Actions: []netlink.Action{redirect},
@@ -90,6 +91,7 @@ func cleanTC(link netlink.Link) error {
 	if err != nil {
 		return fmt.Errorf("list egress filters for %s: %w", master.Attrs().Name, err)
 	}
+	// 父接口的 clsact 可能被其他组件共用，只删除匹配 XNet 的过滤器。
 	for _, filter := range filters {
 		if redirectsToXNet(filter, link.Attrs().Index) {
 			if err := netlink.FilterDel(filter); err != nil {

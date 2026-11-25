@@ -16,11 +16,12 @@ func saveContNetConf(containerID, dataDir string, netconf []byte) (string, error
 	return path, ioutil.WriteFile(path, netconf, 0600)
 }
 
+// consumeContNetConf 先读取缓存，将是否删除缓存留给 DEL 收尾时决定。
 func consumeContNetConf(containerID, dataDir string) (func(error), []byte, error) {
 	path := filepath.Join(dataDir, containerID)
 	cleanup := func(err error) {
 		if err == nil {
-			// Ignore errors when removing - Per spec safe to continue during DEL
+			// 删除缓存失败不改变 DEL 的返回结果。
 			_ = os.Remove(path)
 		}
 	}

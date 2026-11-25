@@ -37,6 +37,7 @@ func run(ctx context.Context, opts options) (err error) {
 		}
 	}()
 
+	// 显式配置和 Kubernetes 事件共用同一套节点网络配置流程。
 	apply := func(nodeCIDR string) error {
 		if ctx.Err() != nil || nodeCIDR == conf.NodeCIDR {
 			return nil
@@ -50,18 +51,20 @@ func run(ctx context.Context, opts options) (err error) {
 		if err != nil {
 			return err
 		}
-		// The old subnet file must not advertise a device we are about to rebuild.
+		// 重建前撤下旧子网文件，避免新的 ADD 按旧配置接入。
 		if err := removeFile(opts.subnetFile); err != nil {
 			return err
 		}
 		if err := datapath.UpdateXNetDev(conf, nodeAddr, serviceNet); err != nil {
 			return err
 		}
+		// 即使发布文件失败，已配置的数据面也需要在退出时清理。
 		firstApply := !configured
 		configured = true
 		if err := subnet.WriteConf(opts.subnetFile, conf); err != nil {
 			return fmt.Errorf("publish subnet file %q: %w", opts.subnetFile, err)
 		}
+		// 先发布子网文件，再安装 CNI 文件；后续 CIDR 变化无需重装。
 		if firstApply {
 			installed, err = installFiles()
 			if err != nil {
@@ -117,6 +120,7 @@ func installFiles() ([]string, error) {
 		if err := removeFile(dst); err != nil {
 			return installed, err
 		}
+		// 先记录目标路径，写入失败后也能清理部分写入的文件。
 		installed = append(installed, dst)
 		if err := os.WriteFile(dst, data, 0755); err != nil {
 			return installed, err

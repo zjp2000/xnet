@@ -29,6 +29,7 @@ type ClusterConfig struct {
 	}
 }
 
+// GetClientSet 优先尝试 Pod 内的 ServiceAccount 配置，失败后再使用 kubeconfig。
 func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount"); err == nil {
 		config, err := rest.InClusterConfig()
@@ -43,14 +44,12 @@ func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 		klog.V(2).InfoS("In-cluster Kubernetes configuration failed; falling back to kubeconfig", "err", err)
 	}
 
-	// 如果输入了kubeconfig参数，就使用用户指定的，否则就用home目录的
 	if kubeconfig != "" {
 		if _, err := os.Stat(kubeconfig); err != nil {
 			return nil, fmt.Errorf("access kubeconfig %q: %w", kubeconfig, err)
 		}
 	}
 
-	// 加载kubeconfig配置文件，因此第一个参数为空字符串
 	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
@@ -79,7 +78,7 @@ func GetClusterCIDR(ctx context.Context, client kubernetes.Interface) (*ClusterC
 	return &conf, nil
 }
 
-// WatchNodeCIDR delivers the initial state and subsequent updates in the caller's goroutine.
+// WatchNodeCIDR 串行回调本节点的初始及后续 PodCIDR，避免并发更新同一套网络资源。
 func WatchNodeCIDR(ctx context.Context, client kubernetes.Interface, nodeName string, onChange func(string) error) error {
 	nodes := client.CoreV1().Nodes()
 	for {
@@ -108,7 +107,7 @@ func watchNode(ctx context.Context, nodes corev1.NodeInterface, nodeName string,
 		return err
 	}
 
-	// Start from the list version so changes during the initial apply are not missed.
+	// 从 List 返回的版本开始监听，避免漏掉初次应用配置期间的变更。
 	options.ResourceVersion = initial.ResourceVersion
 	stream, err := nodes.Watch(ctx, options)
 	if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
@@ -124,7 +123,7 @@ func watchNode(ctx context.Context, nodes corev1.NodeInterface, nodeName string,
 			return ctx.Err()
 		case event, ok := <-stream.ResultChan():
 			if !ok {
-				return nil // The server can close a watch normally; re-list before resuming.
+				return nil // 服务端正常关闭连接后，外层会重新 List 再继续监听。
 			}
 			switch event.Type {
 			case watch.Error:

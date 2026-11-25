@@ -43,7 +43,7 @@ func WriteConf(path string, conf Config) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	// Publish the whole JSON at once for concurrent CNI readers.
+	// 在同一目录写临时文件再原子替换，避免并发执行的 CNI 读到半写入的 JSON。
 	f, err := os.CreateTemp(dir, ".subnet-*")
 	if err != nil {
 		return err
