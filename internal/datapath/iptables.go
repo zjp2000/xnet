@@ -10,72 +10,49 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-const DefaultXNetPREChainName = "XNET-PREROUTING"
+const xnetPreChain = "XNET-PREROUTING"
 
-/*
-// 在 PREROUTING 链上增加规则
-iptables -t nat -N XNET-PREROUTING
-iptables -t nat -I PREROUTING -j XNET-PREROUTING
-iptables -t nat -A XNET-PREROUTING -s 172.24.0.0/24 -d 172.23.0.0/24 -i xnet -j KUBE-MARK-MASQ
-*/
-func UpdateIptables(conf subnet.Config) error {
-	fmt.Printf("Update iptables...\n")
-	ipt, err := iptables.New()
+func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
+	rule := []string{"-s", conf.NodeCIDR, "-d", conf.ServiceCIDR, "-i", deviceName, "-j", "KUBE-MARK-MASQ"}
+	chainExists, err := ipt.ChainExists("nat", xnetPreChain)
 	if err != nil {
-		fmt.Printf("Get iptables handler fail - %v\n", err)
 		return err
 	}
-
-	fmt.Printf("check iptables rules...\n")
-	isExists, err := ipt.ChainExists("nat", DefaultXNetPREChainName)
-	if err == nil && isExists {
-		fmt.Printf("iptables rules exist, skip...\n")
-		return nil
+	ruleMatches := false
+	if chainExists {
+		rules, err := ipt.List("nat", xnetPreChain)
+		if err != nil {
+			return err
+		}
+		// -S includes the chain definition followed by its rules.
+		if len(rules) == 2 {
+			ruleMatches, err = ipt.Exists("nat", xnetPreChain, rule...)
+			if err != nil {
+				return err
+			}
+		}
 	}
-
-	err = ipt.NewChain("nat", DefaultXNetPREChainName)
-	if err != nil {
-		fmt.Printf("iptables create chain %v fail - %v\n", DefaultXNetPREChainName, err)
-		return err
+	if !ruleMatches {
+		if err := ipt.ClearChain("nat", xnetPreChain); err != nil {
+			return err
+		}
+		if err := ipt.Append("nat", xnetPreChain, rule...); err != nil {
+			return err
+		}
 	}
-
-	err = ipt.Append("nat", DefaultXNetPREChainName,
-		"-s", conf.NodeCIDR,
-		"-d", conf.ServiceCIDR,
-		"-i", DeviceName, "-j", "KUBE-MARK-MASQ")
-	if err != nil {
-		fmt.Printf("iptables append rule to chain %v fail - %v\n", DefaultXNetPREChainName, err)
-		return err
-	}
-
-	err = ipt.Insert("nat", "PREROUTING", 1, "-j", DefaultXNetPREChainName)
-	if err != nil {
-		fmt.Printf("iptables insert chain %v to PREROUTING fail\n", DefaultXNetPREChainName)
-		return err
-	}
-
-	fmt.Printf("iptables rules update success\n")
-	return nil
+	return ipt.InsertUnique("nat", "PREROUTING", 1, "-j", xnetPreChain)
 }
 
-/*
-// 在 PREROUTING 链上删除规则
-iptables -t nat -D PREROUTING -j XNET-PREROUTING
-iptables -t nat -F XNET-PREROUTING
-iptables -t nat -X XNET-PREROUTING
-*/
-func CleanIptables() error {
-	fmt.Printf("Clean iptables...\n")
+func cleanIptables() error {
 	ipt, err := iptables.New()
 	if err != nil {
-		fmt.Printf("Get iptables handler fail - %v\n", err)
-		return err
+		return fmt.Errorf("open iptables for cleanup: %w", err)
 	}
-
-	fmt.Printf("delete iptables rules...\n")
-	ipt.Delete("nat", "PREROUTING", "-j", DefaultXNetPREChainName)
-	ipt.ClearChain("nat", DefaultXNetPREChainName)
-	ipt.DeleteChain("nat", DefaultXNetPREChainName)
-
+	if err := ipt.DeleteIfExists("nat", "PREROUTING", "-j", xnetPreChain); err != nil {
+		return fmt.Errorf("remove jump to %s: %w", xnetPreChain, err)
+	}
+	if err := ipt.ClearAndDeleteChain("nat", xnetPreChain); err != nil {
+		return fmt.Errorf("remove chain %s: %w", xnetPreChain, err)
+	}
 	return nil
 }

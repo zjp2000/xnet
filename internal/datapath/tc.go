@@ -4,160 +4,107 @@ package datapath
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
-
-	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-func addClsact(link netlink.Link) error {
-	qds, err := netlink.QdiscList(link)
+const (
+	tcPriority = 40000
+	tcEgress   = uint32(netlink.HANDLE_CLSACT&0xffff0000 | netlink.HANDLE_MIN_EGRESS&0x0000ffff)
+)
+
+func hasClsact(link netlink.Link) (bool, error) {
+	qdiscs, err := netlink.QdiscList(link)
 	if err != nil {
-		return fmt.Errorf("list qdisc for dev %s error, %w", link.Attrs().Name, err)
+		return false, fmt.Errorf("list qdiscs for %s: %w", link.Attrs().Name, err)
 	}
-	for _, q := range qds {
+	for _, q := range qdiscs {
 		if q.Type() == "clsact" {
-			return nil
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
+	hasQdisc, err := hasClsact(master)
+	if err != nil {
+		return err
+	}
+	if !hasQdisc {
+		qdisc := &netlink.GenericQdisc{
+			QdiscAttrs: netlink.QdiscAttrs{
+				LinkIndex: master.Attrs().Index,
+				Parent:    netlink.HANDLE_CLSACT,
+				Handle:    netlink.HANDLE_CLSACT & 0xffff0000,
+			},
+			QdiscType: "clsact",
+		}
+		if err := netlink.QdiscAdd(qdisc); err != nil {
+			return fmt.Errorf("add clsact to %s: %w", master.Attrs().Name, err)
 		}
 	}
 
-	qdisc := &netlink.GenericQdisc{
-		QdiscAttrs: netlink.QdiscAttrs{
-			LinkIndex: link.Attrs().Index,
-			Parent:    netlink.HANDLE_CLSACT,
-			Handle:    netlink.HANDLE_CLSACT & 0xffff0000,
-		},
-		QdiscType: "clsact",
-	}
-	if err := netlink.QdiscReplace(qdisc); err != nil {
-		return fmt.Errorf("replace clsact qdisc for dev %s error, %w", link.Attrs().Name, err)
-	}
-	return nil
-}
-
-func createTCU32Filter(masterIndex int, ipnet *net.IPNet) *netlink.U32 {
-	ip := ipnet.IP.Mask(ipnet.Mask).To4()
-	mask := net.IP(ipnet.Mask).To4()
-
-	return &netlink.U32{
+	redirect := netlink.NewMirredAction(link.Attrs().Index)
+	redirect.MirredAction = netlink.TCA_INGRESS_REDIR
+	filter := &netlink.U32{
 		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: masterIndex,
-			Priority:  40000,
+			LinkIndex: master.Attrs().Index,
+			Parent:    tcEgress,
+			Priority:  tcPriority,
 			Protocol:  unix.ETH_P_IP,
 		},
 		Sel: &netlink.TcU32Sel{
 			Nkeys: 1,
 			Flags: nl.TC_U32_TERMINAL,
-			Keys: []netlink.TcU32Key{
-				{
-					Mask: binary.BigEndian.Uint32(mask),
-					Val:  binary.BigEndian.Uint32(ip),
-					Off:  16,
-				},
-			},
+			Keys: []netlink.TcU32Key{{
+				Mask: binary.BigEndian.Uint32(serviceNet.Mask),
+				Val:  binary.BigEndian.Uint32(serviceNet.IP.To4()),
+				Off:  16,
+			}},
 		},
+		Actions: []netlink.Action{redirect},
 	}
+	return netlink.FilterAdd(filter)
 }
 
-func creatTCRedirectActions(dstIndex int) []netlink.Action {
-	mirredAct := netlink.NewMirredAction(dstIndex)
-	mirredAct.MirredAction = netlink.TCA_INGRESS_REDIR
-
-	return []netlink.Action{mirredAct}
-}
-
-func filterMatch(u32f *netlink.U32, filter netlink.Filter) bool {
-	tou32f, ok := filter.(*netlink.U32)
-	if !ok {
-		fmt.Printf("CompareRule, not u32 filter, ignore\n")
-		return false
+func cleanTC(link netlink.Link) error {
+	master, err := netlink.LinkByIndex(link.Attrs().ParentIndex)
+	var notFound netlink.LinkNotFoundError
+	if errors.As(err, &notFound) {
+		return nil
 	}
-
-	if u32f.Attrs().LinkIndex != tou32f.Attrs().LinkIndex ||
-		u32f.Attrs().Protocol != tou32f.Attrs().Protocol ||
-		len(u32f.Sel.Keys) != len(tou32f.Sel.Keys) {
-		fmt.Printf("CompareRule, filter attr diffrent, ignore\n")
-		return false
-	}
-	if u32f.Sel.Keys[0].Mask != tou32f.Sel.Keys[0].Mask ||
-		u32f.Sel.Keys[0].Off != tou32f.Sel.Keys[0].Off ||
-		u32f.Sel.Keys[0].Val != tou32f.Sel.Keys[0].Val {
-		fmt.Printf("CompareRule, filter keys diffrent, ignore\n")
-		return false
-	}
-
-	fmt.Printf("CompareRule, found same filter\n")
-	return true
-}
-
-/*
-tc qdisc add dev eth0 clsact
-tc filter add dev eth0 egress proto ip u32 match ip dst 172.23.0.0/24 action tunnel_key unset pipe action mirred ingress redirect dev xnet
-tc filter show dev eth0 parent ffff:fff3
-*/
-func UpdateIpvlanTcConfig(conf subnet.Config) error {
-	fmt.Printf("UpdateIpvlanTcConfig: check clsact for master card %v\n", conf.Master.Master)
-
-	link, _ := netlink.LinkByName(conf.Master.Master)
-	linkto, _ := netlink.LinkByName(DeviceName)
-
-	// 增加clsact
-	err := addClsact(link)
 	if err != nil {
-		return fmt.Errorf("ERROR: add clsact failed - %v\n", err)
+		return fmt.Errorf("find parent of %s: %w", link.Attrs().Name, err)
 	}
-
-	// 增加Filter
-	fmt.Printf("UpdateIpvlanTcConfig: add filter...\n")
-	_, svcnet, _ := net.ParseCIDR(conf.ServiceCIDR)
-	u32Filter := createTCU32Filter(link.Attrs().Index, svcnet)
-	u32Filter.Actions = creatTCRedirectActions(linkto.Attrs().Index)
-
-	parent := uint32(netlink.HANDLE_CLSACT&0xffff0000 | netlink.HANDLE_MIN_EGRESS&0x0000ffff)
-	filters, err := netlink.FilterList(link, parent)
+	hasQdisc, err := hasClsact(master)
+	if err != nil || !hasQdisc {
+		return err
+	}
+	filters, err := netlink.FilterList(master, tcEgress)
 	if err != nil {
-		return fmt.Errorf("list egress filter for %s error, %w", link.Attrs().Name, err)
+		return fmt.Errorf("list egress filters for %s: %w", master.Attrs().Name, err)
 	}
-
 	for _, filter := range filters {
-		if filterMatch(u32Filter, filter) {
-			fmt.Printf("UpdateIpvlanTcConfig: found repeat filter, delete [%+v]\n", filter)
-			netlink.FilterDel(filter)
+		if redirectsToXNet(filter, link.Attrs().Index) {
+			if err := netlink.FilterDel(filter); err != nil {
+				return fmt.Errorf("remove XNet egress filter from %s: %w", master.Attrs().Name, err)
+			}
 		}
 	}
-
-	// tc filter show dev eth0 parent ffff:fff3
-	u32Filter.Parent = parent
-	if err := netlink.FilterAdd(u32Filter); err != nil {
-		return fmt.Errorf("add filter for %s error, %w", link.Attrs().Name, err)
-	}
-
-	fmt.Printf("UpdateIpvlanTcConfig: add filter success\n")
 	return nil
 }
 
-func CleanTcConfig(master string) {
-	//tc filter show dev eth0 parent ffff:fff3
-	link, err := netlink.LinkByName(master)
-	if err != nil || link == nil {
-		fmt.Printf("Clean TC Config: master device %q not found, ignore - %v\n", master, err)
-		return
+func redirectsToXNet(filter netlink.Filter, index int) bool {
+	u32, ok := filter.(*netlink.U32)
+	if !ok || u32.Priority != tcPriority || u32.Protocol != unix.ETH_P_IP || len(u32.Actions) != 1 {
+		return false
 	}
-
-	filter := &netlink.U32{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: link.Attrs().Index,
-			Parent:    uint32(netlink.HANDLE_CLSACT&0xffff0000 | netlink.HANDLE_MIN_EGRESS&0x0000ffff),
-		},
-	}
-
-	if err := netlink.FilterDel(filter); err != nil {
-		fmt.Printf("Clean TC Config fail - %v\n", err)
-	} else {
-		fmt.Printf("Clean TC Config success\n")
-	}
+	action, ok := u32.Actions[0].(*netlink.MirredAction)
+	return ok && action.MirredAction == netlink.TCA_INGRESS_REDIR && action.Ifindex == index
 }

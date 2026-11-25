@@ -20,7 +20,7 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 		n.Delegate["mode"] = conf.Master.Mode
 	}
 
-	start, end, nodeIP, ipvlanGW, ipvlanSvcGW, err := subnet.NetworkInfo(conf)
+	start, end, nodeAddr, ipvlanGW, ipvlanSvcGW, err := subnet.NetworkInfo(conf)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 				"subnet":     conf.PodCIDR,
 				"rangeStart": start.String(),
 				"rangeEnd":   end.String(),
-				"gateway":    nodeIP.String(), // macvlan使用节点ip作为网关
+				"gateway":    nodeAddr.IP.String(), // macvlan使用节点ip作为网关
 			},
 		})
 	} else {
@@ -60,7 +60,10 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 
 	// 仅ipvlan场景需要增加服务网关
 	if conf.Master.Type == "ipvlan" {
-		_, svcNet, _ := net.ParseCIDR(conf.ServiceCIDR)
+		svcNet, err := subnet.ParseIPv4CIDR("serviceCIDR", conf.ServiceCIDR)
+		if err != nil {
+			return nil, err
+		}
 		rtes = append(rtes, types.Route{Dst: *svcNet, GW: ipvlanSvcGW})
 	}
 

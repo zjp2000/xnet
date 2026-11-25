@@ -35,7 +35,7 @@ func StringInArr(arr []string, toFind string) bool {
 	return false
 }
 
-func parseArg() error {
+func parseArg(conf *subnet.Config) error {
 	//fmt.Printf("ARG: %+v\n", flag)
 	argKubeconfig = flag.String("kubeconfig-file", "", "(optional) absolute path to the kubeconfig file")
 	argSubnetFile = flag.String("subnet-file", subnet.DefaultFile, "subnet file, default is "+subnet.DefaultFile)
@@ -85,9 +85,9 @@ func parseArg() error {
 	}
 
 	// 保存参数
-	subnetConf.Master.Type = *argStickCniType
-	subnetConf.Master.Master = *argStickCniMaster
-	subnetConf.Master.Mode = *argStickCniMode
-	subnetConf.DefaultNeighMac = *argIpvlanNeighMac
+	conf.Master.Type = *argStickCniType
+	conf.Master.Master = *argStickCniMaster
+	conf.Master.Mode = *argStickCniMode
+	conf.DefaultNeighMac = *argIpvlanNeighMac
 	return nil
 }

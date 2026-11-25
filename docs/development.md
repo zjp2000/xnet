@@ -20,8 +20,10 @@ make image                        # 构建 xnet:dev
 
 - 按测试节点的架构构建，并将镜像导入各节点的容器运行时，或推送到节点可访问的镜像仓库并更新清单中的 `image`。
 - 选用 [macvlan](../script/kube-deploy/xnet-macvlan.yaml) 或 [ipvlan L2](../script/kube-deploy/xnet-ipvlan.yaml) 清单之一；把 `-stick-cni-master` 改成测试节点的实际父接口。
-- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点。
+- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点，只监听本节点；watch 正常关闭后重新读取节点并恢复监听，不可恢复的错误则退出，由 DaemonSet 重启。
 - 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
+
+Agent 先校验 IPv4 CIDR，数据面配置成功后才原子发布 `subnet.json`。变更 CIDR 时会撤下旧配置，在重建期间 CNI `ADD` 可能暂时失败。
 
 当前 `CHECK` 不检查网络状态；`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。回滚、清理、重启恢复和真实连通性均未验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 

@@ -6,11 +6,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"time"
 
 	"go.yaml.in/yaml/v2"
 	apiv1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -42,14 +48,14 @@ func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 	// 如果输入了kubeconfig参数，就使用用户指定的，否则就用home目录的
 	if kubeconfig != "" {
 		if _, err := os.Stat(kubeconfig); err != nil {
-			return nil, fmt.Errorf("Cannot access kubeconfig file %v\n", kubeconfig)
+			return nil, fmt.Errorf("access kubeconfig %q: %w", kubeconfig, err)
 		}
 	}
 
 	// 加载kubeconfig配置文件，因此第一个参数为空字符串
 	config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
-		return nil, fmt.Errorf("Cannot create client-go config\n")
+		return nil, fmt.Errorf("load kubeconfig: %w", err)
 	}
 
 	fmt.Printf("Get clientset with kubeconfig success\n")
@@ -57,38 +63,90 @@ func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 	return kubernetes.NewForConfig(config)
 }
 
-// 获取cluster配置
-func GetClusterCIDR(clientset *kubernetes.Clientset) (*ClusterConfig, error) {
-	conf := &ClusterConfig{}
-
-	// kubectl get cm -n kube-system kubeadm-config
-	cm, err := clientset.CoreV1().ConfigMaps("kube-system").Get(context.TODO(), "kubeadm-config", metav1.GetOptions{})
-	if err == nil {
-		err = yaml.Unmarshal([]byte(cm.Data["ClusterConfiguration"]), &conf)
-		//fmt.Printf("Kubeadm ClusterConfiguration: %+v\n", conf)
-		return conf, nil
+func GetClusterCIDR(ctx context.Context, client kubernetes.Interface) (*ClusterConfig, error) {
+	cm, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "kubeadm-config", metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get kube-system/kubeadm-config: %w", err)
 	}
-
-	return nil, fmt.Errorf("ERROR: no Kubeadm ClusterConfiguration found\n")
+	var conf ClusterConfig
+	if err := yaml.Unmarshal([]byte(cm.Data["ClusterConfiguration"]), &conf); err != nil {
+		return nil, fmt.Errorf("parse kubeadm ClusterConfiguration: %w", err)
+	}
+	if conf.Networking.PodSubnet == "" || conf.Networking.ServiceSubnet == "" {
+		return nil, fmt.Errorf("kubeadm ClusterConfiguration needs networking.podSubnet and networking.serviceSubnet")
+	}
+	return &conf, nil
 }
 
-func WatchNodeCIDR(clientset *kubernetes.Clientset, onChange func(nodeName, podCIDR string)) error {
-	// watch node配置
-	fmt.Printf("Now watch nodes...\n")
-	nodeWatcher, err := clientset.CoreV1().Nodes().Watch(context.TODO(), metav1.ListOptions{})
+// WatchNodeCIDR delivers the initial state and subsequent updates in the caller's goroutine.
+func WatchNodeCIDR(ctx context.Context, client kubernetes.Interface, nodeName string, onChange func(string) error) error {
+	nodes := client.CoreV1().Nodes()
+	for {
+		if err := watchNode(ctx, nodes, nodeName, onChange); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func watchNode(ctx context.Context, nodes corev1.NodeInterface, nodeName string, onChange func(string) error) error {
+	options := metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", nodeName).String()}
+	initial, err := nodes.List(ctx, options)
 	if err != nil {
+		return fmt.Errorf("list node %q: %w", nodeName, err)
+	}
+	i := slices.IndexFunc(initial.Items, func(node apiv1.Node) bool { return node.Name == nodeName })
+	if i < 0 {
+		return fmt.Errorf("node %q not found", nodeName)
+	}
+	if err := onChange(initial.Items[i].Spec.PodCIDR); err != nil {
 		return err
 	}
 
-	go func() {
-		for event := range nodeWatcher.ResultChan() {
-			p, ok := event.Object.(*apiv1.Node)
+	// Start from the list version so changes during the initial apply are not missed.
+	options.ResourceVersion = initial.ResourceVersion
+	stream, err := nodes.Watch(ctx, options)
+	if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("watch node %q: %w", nodeName, err)
+	}
+	defer stream.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case event, ok := <-stream.ResultChan():
 			if !ok {
-				fmt.Printf("unexpected type\n")
-				continue
+				return nil // The server can close a watch normally; re-list before resuming.
 			}
-			onChange(p.ObjectMeta.Name, p.Spec.PodCIDR)
+			switch event.Type {
+			case watch.Error:
+				err := apierrors.FromObject(event.Object)
+				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
+					return nil
+				}
+				return fmt.Errorf("watch node %q: %w", nodeName, err)
+			case watch.Added, watch.Modified, watch.Deleted:
+				node, ok := event.Object.(*apiv1.Node)
+				if !ok {
+					return fmt.Errorf("watch node %q: unexpected object %T", nodeName, event.Object)
+				}
+				if node.Name != nodeName {
+					continue
+				}
+				if event.Type == watch.Deleted {
+					return fmt.Errorf("node %q deleted", nodeName)
+				}
+				if err := onChange(node.Spec.PodCIDR); err != nil {
+					return err
+				}
+			}
 		}
-	}()
-	return nil
+	}
 }

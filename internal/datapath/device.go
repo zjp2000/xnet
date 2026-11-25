@@ -8,12 +8,14 @@ import (
 	"net"
 	"syscall"
 
+	"github.com/containernetworking/plugins/pkg/ip"
+	"github.com/coreos/go-iptables/iptables"
 	"github.com/vishvananda/netlink"
 
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-const DeviceName = "xnet"
+const deviceName = "xnet"
 
 func mapMacvlanMode(mode string) netlink.MacvlanMode {
 	switch {
@@ -37,114 +39,95 @@ func mapIPVlanMode(mode string) netlink.IPVlanMode {
 	return netlink.IPVLAN_MODE_L2 // l2
 }
 
-func CleanDevices() error {
-	link, err := netlink.LinkByName(DeviceName)
-	if err != nil {
-		fmt.Printf("CleanDevices: no xnet device found, ignore\n")
+func cleanDevice() error {
+	link, err := netlink.LinkByName(deviceName)
+	var notFound netlink.LinkNotFoundError
+	if errors.As(err, &notFound) {
 		return nil
 	}
-
-	fmt.Printf("CleanDevices: delete xnet device...\n")
-	return netlink.LinkDel(link)
-}
-
-func AddDevice(conf subnet.Config) error {
-	link, err := netlink.LinkByName(conf.Master.Master)
 	if err != nil {
-		return err
+		return fmt.Errorf("find %s device: %w", deviceName, err)
 	}
-
-	la := netlink.NewLinkAttrs()
-	la.Name = DeviceName
-	la.ParentIndex = link.Attrs().Index
-
-	if conf.Master.Type == "macvlan" {
-		fmt.Printf("AddDevice: start add macvlan device...\n")
-		link := &netlink.Macvlan{
-			LinkAttrs: la,
-			Mode:      mapMacvlanMode(conf.Master.Mode),
-		}
-
-		if err := netlink.LinkAdd(link); err != nil {
+	switch link.Type() {
+	case "ipvlan":
+		if err := cleanTC(link); err != nil {
 			return err
 		}
-
-		// 设置父接口为混杂模式
-		netlink.SetPromiscOn(link)
-		fmt.Printf("AddDevice: add macvlan device success\n")
-		return nil
+	case "macvlan":
+	default:
+		return fmt.Errorf("refusing to delete %s device of type %s", deviceName, link.Type())
 	}
-
-	if conf.Master.Type == "ipvlan" {
-		fmt.Printf("AddDevice: start add ipvlan device...\n")
-		link := &netlink.IPVlan{
-			LinkAttrs: la,
-			Mode:      mapIPVlanMode(conf.Master.Mode),
-			//Flag: netlink.IPVLAN_FLAG_VEPA, // 此功能依赖外部交换机支持haripin模式
-		}
-
-		if err := netlink.LinkAdd(link); err != nil {
-			return err
-		}
-
-		fmt.Printf("AddDevice: add ipvlan device success\n")
-		return nil
+	if err := netlink.LinkDel(link); err != nil {
+		return fmt.Errorf("delete %s device: %w", deviceName, err)
 	}
-
-	return fmt.Errorf("Unsupported device type")
-}
-
-func UpdateXNetDev(conf subnet.Config) error {
-	fmt.Printf("Update XNet Device..\n")
-	if err := CleanDevices(); err != nil {
-		return fmt.Errorf("ERROR: CleanDevices old config fail - %v\n", err)
-	}
-
-	err := AddDevice(conf)
-	if err != nil {
-		fmt.Printf("AddDevice: Add xnet device failed, err = %v\n", err)
-		return fmt.Errorf("ERROR: Add xnet device fail, err=%+v\n", err)
-	}
-
-	xnetDev, err := netlink.LinkByName(DeviceName)
-	if err != nil {
-		fmt.Printf("AddDevice: Cannot get xnet device err = %v\n", err)
-		return err
-	}
-
-	_, _, nodeIP, _, _, err := subnet.NetworkInfo(&conf)
-	if err != nil {
-		return err
-	}
-
-	// 配置本机地址，直接使用pod掩码
-	_, myip, _ := net.ParseCIDR(conf.PodCIDR)
-	myip.IP = nodeIP
-
-	fmt.Printf("Set XNet Device addr as %s\n", myip.String())
-
-	addr, _ := netlink.ParseAddr(myip.String())
-	err = netlink.AddrAdd(xnetDev, addr)
-	if err != nil {
-		fmt.Printf("AddDevice: Add addr failed, err = %v\n", err)
-	}
-
-	// 使能设备
-	netlink.LinkSetUp(xnetDev)
-
-	// 更新iptables配置
-	UpdateIptables(conf)
-
-	// 更新ipvlan配置
-	if conf.Master.Type == "ipvlan" {
-		err = UpdateIpvlanTcConfig(conf)
-		if err != nil {
-			fmt.Printf("update ipvlan paras failed\n")
-			return fmt.Errorf("update ipvlan paras failed\n")
-		}
-	}
-
 	return nil
+}
+
+func addDevice(master netlink.Link, conf subnet.Config) error {
+	attrs := netlink.NewLinkAttrs()
+	attrs.Name = deviceName
+	attrs.ParentIndex = master.Attrs().Index
+	if conf.Master.Type == "macvlan" {
+		link := &netlink.Macvlan{LinkAttrs: attrs, Mode: mapMacvlanMode(conf.Master.Mode)}
+		if err := netlink.LinkAdd(link); err != nil {
+			return err
+		}
+		return netlink.SetPromiscOn(link)
+	}
+	return netlink.LinkAdd(&netlink.IPVlan{LinkAttrs: attrs, Mode: mapIPVlanMode(conf.Master.Mode)})
+}
+
+// UpdateXNetDev applies an already validated subnet configuration.
+func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err error) {
+	if conf.Master.Type != "macvlan" && conf.Master.Type != "ipvlan" {
+		return fmt.Errorf("unsupported device type %q", conf.Master.Type)
+	}
+	master, err := netlink.LinkByName(conf.Master.Master)
+	if err != nil {
+		return fmt.Errorf("find master device %q: %w", conf.Master.Master, err)
+	}
+	ipt, err := iptables.New()
+	if err != nil {
+		return fmt.Errorf("open iptables: %w", err)
+	}
+	if err := ip.EnableIP4Forward(); err != nil {
+		return fmt.Errorf("enable IPv4 forwarding: %w", err)
+	}
+	if err := cleanDevice(); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, Clean())
+		}
+	}()
+
+	if err := addDevice(master, conf); err != nil {
+		return fmt.Errorf("create %s device: %w", deviceName, err)
+	}
+	link, err := netlink.LinkByName(deviceName)
+	if err != nil {
+		return fmt.Errorf("find new %s device: %w", deviceName, err)
+	}
+	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: nodeAddr}); err != nil {
+		return fmt.Errorf("set %s address to %s: %w", deviceName, nodeAddr, err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		return fmt.Errorf("bring %s up: %w", deviceName, err)
+	}
+	if conf.Master.Type == "ipvlan" {
+		if err := updateTC(master, link, serviceNet); err != nil {
+			return fmt.Errorf("configure ipvlan tc: %w", err)
+		}
+	}
+	if err := updateIptables(ipt, conf); err != nil {
+		return fmt.Errorf("configure XNet iptables rules: %w", err)
+	}
+	return nil
+}
+
+func Clean() error {
+	return errors.Join(cleanDevice(), cleanIptables())
 }
 
 func GetDefaultGatewayInterface() (string, error) {
