@@ -19,6 +19,7 @@ import (
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/klog/v2"
 )
 
 type ClusterConfig struct {
@@ -29,22 +30,19 @@ type ClusterConfig struct {
 }
 
 func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
-	fmt.Printf("Try to get client set.\n")
-	// in-cluster
 	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount"); err == nil {
-		fmt.Printf("Found k8s serviceaccount, try...\n")
 		config, err := rest.InClusterConfig()
 		if err == nil {
-			clientset, err := kubernetes.NewForConfig(config)
+			var clientset *kubernetes.Clientset
+			clientset, err = kubernetes.NewForConfig(config)
 			if err == nil {
-				fmt.Printf("Get InClusterConfig success, use serviceaccount.\n")
+				klog.V(2).InfoS("Using in-cluster Kubernetes configuration")
 				return clientset, nil
 			}
 		}
-		fmt.Printf("Get InClusterConfig fail, try kubeconfig\n")
+		klog.V(2).InfoS("In-cluster Kubernetes configuration failed; falling back to kubeconfig", "err", err)
 	}
 
-	fmt.Printf("use kubeconfig\n")
 	// 如果输入了kubeconfig参数，就使用用户指定的，否则就用home目录的
 	if kubeconfig != "" {
 		if _, err := os.Stat(kubeconfig); err != nil {
@@ -58,9 +56,12 @@ func GetClientSet(kubeconfig string) (*kubernetes.Clientset, error) {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
 	}
 
-	fmt.Printf("Get clientset with kubeconfig success\n")
-	// 实例化clientset对象
-	return kubernetes.NewForConfig(config)
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	klog.V(2).InfoS("Using kubeconfig")
+	return clientset, nil
 }
 
 func GetClusterCIDR(ctx context.Context, client kubernetes.Interface) (*ClusterConfig, error) {

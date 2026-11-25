@@ -5,14 +5,14 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"k8s.io/klog/v2"
 )
 
 func main() {
-	fmt.Println("XNet v0.1")
 	opts, err := parseOptions(os.Args[1:])
 	if err == flag.ErrHelp {
 		return
@@ -21,11 +21,15 @@ func main() {
 		os.Exit(2)
 	}
 
+	defer klog.Flush()
+	klog.InfoS("Starting XNet agent", "version", "v0.1")
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	err = run(ctx, opts)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		klog.ErrorS(err, "XNet agent failed")
+		klog.Flush()
 		os.Exit(1)
 	}
 }

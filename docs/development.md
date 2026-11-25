@@ -121,7 +121,9 @@ git diff --check
 5. 若使用 tc 或 iptables，分别检查规则的所有权和清理行为。
 6. 最后再检查 Kubernetes 对象和 Agent 日志。
 
-调试输出写日志或标准错误，不要污染 CNI 标准输出；标准输出应只返回 CNI 结果。
+`xnetd` 使用 klog 输出结构化日志，写入标准错误。默认显示运行信息和错误；在 DaemonSet 的 `args` 中加 `-v=2` 可查看 Kubernetes 客户端的配置来源及回退原因。
+
+CNI 插件的诊断日志只能写标准错误；标准输出留给 CNI 协议结果和错误。
 
 ## 代码约定
 

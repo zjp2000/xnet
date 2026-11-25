@@ -22,12 +22,9 @@ func updateNeigh(neighs map[string]string, args *skel.CmdArgs) error {
 
 	ifName := "eth0"
 	for k, v := range neighs {
-		//fmt.Printf("Neigh key = %v, value = %v\n", k, v)
-
 		ip := net.ParseIP(k)
 		hw, err := net.ParseMAC(v)
 		if err != nil || ip == nil {
-			//fmt.Printf("Parse Neigh fail, key = %v, value = %v\n", k, v)
 			return fmt.Errorf("Parse neigh arg fail, key = %v, value = %v\n", k, v)
 		}
 
@@ -47,7 +44,6 @@ func updateNeigh(neighs map[string]string, args *skel.CmdArgs) error {
 
 			err = netlink.NeighAdd(neigh)
 			if err != nil {
-				//fmt.Printf("failed to add neigh key = %v, value = %v\n", k, v)
 				return fmt.Errorf("failed to add neigh key = %v, value = %v\n", k, v)
 			}
 			return nil

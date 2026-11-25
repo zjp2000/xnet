@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 
+	"k8s.io/klog/v2"
+
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
@@ -22,5 +24,16 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	if defaults.subnetFile != subnet.DefaultFile || defaults.config.Master.Master != "" ||
 		defaults.config.Master.Type != "macvlan" || defaults.config.Master.Mode != "bridge" {
 		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+}
+
+func TestParseOptionsSetsLogVerbosity(t *testing.T) {
+	defer klog.CaptureState().Restore()
+
+	if _, err := parseOptions([]string{"-v=2"}); err != nil {
+		t.Fatal(err)
+	}
+	if !klog.V(2).Enabled() || klog.V(3).Enabled() {
+		t.Fatal("-v=2 should enable level 2 but not level 3")
 	}
 }

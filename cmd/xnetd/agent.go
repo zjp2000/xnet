@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+	"k8s.io/klog/v2"
 
 	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/kube"
@@ -67,9 +68,10 @@ func run(ctx context.Context, opts options) (err error) {
 				return err
 			}
 		}
-		fmt.Printf("Published %s: podCIDR=%s serviceCIDR=%s nodeCIDR=%s %s/%s mode=%s\n",
-			opts.subnetFile, conf.PodCIDR, conf.ServiceCIDR, conf.NodeCIDR,
-			conf.Master.Type, conf.Master.Master, conf.Master.Mode)
+		klog.InfoS("Published subnet configuration",
+			"subnetFile", opts.subnetFile, "podCIDR", conf.PodCIDR,
+			"serviceCIDR", conf.ServiceCIDR, "nodeCIDR", conf.NodeCIDR,
+			"cniType", conf.Master.Type, "master", conf.Master.Master, "mode", conf.Master.Mode)
 		return nil
 	}
 

@@ -21,7 +21,6 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if err != nil {
 		return err
 	}
-	//fmt.Printf("Netconf info: %+v\n", n)
 
 	conf, err := subnet.ReadConf(n.SubnetFile)
 	if err != nil {
@@ -32,9 +31,6 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate delegate info: %w", err)
 	}
-
-	//fmt.Printf("n.Delegate = %+v\n", n.Delegate)
-	//return fmt.Errorf("return")
 
 	buf, _ := json.Marshal(n.Delegate)
 	path, err := saveContNetConf(args.ContainerID, n.DataDir, buf)
