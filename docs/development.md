@@ -1,12 +1,34 @@
 # XNet 开发与测试指南
 
-本文面向后续实现，当前仓库尚无完整可运行程序。命令和目录会随代码落地调整；新增实现时应同步更新本文。
+首版沿用 Glue 的实现，以下构建命令无需 root。真实网络测试仅在可回滚的虚拟机或测试集群执行。
+
+## 构建与部署示例
+
+```bash
+make                         # 生成 bin/xnet 和 bin/xnetd
+CNI_COMMAND=VERSION ./bin/xnet
+make test                    # 检查 macvlan / ipvlan 的 host-local 委托配置
+```
+
+如需在测试集群验证 DaemonSet，从仓库根目录直接构建镜像，无需先在宿主机编译：
+
+```bash
+make image                        # 构建 xnet:dev
+# make image IMAGE=xnet:my-tag     # 指定镜像名和标签
+```
+
+- 按测试节点的架构构建，并将镜像导入各节点的容器运行时，或推送到节点可访问的镜像仓库并更新清单中的 `image`。
+- 选用 [macvlan](../script/kube-deploy/xnet-macvlan.yaml) 或 [ipvlan L2](../script/kube-deploy/xnet-ipvlan.yaml) 清单之一；把 `-stick-cni-master` 改成测试节点的实际父接口。
+- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点。
+- 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
+
+首版的 `CHECK` 不检查网络状态；上游行为中，`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。回滚、清理、重启恢复和真实连通性均未验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 
 ## 开发前提
 
 建议使用 Linux 主机或 Linux 虚拟机进行网络测试，并准备：
 
-- Go 工具链（版本以项目 `go.mod` 为准）。
+- Go 工具链（版本以项目 `go.mod` 为准）和 Make。
 - root 权限或等价的 `CAP_NET_ADMIN`、`CAP_NET_RAW` 能力。
 - `iproute2`、网络命名空间工具，以及可用的 CNI 测试工具。
 - 至少一个用于测试的父接口；多节点测试还需要可控的二层/三层网络环境。
@@ -27,13 +49,11 @@
 
 ```bash
 gofmt -w ./path/to/changed.go
-go test ./...
-go vet ./...
-go build ./...
+make check build
 git diff --check
 ```
 
-将 `./path/to/changed.go` 替换为本次修改的 Go 文件路径。若项目尚未形成对应的包或命令，应将命令调整为实际入口，并在 README 或本文件中固定下来。需要 root 或内核资源的测试应单独标记，避免普通单元测试隐式修改宿主机。
+将 `./path/to/changed.go` 替换为本次修改的 Go 文件路径。需要 root 或内核资源的测试应单独标记，避免普通单元测试隐式修改宿主机。
 
 ## CNI 手工验收清单
 

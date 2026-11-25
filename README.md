@@ -2,7 +2,7 @@
 
 XNet 是一个面向 Kubernetes 的 CNI 网络插件项目，目标是通过 Linux 原生网络能力构建轻量、可观测、便于扩展的 Pod 网络，并作为持续学习 Kubernetes 网络、CNI 与节点 Agent 开发的工程项目。
 
-> **项目状态：设计与起步阶段。** 当前仓库尚无可运行的 XNet 实现。下文的功能属于目标规划，不代表已经实现或经过性能验证。
+> **项目状态：首版实验基线。** CNI 插件和节点 Agent 已从 Glue 移植。构建和无特权测试不等于真实网络已验证，请勿直接部署到生产节点。
 
 ## 项目目标
 
@@ -14,28 +14,39 @@ XNet 是一个面向 Kubernetes 的 CNI 网络插件项目，目标是通过 Lin
 
 ## 设计方向
 
-XNet 计划由以下部分协同工作：
+XNet 首版沿用 Glue 的组件划分：
 
-- **CNI 插件**：响应容器运行时的 CNI 调用，在 Pod 网络命名空间内创建和配置网络接口，并负责释放资源。
-- **Node Agent**：以 DaemonSet 形式运行在节点上，负责节点网络准备、状态协调和 CNI 安装/配置等工作。
+- [**CNI 插件 `xnet`**](cni-plugins/xnet/)：读取节点子网配置，将 `ADD` / `DEL` 委托给标准 `macvlan` 或 `ipvlan` 插件，由 `host-local` 分配地址。`CHECK` 沿用上游空实现。
+- [**节点 Agent `xnetd`**](xnetd/)：从显式参数或 kubeadm 配置取 CIDR，准备宿主机接口和规则，并写出 `/run/xnet/subnet.json`。提供 DaemonSet 示例。
 
-数据面优先评估 macvlan 和 ipvlan。跨节点通信采用 host-gw 路由模式，直接通过底层网络转发，不使用隧道封装；NetworkPolicy 的规则模型和实现机制需要结合 MVP 的数据面验证后再确定。性能是设计目标，结论应以基准测试数据为准。
+首版保留 Glue 的 IPv4 数据面。host-gw 路由和 NetworkPolicy 是后续规划，未在本版实现。
 
 ## 功能规划
 
 | 能力 | XNet 当前状态 | 规划 |
 | --- | --- | --- |
-| CNI 生命周期与基础测试 | 尚未实现 | MVP 基础 |
-| macvlan | 尚未实现 | 初始数据面选项 |
-| ipvlan L2 | 尚未实现 | 初始数据面选项 |
-| ipvlan L3 | 尚未实现 | 后续阶段 |
+| CNI 生命周期 | 已移植 `ADD` / `DEL`，`CHECK` 为空实现 | 验证回滚、清理与重试 |
+| macvlan / ipvlan L2 | 已移植，委托配置已测试，连通性待测 | 在隔离环境验收 |
+| ipvlan L3 | 保留上游模式选项，未验收 | 后续验证 |
 | 跨节点 host-gw 路由 | 尚未实现 | 后续实现与验证 |
 | NetworkPolicy | 尚未实现 | 后续阶段 |
-| Node Agent | 尚未实现 | 随 MVP 明确职责并逐步实现 |
+| 节点 Agent | 已移植，集群部署待测 | 验证启动、重启与清理 |
 
-## 参考项目
+## 构建
 
-XNet 的初始实现参考 [Glue](https://github.com/understanding-k8s-network-system/glue)，其代码用于学习 macvlan/ipvlan、CNI 调用、节点配置及 Linux 网络设备操作。Glue 是参考原型，不是 XNet 的代码或功能状态说明；XNet 会以独立、可测试、逐步演进的实现为目标。
+在装有 Go 和 Make 的 Linux 上运行：
+
+```bash
+make
+make check
+CNI_COMMAND=VERSION ./bin/xnet
+```
+
+`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建 `xnet:dev`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
+
+## 代码来源
+
+首版直接移植 [Glue @ `afb7491`](https://github.com/understanding-k8s-network-system/glue/tree/afb7491e311cc7d03697dc4c6d67f1889392ba12)，保留其 [Apache 2.0 许可证](LICENSE)。本次仅适配项目命名、构建和部署配置，并修正静态检查问题；数据面和地址分配逻辑沿用上游。
 
 ## 开发文档
 

@@ -1,6 +1,6 @@
 # XNet 架构草案
 
-本文记录 XNet 的目标架构，不是现有实现说明。仓库目前尚无可运行组件，以下设计应在 MVP 实验中验证后再固化。
+本文记录 XNet 的目标架构。当前首版直接移植自 Glue，实际能力见 [README](../README.md)；下文的严格校验、回滚、协调等是后续验收目标。
 
 ## 目标与边界
 
@@ -78,4 +78,4 @@ Kubernetes API（节点/集群网络配置）
 
 ## 参考实现的使用方式
 
-[Glue](https://github.com/understanding-k8s-network-system/glue) 可用于理解参考原型的设备操作、节点配置及 CNI delegate 思路。XNet 设计时应额外关注配置校验、错误传播、幂等清理、状态恢复、测试覆盖和各组件的资源所有权；参考实现中的行为不应未经验证直接视为 XNet 的设计约束。
+首版沿用 [Glue](https://github.com/understanding-k8s-network-system/glue) 的设备操作、节点配置与 CNI 委托机制。Agent 默认通过 `/run/xnet/subnet.json` 交付配置，CNI 将每个容器的委托配置写入 `/var/lib/cni/xnet` 供 `DEL` 使用。配置校验、错误传播、幂等清理、状态恢复及资源所有权仍需后续验证和完善。
