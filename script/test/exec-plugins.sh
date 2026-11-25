@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Adapted from Glue for XNet (see docs/development.md).
+# Modified for XNet; see NOTICE.
 set -e
 if [[ ${DEBUG:-0} == 1 ]]; then set -x; fi
 

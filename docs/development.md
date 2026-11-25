@@ -1,6 +1,6 @@
 # XNet 开发与测试指南
 
-首版沿用 Glue 的实现，以下构建命令无需 root。真实网络测试仅在可回滚的虚拟机或测试集群执行。
+以下构建命令无需 root。真实网络测试仅在可回滚的虚拟机或测试集群执行。
 
 ## 构建与部署示例
 
@@ -23,18 +23,18 @@ make image                        # 构建 xnet:dev
 - 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点。
 - 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
 
-首版的 `CHECK` 不检查网络状态；上游行为中，`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。回滚、清理、重启恢复和真实连通性均未验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
+当前 `CHECK` 不检查网络状态；`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。回滚、清理、重启恢复和真实连通性均未验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 
 ## 单机 CNI 测试脚本
 
-[`script/test/`](../script/test/) 同步自 [Glue @ `afb7491`](https://github.com/understanding-k8s-network-system/glue/tree/afb7491e311cc7d03697dc4c6d67f1889392ba12/script/test)，用来在不启动 Agent 的情况下手动验证 CNI。**仅在可回滚的 Linux 测试机运行**。先执行 `make build`，准备 `jq`、`iproute2` 和 `/opt/cni/bin/` 下的 `ipvlan`、`host-local`，再按实际父接口和测试网段修改 [`subnet-example.json`](../script/test/subnet-example.json)。
+[`script/test/`](../script/test/) 用来在不启动 Agent 的情况下手动验证 CNI。**仅在可回滚的 Linux 测试机运行**。先执行 `make build`，准备 `jq`、`iproute2` 和 `/opt/cni/bin/` 下的 `ipvlan`、`host-local`，再按实际父接口和测试网段修改 [`subnet-example.json`](../script/test/subnet-example.json)。
 
 ```bash
 sudo ./script/test/priv-net-run.sh ip addr
 sudo ./script/test/docker-run.sh busybox ip addr  # 需要本机 Docker，前台运行
 ```
 
-脚本默认只执行 `basic-test.conf`，从仓库 `bin/` 和 `/opt/cni/bin/` 查找插件。可用 `CNI_PATH` 指定其他绝对路径，或用 `NETCONFPATH` 显式指定独立的测试配置目录（读取其中所有 `.conf`，不要指向集群配置）。`ipvlan-ext.conf` 是上游参考，不会默认执行；XNet 不提供 `ipvlan-ext` 二进制。
+脚本默认只执行 `basic-test.conf`，从仓库 `bin/` 和 `/opt/cni/bin/` 查找插件。可用 `CNI_PATH` 指定其他绝对路径，或用 `NETCONFPATH` 显式指定独立的测试配置目录（读取其中所有 `.conf`，不要指向集群配置）。
 
 `cleanup.sh` 只清除 `test-xnet` 的委托缓存和 IPAM 分配记录。仅在测试容器与网络命名空间都已清理后使用，避免释放仍在使用的地址。
 

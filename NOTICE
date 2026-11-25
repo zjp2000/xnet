@@ -1,0 +1,7 @@
+XNet
+
+Portions of XNet are derived from Glue (revision afb7491e311cc7d03697dc4c6d67f1889392ba12):
+https://github.com/understanding-k8s-network-system/glue
+
+These portions have been modified for XNet and are distributed under the
+Apache License, Version 2.0. See LICENSE.

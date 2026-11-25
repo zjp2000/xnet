@@ -1,4 +1,4 @@
-// Adapted from Glue for XNet (see README.md).
+// Modified for XNet; see NOTICE.
 
 package main
 

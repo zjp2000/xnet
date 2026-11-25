@@ -1,4 +1,4 @@
-# Adapted from Glue for XNet (see README.md).
+# Modified for XNet; see NOTICE.
 FROM golang:1.27.4-bookworm AS build
 WORKDIR /src
 
@@ -17,5 +17,5 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/bin/xnet /src/bin/xnetd /bin/
-COPY LICENSE /usr/share/doc/xnet/LICENSE
+COPY LICENSE NOTICE /usr/share/doc/xnet/
 CMD ["/bin/xnetd"]

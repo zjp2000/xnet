@@ -1,4 +1,4 @@
-// Adapted from Glue for XNet (see README.md).
+// Modified for XNet; see NOTICE.
 module github.com/zjp2000/xnet
 
 go 1.15

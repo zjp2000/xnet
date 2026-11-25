@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Adapted from Glue for XNet (see README.md).
+# Modified for XNet; see NOTICE.
 set -e
 cd "$(dirname "$0")"
 

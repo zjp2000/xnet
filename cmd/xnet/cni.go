@@ -1,4 +1,4 @@
-// Adapted from Glue for XNet (see README.md).
+// Modified for XNet; see NOTICE.
 
 package main
 
@@ -81,6 +81,6 @@ func cmdDel(args *skel.CmdArgs) error {
 }
 
 func cmdCheck(args *skel.CmdArgs) error {
-	// shortcut: Glue's CHECK is a no-op; verify delegate state before production use.
+	// shortcut: CHECK is a no-op; verify delegate state before production use.
 	return nil
 }
