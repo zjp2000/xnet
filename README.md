@@ -1,67 +1,120 @@
 # XNet
 
-XNet 是一个面向 Kubernetes 的 CNI 网络插件项目，目标是通过 Linux 原生网络能力构建轻量、可观测、便于扩展的 Pod 网络，并作为持续学习 Kubernetes 网络、CNI 与节点 Agent 开发的工程项目。
+XNet 是一个面向 Kubernetes 的实验性 CNI 网络插件，基于 Linux 原生的 **macvlan** 和 **ipvlan** 为 Pod 提供 IPv4 网络接入，无需隧道封装。
 
-> **项目状态：首版实验基线。** 构建和无特权测试不等于真实网络已验证，请勿直接部署到生产节点。
+> [!WARNING]
+> **当前处于实验阶段**，尚未完成真实 Kubernetes 集群的端到端验收。
+> 部署 XNet 会修改宿主机的网卡、路由、IPv4 转发以及 `iptables` / `tc` 规则。请仅在**可回滚的测试环境**中使用，切勿与现有 CNI 混用。
 
-## 项目目标
+## 目录
 
-- 以 CNI 标准为入口，为 Pod 配置网络，并正确处理 ADD、DEL、CHECK 等生命周期操作。
-- 先支持基于 Linux macvlan、ipvlan 的节点内网络接入，逐步完善地址管理和节点协同。
-- 逐步完善 ipvlan L3S、跨节点 host-gw 路由以及 Kubernetes NetworkPolicy。
-- 保持实现简洁、职责清楚，并通过测试和可复现的实验验证网络行为与性能。
-- 通过 Node Agent 管理节点侧网络准备与配置；当前不引入 Operator/CRD，优先保持组件精简。
+- [核心组件](#核心组件)
+- [三种数据面模式对比](#三种数据面模式对比)
+- [快速开始](#快速开始)
+- [本地测试](#本地测试)
+- [文档导航](#文档导航)
+- [许可证](#许可证)
 
-## 设计方向
+---
 
-XNet 由两个组件组成：
+## 核心组件
 
-- [**CNI 插件 `xnet`**](cmd/xnet/)：读取节点子网配置，将 `ADD` / `DEL` 委托给标准 `macvlan` 或 `ipvlan` 插件，由 `host-local` 分配地址。`CHECK` 目前为空实现。
-- [**节点 Agent `xnetd`**](cmd/xnetd/)：从显式参数或 kubeadm 配置取 CIDR，准备宿主机接口和规则，并写出 `/run/xnet/subnet.json`。提供 DaemonSet 示例。
+XNet 由两个二进制组成，分别负责**节点网络准备**与 **Pod 网络接入**：
 
-当前数据面仅支持 IPv4，部署模式仅有 macvlan `bridge`、ipvlan `l2` 和 `l3s`。IPvLAN L3S 与 host-gw 已通过隔离网络命名空间的双节点测试；真实 Kubernetes 集群仍待验收。NetworkPolicy 尚未实现。
-
-## 功能规划
-
-| 能力 | XNet 当前状态 | 规划 |
+| 组件 | 源码目录 | 职责说明 |
 | --- | --- | --- |
-| CNI 生命周期 | 已实现 `ADD` / `DEL`，`CHECK` 为空实现 | 验证回滚、清理与重试 |
-| macvlan bridge / ipvlan L2 | 委托配置已测试，连通性待测 | 在隔离环境验收 |
-| ipvlan L3S | 已实现，隔离环境通过 CNI、Pod 连通性、出口 NAT 和清理测试 | 真实集群验收 |
-| 跨节点 host-gw 路由 | 已实现，监听所有 Node 并协调远端路由 | 验证真实集群收敛及故障恢复 |
-| NetworkPolicy | 尚未实现 | 后续阶段 |
-| 节点 Agent | 已实现，集群部署待测 | 验证启动、重启与清理 |
+| **`xnetd`**（Node Agent） | [`cmd/xnetd/`](cmd/xnetd/) | 以 DaemonSet 运行在每个节点。从 Kubernetes（`kubeadm-config` 与 Node 对象）或命令行参数获取 CIDR，配置宿主机数据面（`xnet` 接口、路由、NAT / TC 规则），默认将节点子网配置发布到 `/run/xnet/subnet.json`。 |
+| **`xnet`**（CNI 插件） | [`cmd/xnet/`](cmd/xnet/) | 由容器运行时调用。读取 `/run/xnet/subnet.json`，委托标准 `macvlan` / `ipvlan` 插件创建或清理 Pod 网卡，并由 `host-local` 分配 IP。已实现 `ADD` 和 `DEL`（`CHECK` 暂未校验实际网络状态）。 |
 
-## IPvLAN L3S 试用
+---
 
-直接选择 [IPvLAN L3S 清单](script/kube-deploy/xnet-ipvlan-l3s.yaml)，无需修改 L2 清单。L3S 使用每节点 PodCIDR 掩码、无网关默认路由和 host-gw；节点的 IPv4 InternalIP 必须在选定父接口上直接可达。普通 `l3` 仅保留内部实现，不再是部署选项。不同模式不能在同一父接口混用，切换前应清理旧 Pod 和数据面。
+## 三种数据面模式对比
 
-隔离测试和限制详见[开发与测试指南](docs/development.md#双节点-ipvlan-l3s-测试脚本)。
+XNet 提供三种数据面模式，**同一集群只能选择其中一种部署**：
 
-## 构建
+| 模式 | 适用场景与跨节点方式 | 核心机制 | 当前验证状态 | 部署清单 |
+| --- | --- | --- | --- | --- |
+| **[macvlan bridge](docs/macvlan-bridge.md)** | 节点处于**同一二层网络**，且底层网络允许同一网口出现多个源 MAC | 宿主机 `xnet` 作为 Pod 真实默认网关；跨节点直接 ARP 互通 | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-macvlan.yaml`](script/kube-deploy/xnet-macvlan.yaml) |
+| **[ipvlan L2](docs/ipvlan-l2.md)** | 节点处于**同一二层网络**，但底层限制单网口多 MAC（子接口与父接口共享 MAC） | Pod 使用静态邻居指向虚拟网关，父接口通过 `tc` 重定向回宿主机 `xnet` | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-ipvlan.yaml`](script/kube-deploy/xnet-ipvlan.yaml) |
+| **[ipvlan L3S](docs/ipvlan-l3s.md)** | 节点三层直连，追求更简洁的数据面（无虚拟网关、无 TC） | 节点间通过 `host-gw` 路由转发（要求各节点 IPv4 InternalIP 在父接口上直接可达） | **双节点 netns 测试已通过**（覆盖 `ADD`/`DEL`、同/跨节点连通性、出口 SNAT、模拟 ClusterIP DNAT） | [`xnet-ipvlan-l3s.yaml`](script/kube-deploy/xnet-ipvlan-l3s.yaml) |
 
-在装有 Go 和 Make 的 Linux 上运行：
+> [!NOTE]
+> **当前限制**
+> - 仅支持 **IPv4**，暂不支持 IPv6 和 Kubernetes `NetworkPolicy`。
+> - 普通 ipvlan `l3` 模式仅保留在内部代码中，不可作为部署选项。
+> - 双节点隔离环境中的模拟 ClusterIP 测试，不代表真实 `kube-proxy`、NodePort 或 HostPort 已完成验收。
+
+---
+
+## 快速开始
+
+### 1. 本地构建与静态检查
+
+在 Linux 环境中安装 Go（版本见 [`go.mod`](go.mod)）和 `make`，在仓库根目录执行（无需 root）：
 
 ```bash
-make         # 构建 bin/xnet 和 bin/xnetd
-make fmt     # 格式化 Go 源码
-make check   # 检查 Go 格式和配置语法，运行 Go 测试、vet 和 CNI VERSION（需要 jq，无需 root）
+make build   # 编译生成 bin/xnet 和 bin/xnetd
+make check   # 检查格式与配置语法，运行 Go 单元测试、vet 和 CNI VERSION 冒烟检查
 ```
 
-未安装 `jq` 时可单独运行 `make test vet`。`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建镜像，再用 `make push` 推送到 `192.168.20.1`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
+> [!TIP]
+> `make check` 依赖 `jq`，不会执行需要 root 的网络测试。如果本机未安装 `jq`，可运行 `make test vet`。运行 `make help` 查看全部构建目标。
 
-在 Linux 测试虚拟机中，用 [`make test-xnetd`](docs/development.md#单机-xnetd-测试脚本) 验证 Agent 启动和退出清理，无需 Kubernetes。
+### 2. 部署到测试集群
+
+**部署前检查清单：**
+
+1. 集群为可回滚的 `kubeadm` 测试集群，且 `kube-proxy` 运行在 **`iptables` 模式**。
+2. 每个节点的 `/opt/cni/bin` 已安装对应的标准 `macvlan` 或 `ipvlan` 插件，以及 `host-local` 和 `portmap`。
+3. 已修改所选清单中的两个配置项：
+   - `-stick-cni-master`：改为节点的实际父网卡名（默认 `eth0`）。
+   - `image`：改为所有节点都能拉取的 XNet 镜像地址（自行构建推送请参阅[开发指南：构建、推送与集群部署](docs/development.md#3-构建推送与集群部署)）。
+
+> [!CAUTION]
+> 三份部署清单**共用相同的资源名称**。请只选择**一份**清单执行 `kubectl apply -f`，不要对整个 `script/kube-deploy/` 目录执行 apply。切换数据面模式前，务必先清理旧 Pod 和宿主机数据面。
+
+确认 `kubectl` 指向目标测试集群后，执行部署（以下以 **ipvlan L2** 为例，使用其他模式时替换 YAML 路径即可）：
+
+```bash
+kubectl apply -f script/kube-deploy/xnet-ipvlan.yaml
+kubectl -n kube-system rollout status daemonset/kube-xnet-ds --timeout=2m
+```
+
+---
+
+## 本地测试
+
+无需搭建完整 Kubernetes 集群，即可在可回滚的 Linux 测试虚拟机上验证核心功能：
+
+- **单机 Agent 冒烟测试**：运行 `make test-xnetd`，在独立网络命名空间内依次验证三种模式的接口创建、iptables/TC 规则和退出清理。详见[单机 xnetd 测试脚本](docs/development.md#单机-xnetd-测试脚本)。
+- **双节点 ipvlan L3S 隔离测试**：运行 `ipvlan-l3-smoke.sh`，在模拟双节点环境中验证真实 `xnetd` + `xnet` CNI、host-gw 路由、Pod 互通、出口 SNAT 与模拟 Service DNAT。详见[双节点 ipvlan L3S 测试脚本](docs/development.md#双节点-ipvlan-l3s-测试脚本)。
+
+---
+
+## 文档导航
+
+### 架构与规划
+
+- [架构设计](docs/architecture.md) — 组件职责边界、当前实现状态、CNI 生命周期与待确认设计问题
+- [开发路线图](docs/roadmap.md) — 分阶段演进计划、当前进度与验收标准
+
+### 数据面详解
+
+- [macvlan bridge](docs/macvlan-bridge.md) — 二层桥接模式地址规划、流量路径与排障
+- [ipvlan L2](docs/ipvlan-l2.md) — 共享 MAC 下的虚拟网关、静态邻居与 TC 重定向原理
+- [ipvlan L3S](docs/ipvlan-l3s.md) — 节点路由型数据面、host-gw 路由与本地 Service 回流 SNAT
+
+### 开发与排障
+
+- [开发与测试指南](docs/development.md) — 环境准备、构建部署、测试脚本、手工验收清单与排障手册
+
+> 提交变更时，请在 PR 或提交说明中注明：**适用场景、已知限制、验证方式及未覆盖的行为**。
+
+---
 
 ## 许可证
 
-本项目采用 [Apache 2.0](LICENSE) 许可证。镜像本身不包含许可证文件；重新分发镜像时，请同时提供许可证副本。
+本项目采用 [Apache License 2.0](LICENSE) 许可协议。
 
-## 开发文档
-
-- [架构草案](docs/architecture.md)：组件职责、CNI 生命周期与待定设计点。
-- [开发路线图](docs/roadmap.md)：分阶段目标和验收标准。
-- [开发与测试指南](docs/development.md)：建议的本地开发流程、测试层次和调试检查项。
-
-## 贡献与状态
-
-项目仍在起步阶段，目录结构、API、网络配置格式和数据面实现都可能调整。提交实现时，请同时说明适用场景、限制、测试方式及尚未覆盖的行为；不要将未验证的网络能力或性能数据描述为已支持。
+> [!NOTE]
+> 构建出的容器镜像默认不包含 `LICENSE` 文件；如需重新分发镜像，请随附许可证副本。

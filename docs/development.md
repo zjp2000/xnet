@@ -1,195 +1,242 @@
 # XNet 开发与测试指南
 
-以下构建命令无需 root。真实网络测试仅在可回滚的虚拟机或测试集群执行。
+> [!WARNING]
+> 本地构建与静态检查**无需 root**。所有涉及真实网卡、路由、`iptables` / `tc` 的网络测试与集群部署，请**仅在可回滚的 Linux 测试虚拟机或测试集群**中执行，切勿在生产节点试跑。
 
-## 构建与部署示例
+## 目录
+
+- [1. 环境准备](#1-环境准备)
+- [2. 本地构建与提交前检查](#2-本地构建与提交前检查)
+- [3. 构建、推送与集群部署](#3-构建推送与集群部署)
+- [4. 测试脚本指南](#4-测试脚本指南)
+  - [单机 xnetd 测试脚本](#单机-xnetd-测试脚本)
+  - [双节点 IPvLAN L3S 测试脚本](#双节点-ipvlan-l3s-测试脚本)
+  - [单机 CNI 测试脚本](#单机-cni-测试脚本)
+- [5. 推荐开发顺序与代码约定](#5-推荐开发顺序与代码约定)
+- [6. 手工验收清单与测试矩阵](#6-手工验收清单与测试矩阵)
+- [7. 排障与日志](#7-排障与日志)
+
+---
+
+## 1. 环境准备
+
+建议在 Linux 主机或 Linux 虚拟机中进行开发与网络实验，并准备以下环境：
+
+- **基础构建工具**：Go 工具链（版本以 [`go.mod`](../go.mod) 为准）、`make`、`jq`（脚本与配置校验需要）。
+- **网络实验权限**：`root` 权限或等价的 `CAP_NET_ADMIN`、`CAP_NET_RAW` 能力。
+- **网络与 CNI 工具**：`iproute2`（`ip`、`tc`）、`iptables`、网络命名空间工具，以及标准 CNI 插件（`macvlan` / `ipvlan`、`host-local`、`portmap`）。
+- **测试网络资源**：至少一个可用于实验的父接口和独立测试网段；多节点实验还需要可控的二层/三层底层网络。
+
+> [!TIP]
+> 实验前确认测试机支持快照回滚或重启恢复；每次网络实验建议记录**内核版本、父网卡名、网段、MTU 与容器运行时版本**，便于复现和对比。
+
+---
+
+## 2. 本地构建与提交前检查
+
+### 常用开发命令（无需 root）
 
 ```bash
-make build                   # 生成 bin/xnet 和 bin/xnetd
-make smoke                   # 构建并运行 CNI VERSION，无需 root
-make test                    # 运行 Go 单元测试
-make check-scripts           # 只检查 Shell 和 JSON 配置语法，需要 jq
+make build           # 编译生成 bin/xnet 和 bin/xnetd
+make smoke           # 构建并执行 CNI VERSION 冒烟检查
+make test            # 运行 Go 单元测试
+make check-scripts   # 仅检查 Shell 和 JSON 配置语法（需要 jq）
 ```
 
-如需在测试集群验证 DaemonSet，请先确认所选清单的 `-stick-cni-master` 是测试节点的实际父接口，再从仓库根目录运行（需要 Docker 和 `kubectl`，无需先在宿主机编译）：
+### 每次提交前必跑
 
 ```bash
+make fmt             # 格式化 Go 源码
+make check           # 运行格式检查、脚本/JSON 语法检查、单元测试、go vet 与 CNI VERSION 冒烟
+git diff --check     # 检查行尾空白与冲突标记
+```
+
+> [!NOTE]
+> `make check` 不会修改源码，也不会执行需要 root 的特权网络测试脚本，可放心在日常开发机上运行（依赖 `jq`）。
+
+---
+
+## 3. 构建、推送与集群部署
+
+### 一键构建、推送并部署到测试集群
+
+需要本机已安装 Docker 和 `kubectl`（无需提前在宿主机执行 `make build`）。请先确认所选清单中的 `-stick-cni-master` 与测试节点实际父网卡一致，然后在仓库根目录**任选以下一种模式**执行：
+
+```bash
+# 1. 部署 IPvLAN L2（默认清单：script/kube-deploy/xnet-ipvlan.yaml）
 make k8s-deploy K8S_CONTEXT=xnet-test
+
+# 2. 部署 macvlan bridge
 make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvlan.yaml
-```
 
-- 必须用 `K8S_CONTEXT` 显式指定测试集群；目标在构建和推送前检查该上下文是否存在，不会使用当前上下文作为默认值。目标在内存中替换清单的镜像，然后构建、推送同一镜像并执行 `kubectl apply`，不会改写源 YAML。默认使用 [ipvlan L2 清单](../script/kube-deploy/xnet-ipvlan.yaml)；上面的第二条命令改用 [macvlan 清单](../script/kube-deploy/xnet-macvlan.yaml)，两条任选其一。
-- 默认镜像为 `192.168.20.1/xnet:<Git 短提交号>`，未提交的改动不会改变标签。可用 `IMAGE` 指定完整镜像名；不要复用旧标签，以免节点在 `IfNotPresent` 策略下继续使用缓存的旧镜像。若只构建和推送、不部署，运行 `make image && make push`，覆盖 `IMAGE` 时两次使用同一个值。
-- 按测试节点的架构构建，并确保所有节点都能从镜像仓库拉取镜像。如果仓库仅提供 HTTP，需在构建机的 Docker 和各节点的容器运行时中允许访问该 HTTP 仓库。
-- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR，L2 还需要 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 通过 `NODE_NAME`（未设置时使用主机名）定位本节点，macvlan bridge 和 ipvlan L2 只监听本节点，ipvlan L3S 监听全部 Node；watch 断开后恢复监听，不可恢复的错误则退出，由 DaemonSet 重启。
-- 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
-
-Agent 先校验 IPv4 CIDR，数据面配置成功后才原子发布 `subnet.json`。变更 CIDR 时会撤下旧配置，在重建期间 CNI `ADD` 可能暂时失败。
-
-macvlan bridge 和 ipvlan L2 均为经 CNI 父接口出站的本节点 Pod 流量提供 IPv4 SNAT（`MASQUERADE`），集群外目标看到的是节点的出口地址。目的为 Pod 网段或原始目的为 Service 网段的流量不匹配这条规则。若实际出口不是 CNI 父接口，需另行配置出口 SNAT 或回程路由。
-
-ipvlan L2 的默认网关是虚拟下一跳：CNI 在 Pod 中写入静态邻居，节点通过 `tc flower` 按目的 MAC 将流量导入 `xnet`，再走宿主机路由。节点内核需支持 `cls_flower`。升级后需重建缺少默认网关静态邻居的已有 Pod。
-
-## IPvLAN L3S
-
-选择 [ipvlan L3S 清单](../script/kube-deploy/xnet-ipvlan-l3s.yaml)：
-
-```bash
+# 3. 部署 IPvLAN L3S
 make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvlan-l3s.yaml
 ```
 
-L3S 与 macvlan bridge、ipvlan L2 清单共用资源名称，三个清单只能选择其一部署。内核需具备 IPvLAN 的 `CONFIG_IPVLAN_L3S` 和相应 conntrack/NAT 支持。
+> [!IMPORTANT]
+> **三份清单共用资源名称，同一集群只能部署其中一份。**
+> 同一父接口不能同时运行不同的 IPvLAN 模式；从旧版普通 `l3` 迁移，或在 macvlan / L2 / L3S 之间切换时，必须**先清理已有 Pod 和宿主机旧数据面**，不可直接滚动切换。
 
-例如，集群 PodCIDR 为 `172.24.0.0/21`：
+### 镜像与参数说明
 
-| 项目 | Node A | Node B |
-| --- | --- | --- |
-| IPv4 InternalIP | `192.168.20.101` | `192.168.20.102` |
-| Node PodCIDR | `172.24.0.0/24` | `172.24.1.0/24` |
-| 宿主机 xnet | `172.24.0.1/24` | `172.24.1.1/24` |
-| Pod 分配范围 | `172.24.0.2–254` | `172.24.1.2–254` |
+- **`K8S_CONTEXT` 必填**：`make k8s-deploy` 会校验该上下文是否存在，不会默认使用当前上下文，防止误操作到其他集群。它在内存中临时替换清单里的镜像地址，不会改写源码中的 YAML 文件。
+- **镜像标签规则**：默认镜像为 `192.168.20.1/xnet:<Git 短提交号>`（**未提交改动不会改变标签**）。可通过 `IMAGE=<完整镜像名>` 覆盖；由于清单采用 `IfNotPresent` 拉取策略，**不要复用旧标签**，以免节点继续运行缓存的旧镜像。
+- **仅构建与推送（不部署）**：执行 `make image && make push`（若覆盖 `IMAGE`，两次命令须传相同的值）。
+- **架构与仓库连通性**：按测试节点 CPU 架构构建，确保所有节点均可拉取镜像；若使用纯 HTTP 私有仓库，需在构建机 Docker 和各节点容器运行时中显式允许访问该 HTTP 仓库。
 
-Pod 只有节点网段直连路由和 `default dev eth0`，不使用 L2 的虚拟下一跳。宿主机通过 xnet 访问本地 Pod，并通过 host-gw 访问远端：
+### 集群前置条件与运行期行为
 
-```bash
-# Node A 示例
-ip route show proto 200
-# 172.24.1.0/24 via 192.168.20.102 dev eth0
-```
+| 检查项 | 要求与说明 |
+| --- | --- |
+| **集群与 `kube-proxy`** | 基于 `kubeadm`（存在 `kube-system/kubeadm-config` 且 Node 已分配 `spec.podCIDR`）；`kube-proxy` 使用 `iptables` 模式（L2 模式依赖 `KUBE-MARK-MASQ` 链）；镜像内 `iptables` 后端必须与宿主机一致。 |
+| **节点 CNI 插件** | 测试节点 `/opt/cni/bin` 已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local` 和 `portmap`。 |
+| **内核能力** | IPvLAN L2 需内核支持 `cls_flower`；IPvLAN L3S 需开启 `CONFIG_IPVLAN_L3S` 及对应 conntrack/NAT 支持。 |
+| **Agent 节点监听行为** | 通过 `NODE_NAME`（未设置时回退主机名）识别本节点。macvlan bridge 和 IPvLAN L2 仅监听本节点；IPvLAN L3S 监听全部 Node。Watch 断开自动重连；遇到不可恢复错误（如 L3S 路由冲突或不可达下一跳）则报错退出，由 DaemonSet 重启。 |
+| **宿主机改动与 CIDR 变更** | Agent 会写入 CNI 二进制/配置并修改 IPv4 转发、网卡、iptables/tc/路由，**切勿与现有 CNI 混用**。数据面就绪后才原子发布 `/run/xnet/subnet.json`；CIDR 变更时会先撤下旧配置，重建期间 CNI `ADD` 可能短暂失败。 |
+| **出口 SNAT 边界** | 三种模式均只为经 CNI 父接口出站的本节点 Pod 外部流量做 `MASQUERADE`（排除 Pod 网段和原始目的为 Service 网段的流量）；若实际默认出口不是 CNI 父接口，需另配出口 SNAT 或回程路由。 |
+| **已知未完善行为** | 当前 `CHECK` 不校验网络状态；L3S 默认路由配置失败会回滚委托 `ADD`（`DEL` 失败保留缓存供重试）；IPvLAN L2 的静态邻居写入失败暂不返回给运行时，且升级后需重建缺少默认网关静态邻居的旧 Pod。真实集群中的故障回滚、重启恢复、Pod/Service/NodePort/HostPort 连通性仍待验收。 |
 
-- 要求所有 Node 的首个 IPv4 InternalIP 在 CNI 父接口上直接可达，PodCIDR 互不重叠。协议号 `200` 在 main 路由表中保留给 XNet；Agent 重启、退出及 Node 删除会清理所属路由，不覆盖其他组件的同前缀或更具体路由；发现路由冲突或不可达下一跳时 Agent 会报错退出。显式 `-pod-cidr/-node-cidr/-service-cidr` 测试模式不监听 Kubernetes；需自行管理远端路由。
-- L3S 对本节点 Pod 经父接口的集群外流量做 MASQUERADE，排除集群 PodCIDR 和原始目的为 ServiceCIDR 的流量；经其他接口出站仍需另配规则。由 kube-proxy 处理 Service DNAT；如果目的为本节点 Pod Endpoint，XNet 另在 xnet 出口做 MASQUERADE，保证回包进入宿主机做反向 NAT。已验证模拟 DNAT，但实际 kube-proxy、NodePort、HostPort 及非 Pod Endpoint 场景尚未验收。
-- 同一父接口不能同时运行不同的 IPvLAN 模式。从旧版普通 `l3` 迁移或在 L2 和 L3S 间切换时，先清理已有 Pod 和旧数据面，再部署新模式；不能直接滚动切换。
+> 各模式详细的地址规划、流量路径与规则展开，请直接参阅：[macvlan bridge](macvlan-bridge.md) · [IPvLAN L2](ipvlan-l2.md) · [IPvLAN L3S](ipvlan-l3s.md)。
 
-当前 `CHECK` 不检查网络状态；L3S 的默认路由配置失败会回滚委托 ADD，DEL 失败保留缓存供重试；L2 的 ipvlan 邻居设置失败仍不会返回给运行时。真实集群里的故障回滚、重启恢复和 Pod 连通性待验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
+---
 
-## 单机 xnetd 测试脚本
+## 4. 测试脚本指南
 
-在可回滚的 **Linux 测试虚拟机**中，安装 `iproute2`（`ip` 和 `tc`）、`iptables`、`jq` 后运行：
+### 单机 xnetd 测试脚本
+
+在可回滚的 **Linux 测试虚拟机**中，安装 `iproute2`（`ip`、`tc`）、`iptables`、`jq` 后运行：
 
 ```bash
 make test-xnetd
+# 若二进制已编译，也可直接执行：
+sudo ./script/test/xnetd-smoke.sh
 ```
 
-目标先构建二进制，非 root 用户只在运行脚本时用 `sudo`。已有二进制时，可直接执行 `sudo ./script/test/xnetd-smoke.sh`。
+- **权限处理**：`make test-xnetd` 会先以普通用户编译二进制，仅在运行脚本时调用 `sudo`。
+- **测试内容**：在独立网络命名空间中利用临时 `veth`、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 **macvlan bridge**、**IPvLAN L2**（含再次启动）和 **IPvLAN L3S**；核对 `subnet.json`、`xnet` 接口、iptables/tc 规则及收到 `SIGTERM` 后的退出清理，失败时打印 Agent 日志。
+- **测试边界**：无需 Kubernetes 或标准 CNI 插件，不修改宿主机 CNI 目录；**不验证**真实 Pod/Service 连通性或 Kubernetes Watch（`make check` 不包含此脚本）。
 
-脚本在独立网络命名空间里使用临时 veth、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 macvlan bridge、ipvlan L2（含再次启动）和 ipvlan L3S。它检查 `subnet.json`、`xnet` 接口、iptables/tc 规则和 `SIGTERM` 后的清理，失败时输出可用的 Agent 日志。不需要 Kubernetes 或 CNI 插件，不写本机 CNI 目录；不验证真实 Pod/Service 连通性或 Kubernetes watch。`make check` 不执行该测试。
+### 双节点 IPvLAN L3S 测试脚本
 
-## 双节点 IPvLAN L3S 测试脚本
-
-在可回滚的 Linux 测试 VM 中，除上述工具外还需 `ping`、`python3` 和标准 `ipvlan`、`host-local` CNI 插件（默认 `/opt/cni/bin`）：
+在可回滚的 Linux 测试虚拟机中，除上述工具外，还需准备 `ping`、`python3`，以及标准 `ipvlan`、`host-local` CNI 插件（默认路径 `/opt/cni/bin`）：
 
 ```bash
 make build
 sudo ./script/test/ipvlan-l3-smoke.sh
-# 插件位于其他目录时：sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh
+
+# 若标准 CNI 插件位于其他目录：
+sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh
 ```
 
-脚本创建隔离的双节点及 Pod/外部网络命名空间，通过模拟 Node API 启动两个真实 xnetd，验证 host-gw、Pod ADD/DEL、无网关默认路由、宿主机与 Pod 通信、同/跨节点 Pod 通信、L3S 出口 SNAT 和同/跨节点模拟 ClusterIP DNAT，并注入默认路由冲突验证 ADD 回滚及退出清理。使用独立的临时 IPAM 网络名，不需要真实 Kubernetes，不能替代 kube-proxy/容器运行时的真实集群验收。
+- **测试内容**：创建隔离的双节点、Pod 及外部网络命名空间，通过模拟 Node API 启动两个真实 `xnetd`，完整验证：
+  - `host-gw` 路由协调与退出清理
+  - `xnet` CNI `ADD` / `DEL` 与无网关默认路由
+  - 宿主机与 Pod 通信、同节点与跨节点 Pod 通信
+  - L3S 出口 SNAT，以及同/跨节点模拟 ClusterIP DNAT（验证本地回流 SNAT）
+  - 注入默认路由冲突，验证 `ADD` 失败回滚
+- **测试边界**：使用独立的临时 IPAM 网络名，无需真实 Kubernetes；**不能替代**真实集群中 `kube-proxy`、容器运行时、NodePort、HostPort 及非 Pod Endpoint 的端到端验收。
 
-## 单机 CNI 测试脚本
+### 单机 CNI 测试脚本
 
-[`script/test/`](../script/test/) 用来在不启动 Agent 的情况下手动验证 CNI。**仅在可回滚的 Linux 测试机运行**。先执行 `make build`，准备 `jq`、`iproute2` 和 `/opt/cni/bin/` 下的 `ipvlan`、`host-local`，再按实际父接口和测试网段修改 [`subnet-example.json`](../script/test/subnet-example.json)。
+[`script/test/`](../script/test/) 提供了不启动 Agent 即可手工调试 `xnet` CNI 的工具脚本（**仅在可回滚的 Linux 测试机运行**）。
+
+**准备步骤：**
+1. 执行 `make build`。
+2. 确保已安装 `jq`、`iproute2`，且 `/opt/cni/bin/` 下已有 `ipvlan` 和 `host-local`。
+3. 按实际父接口和测试网段修改 [`script/test/subnet-example.json`](../script/test/subnet-example.json)。
+
+**运行示例：**
 
 ```bash
+# 在临时网络命名空间中验证 CNI ADD / DEL
 sudo ./script/test/priv-net-run.sh ip addr
-sudo ./script/test/docker-run.sh busybox ip addr  # 需要本机 Docker，前台运行
+
+# 结合本机 Docker 验证（前台运行）
+sudo ./script/test/docker-run.sh busybox ip addr
 ```
 
-脚本默认只执行 `basic-test.conf`，从仓库 `bin/` 和 `/opt/cni/bin/` 查找插件。可用 `CNI_PATH` 指定其他绝对路径，或用 `NETCONFPATH` 显式指定独立的测试配置目录（读取其中所有 `.conf`，不要指向集群配置）。
+- **自定义路径**：默认仅加载 `basic-test.conf`，从仓库 `bin/` 和 `/opt/cni/bin/` 查找插件。可用 `CNI_PATH` 指定其他绝对路径，或用 `NETCONFPATH` 指定独立测试配置目录（脚本会读取该目录下所有 `.conf`，**切勿**指向集群的 `/etc/cni/net.d`）。
+- **清理缓存**：`script/test/cleanup.sh` 仅清除 `test-xnet` 的委托缓存和 IPAM 分配记录。请**务必在测试容器与网络命名空间都已删除后**再执行，避免提前释放仍在使用的 IP。
 
-`cleanup.sh` 只清除 `test-xnet` 的委托缓存和 IPAM 分配记录。仅在测试容器与网络命名空间都已清理后使用，避免释放仍在使用的地址。
+---
 
-## 开发前提
+## 5. 推荐开发顺序与代码约定
 
-建议使用 Linux 主机或 Linux 虚拟机进行网络测试，并准备：
+### 推荐开发顺序
 
-- Go 工具链（版本以项目 `go.mod` 为准）和 Make。
-- root 权限或等价的 `CAP_NET_ADMIN`、`CAP_NET_RAW` 能力。
-- `iproute2`、网络命名空间工具，以及可用的 CNI 测试工具。
-- 至少一个用于测试的父接口；多节点测试还需要可控的二层/三层网络环境。
-- 独立测试网段。不要在生产节点上直接试验接口、路由、iptables 或 tc 规则。
+1. **纯逻辑先行**：先实现配置解析、地址/路由计算等不依赖内核的代码，用表驱动单元测试覆盖边界条件。
+2. **打牢 CNI 生命周期**：优先保证错误回滚、状态原子持久化与幂等 `DEL`。
+3. **隔离 netns 单机验证**：在独立网络命名空间中验证单节点设备、路由与规则行为。
+4. **多节点集群验收**：最后在多节点 Kubernetes 环境中验证 Agent、跨节点通信及策略。
 
-网络插件会修改内核网络状态。测试前确认能恢复快照或重启测试节点，并为每次实验记录内核版本、网卡名、网段、MTU 和运行时版本。
+> 尚未建立可重复的单节点验证前，不要同时引入覆盖网络和 NetworkPolicy。
 
-## 推荐开发顺序
+### 代码与文档约定
 
-1. 先实现纯配置解析、地址/路由计算等不依赖内核的代码，并用表驱动测试覆盖边界。
-2. 再实现 CNI 生命周期，优先保证错误回滚、状态持久化和幂等 `DEL`。
-3. 在独立 netns 中验证单节点设备行为。
-4. 最后在多节点 Kubernetes 环境验证 Agent、跨节点通信和策略。
+- **先校验，后操作**：所有外部输入先完成校验，再执行内核或 Kubernetes API 调用。
+- **上下文清晰的错误**：错误信息应包含操作动作与目标资源，但不泄漏敏感凭据或完整配置。
+- **逆序回滚**：每创建一个资源都明确其清理责任；失败路径按创建逆序回滚。
+- **明确资源所有权**：所有 Linux 网络资源（网卡、路由协议号、iptables 链、TC filter）均须具备清晰标识，严禁误删其他组件的资源。
+- **测试伴随代码**：新增非平凡逻辑至少配备一个单元测试或可重复的断言式验收脚本。
+- **诚实记录文档**：文档中的“支持”必须有可复现的测试支撑；尚未落地的想法一律标明“规划”或“待验证”。
 
-不要在还没有可重复的单节点测试时，同时引入覆盖网络和 NetworkPolicy。
+---
 
-## 每次提交前
+## 6. 手工验收清单与测试矩阵
 
-```bash
-make fmt
-make check
-git diff --check
-```
+### CNI 手工验收清单
 
-`make check` 不会修改源码，包含 Go 格式、Shell/JSON 语法、Go 测试、vet 和 CNI VERSION 冒烟检查。它需要 `jq`，不执行需要 root 的网络测试脚本，避免普通检查修改宿主机网络。
+使用隔离的临时 netns 和测试配置，逐项确认以下行为：
 
-## CNI 手工验收清单
+#### `ADD`
+- [ ] 配置版本、网络名、插件类型及必需字段不合法时，返回清晰错误。
+- [ ] 目标 netns 中正确创建预期接口，接口名、状态、MTU 与 IP 地址无误。
+- [ ] 路由表与网关配置符合所选数据面的语义。
+- [ ] 标准输出为容器运行时可解析的合法 CNI JSON，未混入调试日志。
+- [ ] `ADD` 中途失败后，已创建的接口、地址、路由与状态文件能够完整回滚。
 
-使用隔离的临时 netns 和测试配置，至少检查：
+#### `DEL`
+- [ ] 正常删除后无残留接口、地址、路由或状态文件。
+- [ ] 对同一容器重复执行 `DEL`，不会因资源已不存在而报致命错误。
+- [ ] 目标 netns 已提前被删除时，宿主机侧残留状态与 IPAM 仍可安全清理。
+- [ ] 清理逻辑基于 `ADD` 时持久化的状态信息，不依赖当前节点配置未发生变化。
 
-### ADD
+#### `CHECK` 与重启
+- [ ] 网络配置不匹配或状态损坏时，`CHECK` 能准确上报异常。
+- [ ] CNI 插件升级或 Agent 重启后，已有 Pod 仍可正常执行 `DEL`。
+- [ ] 并发或重复调用不会产生同名设备、重复 IP 或重复规则。
 
-- 配置版本、网络名、插件类型和必需字段校验失败时有清晰错误。
-- 目标 netns 中出现期望接口，接口名、状态、MTU 和地址正确。
-- 路由和网关符合选定数据面的语义。
-- CNI 结果可被运行时解析，日志没有混入标准输出。
-- `ADD` 中途失败后，本次创建的接口、地址、路由和状态可回滚。
+### 数据面验收矩阵
 
-### DEL
+**macvlan bridge**、**IPvLAN L2** 与 **IPvLAN L3S** 需分别独立记录以下测试结果：
 
-- 正常删除后没有遗留接口、地址、路由或状态文件。
-- 重复执行 `DEL` 不报资源不存在类的致命错误。
-- netns 已删除时仍能清理宿主侧状态。
-- 使用与 `ADD` 一致的持久化信息，不依赖当前节点配置恰好未变化。
-
-### CHECK 与重启
-
-- 配置不匹配或网络状态损坏时能报告问题。
-- CNI 插件或 Agent 重启后，已有 Pod 仍可删除。
-- 并发或重复调用不会创建同名设备、重复地址或重复规则。
-
-## 数据面验收矩阵
-
-macvlan bridge、ipvlan L2 和 ipvlan L3S 应分别记录以下结果：
-
-| 场景 | 结果 | 备注 |
+| 验收场景 | 状态 | 记录要点 |
 | --- | --- | --- |
-| Pod → 同节点 Pod | 待测 | 记录接口模式与地址 |
-| Pod → 跨节点 Pod | 待测 | 记录远端 Pod CIDR 路由及下一跳节点地址 |
-| Pod → 节点 | 待测 | 注意 macvlan/ipvlan 的通信限制 |
-| Pod → Service | 待测 | 记录路由、代理或策略影响 |
-| Pod → 外部网络 | 待测 | 记录 SNAT/上游路由要求 |
-| MTU 与路径边界 | 待测 | 记录底层网络 MTU、分片和 PMTU 行为 |
-| Agent/CNI 重启 | 待测 | 检查恢复与清理 |
+| **Pod → 同节点 Pod** | 待测 | 接口模式、IP/掩码、连通性 |
+| **Pod → 跨节点 Pod** | 待测 | 二层互通条件，或远端 PodCIDR 路由及下一跳节点 IP |
+| **Pod → 宿主机节点** | 待测 | 注意 macvlan / ipvlan 子接口与父接口的通信限制 |
+| **Pod → Service (ClusterIP)** | 待测 | 路由、iptables / `kube-proxy` 及回流 SNAT 行为 |
+| **Pod → 外部网络** | 待测 | 出口 SNAT 命中情况及上游回程路由要求 |
+| **MTU 与路径边界** | 待测 | 底层网络 MTU、分片与 PMTU 行为 |
+| **Agent / CNI 重启** | 待测 | 重启后的网络连通性恢复与资源清理情况 |
 
-测试记录至少包含：测试拓扑、命令、预期结果、实际结果、失败日志和清理方式。不要只记录“Pod 为 Running”。
+> [!NOTE]
+> 验收记录至少应包含：**测试拓扑、执行命令、预期结果、实际结果、失败日志和清理步骤**。不要只写一句“Pod 状态为 Running”。
 
-## 调试顺序
+---
 
-1. 检查 CNI 配置文件、插件二进制路径和运行时传入的环境变量。
-2. 检查目标 netns 是否存在，以及接口是否创建在正确的命名空间。
-3. 使用 `ip -d link`、`ip addr`、`ip route`、`ip neigh` 检查设备和路由。
-4. 检查父接口、默认路由、MTU，以及底层网络是否允许所需流量。
-5. 若使用 tc 或 iptables，分别检查规则的所有权和清理行为。
-6. 最后再检查 Kubernetes 对象和 Agent 日志。
+## 7. 排障与日志
 
-`xnetd` 使用 klog 输出结构化日志，写入标准错误。默认显示运行信息和错误；在 DaemonSet 的 `args` 中加 `-v=2` 可查看 Kubernetes 客户端的配置来源及回退原因。
+### 推荐排查顺序（从下到上）
 
-CNI 插件的诊断日志只能写标准错误；标准输出留给 CNI 协议结果和错误。
+1. **检查 CNI 入口**：确认 `/etc/cni/net.d/` 配置文件、`/opt/cni/bin/` 二进制权限及运行时传入的环境变量。
+2. **检查 Pod netns**：确认目标 netns 存在，且网卡创建在了正确的命名空间中。
+3. **核对设备、路由与邻居**：在 Pod 与宿主机侧执行 `ip -d link`、`ip addr`、`ip route`、`ip neigh`。
+4. **检查底层与父接口**：核对父接口状态、默认路由、MTU，以及底层交换网络是否放行所需二层/三层流量。
+5. **检查 TC 与 iptables**：核对 `tc -s filter` 与 `iptables -t nat -S` 的命中计数、规则顺序及清理情况。
+6. **检查 Kubernetes 与 Agent 日志**：最后核查 Node `spec.podCIDR`、`kubeadm-config` 及 `xnetd` Pod 日志。
 
-## 代码约定
+### 日志输出规范
 
-- 先校验外部输入，再进行内核或 Kubernetes API 操作。
-- 错误应包含操作和资源上下文，但不泄漏不必要的凭据或完整敏感配置。
-- 创建资源后记录清理责任；失败路径按逆序回滚。
-- 所有 Linux 网络资源都要有明确的命名和所有权，避免清理其他插件的资源。
-- 新增非平凡逻辑至少配一个单元测试或可重复的断言式验收。
-- 文档中的“支持”必须对应可复现的测试结果；设计想法使用“规划/待验证”。
+- **`xnetd` 日志**：使用 `klog` 输出结构化日志至**标准错误（stderr）**。默认输出关键运行信息与错误；在 DaemonSet 的 `args` 中添加 `-v=2` 可查看 Kubernetes 客户端的配置来源及回退原因。
+- **`xnet` CNI 日志**：所有诊断日志**只能写入标准错误（stderr）**；标准输出（stdout）严格保留给 CNI 协议 JSON 结果与标准错误结构。
