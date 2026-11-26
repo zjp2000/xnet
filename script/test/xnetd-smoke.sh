@@ -70,9 +70,17 @@ run_case() {
     ns_exec iptables -t nat -C PREROUTING -j XNET-PREROUTING
     ns_exec iptables -t nat -C XNET-PREROUTING -s 172.24.0.0/24 -d 172.23.0.0/24 -i xnet -j KUBE-MARK-MASQ
     if [[ $kind == ipvlan ]]; then
+        ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
+        ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -o lab-parent ! -d 172.24.0.0/21 \
+            -m addrtype ! --src-type LOCAL -m conntrack ! --ctorigdst 172.23.0.0/24 -j MASQUERADE
         filters=$(ns_exec tc filter show dev lab-parent egress pref 40000)
         grep -Fq 'match ac170000/ffffff00 at 16' <<< "$filters" &&
-            grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到预期的 tc 重定向规则'
+            grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到 Service 的 tc 重定向规则'
+        filters=$(ns_exec tc filter show dev lab-parent egress pref 40001)
+        grep -Fq 'dst_mac 02:00:00:00:00:fe' <<< "$filters" &&
+            grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到默认网关的 tc 重定向规则'
+    elif ns_exec iptables -t nat -S XNET-POSTROUTING >/dev/null 2>&1; then
+        fail 'macvlan 不应安装出口 SNAT 规则'
     fi
 
     kill -TERM "$pid"
@@ -87,7 +95,7 @@ run_case() {
     [[ ! -e $subnet ]] || fail '退出后残留 subnet.json'
     if ip -n "$ns" link show dev xnet >/dev/null 2>&1; then fail '退出后残留 xnet 接口'; fi
     rules=$(ns_exec iptables -t nat -S)
-    if grep -Fq XNET-PREROUTING <<< "$rules"; then fail '退出后残留 XNet 链或跳转'; fi
+    if grep -Eq 'XNET-(PRE|POST)ROUTING' <<< "$rules"; then fail '退出后残留 XNet 链或跳转'; fi
     ns_exec iptables -t nat -S KUBE-MARK-MASQ >/dev/null
     if [[ $kind == ipvlan ]]; then
         filters=$(ns_exec tc filter show dev lab-parent egress)

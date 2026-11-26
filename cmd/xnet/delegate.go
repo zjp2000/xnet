@@ -69,7 +69,7 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 	ipam["routes"] = rtes
 	n.Delegate["ipam"] = ipam
 
-	// Service 网关是预留的下一跳地址，通过静态邻居项提供 MAC，不依赖动态 ARP。
+	// 虚拟下一跳不响应 ARP，用静态邻居让 Pod 发出可被宿主机接管的帧。
 	nei := make(map[string]string)
 	if conf.Master.Type == "ipvlan" {
 		mac := conf.DefaultNeighMac
@@ -77,6 +77,9 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 			mac = "08:60:83:00:00:00"
 		}
 		nei[ipvlanSvcGW.String()] = mac
+		if conf.IPvlanL2() {
+			nei[ipvlanGW.String()] = subnet.IPvlanDefaultGatewayMAC
+		}
 	}
 
 	return nei, nil

@@ -29,6 +29,7 @@ case "$1 $3 $4 $5" in
     [ "$6" = "172.24.7.0/24" ] && echo append >> "$events" ;;
   "-t -F XNET-PREROUTING --wait") echo flush >> "$events" ;;
   "-t -I PREROUTING 1") echo jump >> "$events" ;;
+  "-t -S XNET-POSTROUTING 1") exit 1 ;;
   *) echo "unexpected command: $*" >&2; exit 2 ;;
 esac
 `

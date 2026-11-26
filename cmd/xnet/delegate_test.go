@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"testing"
 
 	"github.com/containernetworking/plugins/plugins/ipam/host-local/backend/allocator"
@@ -11,12 +12,16 @@ import (
 
 func TestDelegateIPAM(t *testing.T) {
 	for _, tt := range []struct {
-		device, nodeCIDR, start, end, gateway string
+		device, mode, nodeCIDR, start, end, gateway string
+		neighbors                                   map[string]string
 	}{
-		{"macvlan", "172.24.0.0/24", "172.24.0.2", "172.24.0.255", "172.24.0.1"},
-		{"ipvlan", "172.24.7.0/24", "172.24.7.1", "172.24.7.252", "172.24.7.254"},
+		{"macvlan", "bridge", "172.24.0.0/24", "172.24.0.2", "172.24.0.255", "172.24.0.1", nil},
+		{"ipvlan", "l2", "172.24.7.0/24", "172.24.7.1", "172.24.7.252", "172.24.7.254",
+			map[string]string{"172.24.7.253": "08:60:83:00:00:00", "172.24.7.254": subnet.IPvlanDefaultGatewayMAC}},
+		{"ipvlan", "l3", "172.24.7.0/24", "172.24.7.1", "172.24.7.252", "172.24.7.254",
+			map[string]string{"172.24.7.253": "08:60:83:00:00:00"}},
 	} {
-		t.Run(tt.device, func(t *testing.T) {
+		t.Run(tt.device+"/"+tt.mode, func(t *testing.T) {
 			conf, err := loadNetConf([]byte(`{"name":"xnet-net","type":"xnet","cniVersion":"1.0.0"}`))
 			if err != nil {
 				t.Fatal(err)
@@ -26,12 +31,13 @@ func TestDelegateIPAM(t *testing.T) {
 			}
 			network.Master.Type = tt.device
 			network.Master.Master = "eth0"
+			network.Master.Mode = tt.mode
 			neighs, err := genDelegateInfo(conf, &network)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tt.device == "ipvlan" && neighs["172.24.7.253"] != "08:60:83:00:00:00" {
-				t.Fatalf("unexpected ipvlan neighbours: %v", neighs)
+			if !maps.Equal(neighs, tt.neighbors) {
+				t.Fatalf("unexpected neighbors: got %v, want %v", neighs, tt.neighbors)
 			}
 			data, err := json.Marshal(conf.Delegate)
 			if err != nil {

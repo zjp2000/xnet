@@ -26,6 +26,8 @@ make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvl
 
 Agent 先校验 IPv4 CIDR，数据面配置成功后才原子发布 `subnet.json`。变更 CIDR 时会撤下旧配置，在重建期间 CNI `ADD` 可能暂时失败。
 
+ipvlan L2 的默认网关是虚拟下一跳：CNI 在 Pod 中写入静态邻居，节点通过 `tc flower` 按目的 MAC 将流量导入 `xnet`，再走宿主机路由。节点内核需支持 `cls_flower`。经父接口出站时，XNet 对本节点 Pod 的集群外 IPv4 流量做 `MASQUERADE`，不匹配发往 Pod 网段或原始目的为 Service 网段的流量。若实际出口不是 CNI 父接口，需另行配置出口或回程路由。升级后需重建缺少默认网关静态邻居的已有 Pod。
+
 当前 `CHECK` 不检查网络状态；`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。真实集群里的故障回滚、重启恢复和 Pod 连通性待验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 
 ## 单机 xnetd 测试脚本

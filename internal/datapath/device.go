@@ -118,7 +118,7 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err err
 		return fmt.Errorf("bring %s up: %w", deviceName, err)
 	}
 	if conf.Master.Type == "ipvlan" {
-		if err := updateTC(master, link, serviceNet); err != nil {
+		if err := updateTC(master, link, serviceNet, conf.IPvlanL2()); err != nil {
 			return fmt.Errorf("configure ipvlan tc: %w", err)
 		}
 	}

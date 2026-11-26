@@ -11,11 +11,14 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 const (
-	tcPriority = 40000
-	tcEgress   = uint32(netlink.HANDLE_CLSACT&0xffff0000 | netlink.HANDLE_MIN_EGRESS&0x0000ffff)
+	tcServicePriority = 40000
+	tcDefaultPriority = 40001
+	tcEgress          = uint32(netlink.HANDLE_CLSACT&0xffff0000 | netlink.HANDLE_MIN_EGRESS&0x0000ffff)
 )
 
 func hasClsact(link netlink.Link) (bool, error) {
@@ -31,8 +34,8 @@ func hasClsact(link netlink.Link) (bool, error) {
 	return false, nil
 }
 
-// updateTC 将父接口出方向的 Service 流量重定向到宿主机 xnet 接口的入方向。
-func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
+// updateTC 将父接口上的虚拟网关流量导入宿主机 xnet 接口。
+func updateTC(master, link netlink.Link, serviceNet *net.IPNet, ipvlanL2 bool) error {
 	hasQdisc, err := hasClsact(master)
 	if err != nil {
 		return err
@@ -53,11 +56,13 @@ func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
 
 	redirect := netlink.NewMirredAction(link.Attrs().Index)
 	redirect.MirredAction = netlink.TCA_INGRESS_REDIR
+
+	// Service 流量：按 IPv4 目的地址匹配 Service CIDR，导入 xnet 入口交给 kube-proxy。
 	filter := &netlink.U32{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: master.Attrs().Index,
 			Parent:    tcEgress,
-			Priority:  tcPriority,
+			Priority:  tcServicePriority,
 			Protocol:  unix.ETH_P_IP,
 		},
 		Sel: &netlink.TcU32Sel{
@@ -71,7 +76,25 @@ func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
 		},
 		Actions: []netlink.Action{redirect},
 	}
-	return netlink.FilterAdd(filter)
+	if err := netlink.FilterAdd(filter); err != nil {
+		return fmt.Errorf("redirect Service traffic: %w", err)
+	}
+
+	// 默认网关流量（仅 ipvlan L2）：按虚拟网关的目的 MAC 匹配，避免宿主机转发后再次被截获。
+	if !ipvlanL2 {
+		return nil
+	}
+	mac, _ := net.ParseMAC(subnet.IPvlanDefaultGatewayMAC)
+	attrs := filter.FilterAttrs
+	attrs.Priority = tcDefaultPriority
+	if err := netlink.FilterAdd(&netlink.Flower{
+		FilterAttrs: attrs,
+		DestMac:     mac,
+		Actions:     []netlink.Action{redirect},
+	}); err != nil {
+		return fmt.Errorf("redirect default gateway traffic: %w", err)
+	}
+	return nil
 }
 
 func cleanTC(link netlink.Link) error {
@@ -103,10 +126,26 @@ func cleanTC(link netlink.Link) error {
 }
 
 func redirectsToXNet(filter netlink.Filter, index int) bool {
-	u32, ok := filter.(*netlink.U32)
-	if !ok || u32.Priority != tcPriority || u32.Protocol != unix.ETH_P_IP || len(u32.Actions) != 1 {
+	attrs := filter.Attrs()
+	if attrs.Protocol != unix.ETH_P_IP {
 		return false
 	}
-	action, ok := u32.Actions[0].(*netlink.MirredAction)
+	var actions []netlink.Action
+	switch f := filter.(type) {
+	case *netlink.U32:
+		if attrs.Priority != tcServicePriority {
+			return false
+		}
+		actions = f.Actions
+	case *netlink.Flower:
+		if attrs.Priority != tcDefaultPriority || f.DestMac.String() != subnet.IPvlanDefaultGatewayMAC {
+			return false
+		}
+		actions = f.Actions
+	}
+	if len(actions) != 1 {
+		return false
+	}
+	action, ok := actions[0].(*netlink.MirredAction)
 	return ok && action.MirredAction == netlink.TCA_INGRESS_REDIR && action.Ifindex == index
 }

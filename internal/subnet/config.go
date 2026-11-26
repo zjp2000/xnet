@@ -2,7 +2,12 @@
 
 package subnet
 
-const DefaultFile = "/run/xnet/subnet.json"
+const (
+	DefaultFile = "/run/xnet/subnet.json"
+
+	// IPvlanDefaultGatewayMAC ties the Pod's static neighbor to the node's tc redirect.
+	IPvlanDefaultGatewayMAC = "02:00:00:00:00:fe"
+)
 
 // Config is the JSON contract between xnetd and the CNI plugin.
 // Keep the historical key casing for compatibility with existing installations.
@@ -16,4 +21,8 @@ type Config struct {
 		Mode   string `json:"Mode" yaml:"mode"`
 	} `json:"Master"`
 	DefaultNeighMac string `json:"DefaultNeighMac" yaml:"defaultNeighMac,omitempty"`
+}
+
+func (c Config) IPvlanL2() bool {
+	return c.Master.Type == "ipvlan" && (c.Master.Mode == "" || c.Master.Mode == "l2")
 }
