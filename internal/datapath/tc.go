@@ -35,7 +35,7 @@ func hasClsact(link netlink.Link) (bool, error) {
 }
 
 // updateTC 将父接口上的虚拟网关流量导入宿主机 xnet 接口。
-func updateTC(master, link netlink.Link, serviceNet *net.IPNet, ipvlanL2 bool) error {
+func updateTC(master, link netlink.Link, serviceNet *net.IPNet) error {
 	hasQdisc, err := hasClsact(master)
 	if err != nil {
 		return err
@@ -80,10 +80,7 @@ func updateTC(master, link netlink.Link, serviceNet *net.IPNet, ipvlanL2 bool) e
 		return fmt.Errorf("redirect Service traffic: %w", err)
 	}
 
-	// 默认网关流量（仅 ipvlan L2）：按虚拟网关的目的 MAC 匹配，避免宿主机转发后再次被截获。
-	if !ipvlanL2 {
-		return nil
-	}
+	// 默认网关流量：按虚拟网关的目的 MAC 匹配，避免宿主机转发后再次被截获。
 	mac, _ := net.ParseMAC(subnet.IPvlanDefaultGatewayMAC)
 	attrs := filter.FilterAttrs
 	attrs.Priority = tcDefaultPriority

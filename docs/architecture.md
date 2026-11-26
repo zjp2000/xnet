@@ -59,9 +59,13 @@ Kubernetes API（节点/集群网络配置）
 
 初始阶段评估 macvlan 与 ipvlan L2，重点验证接口创建、地址分配、默认路由、同节点及跨节点连通性、宿主机与 Pod 的通信限制，以及宿主机网卡/交换网络的要求。两种模式的行为和限制应分别记录，不应只凭接口创建成功判断功能完成。
 
-### ipvlan L3 与 host-gw 跨节点路由
+### ipvlan L3/L3S 与 host-gw 跨节点路由
 
-后续评估 ipvlan L3 的路由行为，并以 host-gw 作为跨节点通信模式：为远端 Pod 网段配置经由对端节点地址的路由，由底层网络直接转发 Pod 流量，不增加隧道封装。节点 Agent 需要协调节点 Pod CIDR、节点可达地址和路由的创建、更新与清理。该模式要求节点间的底层网络能够直接到达下一跳；部署前需验证节点地址的可达性及路由冲突。多节点测试应覆盖路由收敛、节点地址或 Pod CIDR 变化、节点故障和重启恢复。
+L3/L3S 已实现节点路由型数据面：Pod 和宿主机 xnet 使用本节点 `spec.podCIDR` 的掩码，每节点第一个可用地址分给 xnet，Pod 使用 `default dev eth0`，不配置虚拟网关、静态邻居或 L2 的 TC 重定向。
+
+节点 Agent List/Watch 所有 Node，通过远端节点的 PodCIDR 与首个 IPv4 InternalIP 协调 main 路由表：`远端 PodCIDR via 对端节点 IP dev 父接口`（协议号 200 专用于 XNet）。跳过尚未分配 CIDR 或 IPv4 InternalIP 的远端节点，处理新增、更新、删除及重新 List；不覆盖其他组件已有的同前缀或更具体路由。host-gw 要求节点下一跳在底层网络上直接可达。
+
+L3S 利用宿主机 conntrack 处理出口 MASQUERADE，并对 ClusterIP DNAT 到本节点 Pod 的流量经 xnet 做回流 SNAT。普通 L3 不保证有状态 NAT 和 Service 连通性。隔离网络命名空间已经验证两节点的真实 CNI、路由、连通性和模拟 Service DNAT；真实 Kubernetes 的 kube-proxy、节点地址/CIDR 变化、故障收敛及重启恢复仍需验收。
 
 ### NetworkPolicy
 

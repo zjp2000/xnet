@@ -2,12 +2,36 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestNodeNetworks(t *testing.T) {
+	nodes := []*apiv1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "local"}, Spec: apiv1.NodeSpec{PodCIDR: "172.24.0.0/24"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "remote"}, Spec: apiv1.NodeSpec{PodCIDR: "172.24.1.0/24"}, Status: apiv1.NodeStatus{Addresses: []apiv1.NodeAddress{
+			{Type: apiv1.NodeExternalIP, Address: "203.0.113.1"},
+			{Type: apiv1.NodeInternalIP, Address: "2001:db8::1"},
+			{Type: apiv1.NodeInternalIP, Address: "192.168.20.102"},
+		}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pending"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "no-address"}, Spec: apiv1.NodeSpec{PodCIDR: "172.24.2.0/24"}},
+	}
+	cidr, peers, err := nodeNetworks("local", nodes)
+	if err != nil || cidr != "172.24.0.0/24" || len(peers) != 1 || peers[0].CIDR != "172.24.1.0/24" || !peers[0].IP.Equal(net.ParseIP("192.168.20.102")) {
+		t.Fatalf("cidr=%s peers=%v err=%v", cidr, peers, err)
+	}
+	if _, _, err := nodeNetworks("missing", nodes); err == nil {
+		t.Fatal("expected error for missing local node")
+	}
+}
 
 func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 	for _, tt := range []struct {

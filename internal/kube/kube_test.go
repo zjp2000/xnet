@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	apiv1 "k8s.io/api/core/v1"
 	clientfeatures "k8s.io/client-go/features"
 	clientfeaturestesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/kubernetes"
@@ -93,6 +94,81 @@ func TestWatchNodeCIDRRecovers(t *testing.T) {
 	want := []string{"10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("applied CIDRs = %v, want %v", got, want)
+	}
+}
+
+func TestWatchNodesReconcilesSnapshot(t *testing.T) {
+	clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, false)
+	var lists atomic.Int32
+	initial, changed := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("fieldSelector") != "" {
+			t.Errorf("all-node watch has selector %q", q.Get("fieldSelector"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if q.Get("watch") != "true" {
+			if lists.Add(1) == 1 {
+				fmt.Fprint(w, `{"kind":"NodeList","apiVersion":"v1","metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"local","resourceVersion":"10"},"spec":{"podCIDR":"10.0.1.0/24"}},{"metadata":{"name":"remote","resourceVersion":"10"},"spec":{"podCIDR":"10.0.2.0/24"}}]}`)
+			} else {
+				// The remote node was deleted while the watch was disconnected.
+				fmt.Fprint(w, `{"kind":"NodeList","apiVersion":"v1","metadata":{"resourceVersion":"20"},"items":[{"metadata":{"name":"local","resourceVersion":"20"},"spec":{"podCIDR":"10.0.1.0/24"}},{"metadata":{"name":"new","resourceVersion":"20"},"spec":{"podCIDR":"10.0.4.0/24"}}]}`)
+			}
+			return
+		}
+		if q.Get("resourceVersion") == "10" {
+			select {
+			case <-initial:
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprintln(w, `{"type":"MODIFIED","object":{"kind":"Node","apiVersion":"v1","metadata":{"name":"remote","resourceVersion":"11"},"spec":{"podCIDR":"10.0.3.0/24"},"status":{"addresses":[{"type":"InternalIP","address":"192.168.20.103"}]}}}`)
+			w.(http.Flusher).Flush()
+			select {
+			case <-changed:
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprintln(w, `{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Expired","code":410}}`)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stage := 0
+	err = WatchNodes(ctx, client, func(nodes []*apiv1.Node) error {
+		byName := make(map[string]*apiv1.Node)
+		for _, node := range nodes {
+			byName[node.Name] = node
+		}
+		if byName["local"] == nil {
+			return fmt.Errorf("missing local node in snapshot: %v", byName)
+		}
+		remote := byName["remote"]
+		switch {
+		case stage == 0 && remote != nil && remote.Spec.PodCIDR == "10.0.2.0/24":
+			stage++
+			close(initial)
+		case stage == 1 && remote != nil && remote.Spec.PodCIDR == "10.0.3.0/24":
+			if len(remote.Status.Addresses) != 1 || remote.Status.Addresses[0].Address != "192.168.20.103" {
+				return fmt.Errorf("missing updated next hop: %v", remote.Status.Addresses)
+			}
+			stage++
+			close(changed)
+		case stage == 2 && remote == nil && byName["new"] != nil:
+			stage++
+			cancel()
+		}
+		return nil
+	})
+	if stage != 3 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("stage=%d error=%v", stage, err)
 	}
 }
 

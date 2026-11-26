@@ -17,42 +17,61 @@ const (
 )
 
 func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
-	// 先于 Service DNAT 匹配 ClusterIP，供 kube-proxy 给相应的流量做 SNAT。
-	if err := syncNATChain(ipt, xnetPreChain, "-s", conf.NodeCIDR, "-d", conf.ServiceCIDR, "-i", deviceName, "-j", "KUBE-MARK-MASQ"); err != nil {
-		return err
-	}
-	if err := ipt.InsertUnique("nat", "PREROUTING", 1, "-j", xnetPreChain); err != nil {
-		return err
+	if conf.IPvlanL3() {
+		// L3 流量从宿主机 OUTPUT 进入 Netfilter，不需要 L2 的 TC/PREROUTING 接管。
+		if err := removeNATChain(ipt, "PREROUTING", xnetPreChain); err != nil {
+			return err
+		}
+	} else {
+		// 先于 Service DNAT 匹配 ClusterIP，供 kube-proxy 给相应的流量做 SNAT。
+		if err := syncNATChain(ipt, xnetPreChain, []string{"-s", conf.NodeCIDR, "-d", conf.ServiceCIDR, "-i", deviceName, "-j", "KUBE-MARK-MASQ"}); err != nil {
+			return err
+		}
+		if err := ipt.InsertUnique("nat", "PREROUTING", 1, "-j", xnetPreChain); err != nil {
+			return err
+		}
 	}
 
 	macvlanBridge := conf.Master.Type == "macvlan" && (conf.Master.Mode == "" || conf.Master.Mode == "bridge")
-	if !macvlanBridge && !conf.IPvlanL2() {
+	l3s := conf.IPvlanL3() && conf.Master.Mode == "l3s"
+	if !macvlanBridge && !conf.IPvlanL2() && !l3s {
 		return removeNATChain(ipt, "POSTROUTING", xnetPostChain)
 	}
 	// shortcut: 只在 CNI 父接口做 SNAT；实际出口不同时需要另行配置出口规则。
 	// Service 到这里可能已被 DNAT，须按连接的原始目的地址排除。
-	if err := syncNATChain(ipt, xnetPostChain,
+	rules := [][]string{{
 		"-s", conf.NodeCIDR, "-o", conf.Master.Master, "!", "-d", conf.PodCIDR,
 		"-m", "addrtype", "!", "--src-type", "LOCAL",
-		"-m", "conntrack", "!", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE"); err != nil {
+		"-m", "conntrack", "!", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE",
+	}}
+	if l3s {
+		// 本地 Service Endpoint 的回包必须先进入宿主机，否则 IPvLAN 子设备间直接投递会绕过反向 NAT。
+		rules = append(rules, []string{"-s", conf.NodeCIDR, "-d", conf.NodeCIDR, "-o", deviceName,
+			"-m", "conntrack", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE"})
+	}
+	if err := syncNATChain(ipt, xnetPostChain, rules...); err != nil {
 		return err
 	}
 	return ipt.AppendUnique("nat", "POSTROUTING", "-j", xnetPostChain)
 }
 
-func syncNATChain(ipt *iptables.IPTables, chain string, rule ...string) error {
+func syncNATChain(ipt *iptables.IPTables, chain string, rules ...[]string) error {
 	chainExists, err := ipt.ChainExists("nat", chain)
 	if err != nil {
 		return err
 	}
 	ruleMatches := false
 	if chainExists {
-		rules, err := ipt.List("nat", chain)
+		installed, err := ipt.List("nat", chain)
 		if err != nil {
 			return err
 		}
-		// iptables -S 返回链定义和规则；只有一条规则且内容匹配时才复用。
-		if len(rules) == 2 {
+		// iptables -S 返回链定义和规则。XNet 的规则匹配范围互斥，无需比较顺序。
+		ruleMatches = len(installed) == len(rules)+1
+		for _, rule := range rules {
+			if !ruleMatches {
+				break
+			}
 			ruleMatches, err = ipt.Exists("nat", chain, rule...)
 			if err != nil {
 				return err
@@ -65,7 +84,12 @@ func syncNATChain(ipt *iptables.IPTables, chain string, rule ...string) error {
 	if err := ipt.ClearChain("nat", chain); err != nil {
 		return err
 	}
-	return ipt.Append("nat", chain, rule...)
+	for _, rule := range rules {
+		if err := ipt.Append("nat", chain, rule...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func cleanIptables() error {

@@ -119,6 +119,10 @@ spec:
           capabilities:
             add: ["NET_ADMIN", "NET_RAW"]
         env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: POD_NAME
           valueFrom:
             fieldRef:

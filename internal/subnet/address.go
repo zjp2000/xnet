@@ -27,10 +27,10 @@ func ParseIPv4CIDR(field, value string) (*net.IPNet, error) {
 }
 
 // NetworkInfo 计算本节点的 Pod 分配范围（含两端）、宿主机 xnet 接口地址和 ipvlan L2 网关。
-// Pod 和 xnet 接口都使用集群 PodCIDR 的掩码；NodeCIDR 只限定本节点的分配范围。
-// 因此，不会仅因为某个地址是节点子段的首地址或末地址就将它排除。
+// L2 模式下，Pod 和 xnet 接口都使用集群 PodCIDR 的掩码；NodeCIDR 只限定本节点的分配范围。
+// L3/L3S 则使用节点掩码，预留本节点网络地址、xnet 地址和广播地址，不使用虚拟网关。
 //
-// 例如，集群 PodCIDR 为 172.24.0.0/21，按 /24 划分节点：
+// L2 示例：集群 PodCIDR 为 172.24.0.0/21，按 /24 划分节点：
 //
 //	NodeCIDR         xnet 接口        Pod 分配范围
 //	172.24.0.0/24    172.24.0.1/21    172.24.0.2 ~ 172.24.0.255（首段）
@@ -60,6 +60,13 @@ func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGa
 	// 反转掩码得到主机位全为 1 的偏移，加到网段起始地址即可得到末地址。
 	nodeIpv4Int := ipv4ToUint32(nodeNet.IP)
 	nodeMaskInt := ^ipv4ToUint32(nodeNet.Mask)
+	if conf.IPvlanL3() {
+		if nodeMaskInt < 3 {
+			return nil, nil, nil, nil, nil, fmt.Errorf("nodeCIDR %s has no addresses left for Pods", nodeNet)
+		}
+		return uint32ToIPv4(nodeIpv4Int + 2), uint32ToIPv4(nodeIpv4Int + nodeMaskInt - 1),
+			&net.IPNet{IP: uint32ToIPv4(nodeIpv4Int + 1), Mask: nodeNet.Mask}, nil, nil, nil
+	}
 
 	podIpv4Int := ipv4ToUint32(podNet.IP)
 	podMaskInt := ^ipv4ToUint32(podNet.Mask)
@@ -69,7 +76,7 @@ func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGa
 	if nodeIpv4Int == podIpv4Int {
 		rangeStartOff++
 	}
-	// 末段跳过集群网段的广播地址；当前非 macvlan 分支不区分模式，统一按 ipvlan L2 规则保留两个网关地址。
+	// 末段跳过集群网段的广播地址；ipvlan L2 额外保留两个虚拟网关。
 	var reservedEnd uint32
 	if nodeIpv4Int+nodeMaskInt == podIpv4Int+podMaskInt {
 		if conf.Master.Type == "macvlan" {

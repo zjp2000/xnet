@@ -26,3 +26,7 @@ type Config struct {
 func (c Config) IPvlanL2() bool {
 	return c.Master.Type == "ipvlan" && (c.Master.Mode == "" || c.Master.Mode == "l2")
 }
+
+func (c Config) IPvlanL3() bool {
+	return c.Master.Type == "ipvlan" && (c.Master.Mode == "l3" || c.Master.Mode == "l3s")
+}

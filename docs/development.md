@@ -7,7 +7,7 @@
 ```bash
 make build                   # 生成 bin/xnet 和 bin/xnetd
 make smoke                   # 构建并运行 CNI VERSION，无需 root
-make test                    # 检查 macvlan / ipvlan 的 host-local 委托配置
+make test                    # 运行 Go 单元测试
 make check-scripts           # 只检查 Shell 和 JSON 配置语法，需要 jq
 ```
 
@@ -18,10 +18,10 @@ make k8s-deploy K8S_CONTEXT=xnet-test
 make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvlan.yaml
 ```
 
-- 目标依次构建、推送镜像，再用同一镜像更新清单并执行 `kubectl apply`，不会改写源 YAML。默认使用 [ipvlan L2 清单](../script/kube-deploy/xnet-ipvlan.yaml)；上面的第二条命令改用 [macvlan 清单](../script/kube-deploy/xnet-macvlan.yaml)，两条任选其一。省略 `K8S_CONTEXT` 时使用 `kubectl` 当前上下文，执行前请确认它指向测试集群。
+- 必须用 `K8S_CONTEXT` 显式指定测试集群；目标在构建和推送前检查该上下文是否存在，不会使用当前上下文作为默认值。目标在内存中替换清单的镜像，然后构建、推送同一镜像并执行 `kubectl apply`，不会改写源 YAML。默认使用 [ipvlan L2 清单](../script/kube-deploy/xnet-ipvlan.yaml)；上面的第二条命令改用 [macvlan 清单](../script/kube-deploy/xnet-macvlan.yaml)，两条任选其一。
 - 默认镜像为 `192.168.20.1/xnet:<Git 短提交号>`，未提交的改动不会改变标签。可用 `IMAGE` 指定完整镜像名；不要复用旧标签，以免节点在 `IfNotPresent` 策略下继续使用缓存的旧镜像。若只构建和推送、不部署，运行 `make image && make push`，覆盖 `IMAGE` 时两次使用同一个值。
 - 按测试节点的架构构建，并确保所有节点都能从镜像仓库拉取镜像。如果仓库仅提供 HTTP，需在构建机的 Docker 和各节点的容器运行时中允许访问该 HTTP 仓库。
-- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点，只监听本节点；watch 正常关闭后重新读取节点并恢复监听，不可恢复的错误则退出，由 DaemonSet 重启。
+- 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR，L2 还需要 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 通过 `NODE_NAME`（未设置时使用主机名）定位本节点，L2 只监听本节点，L3/L3S 监听全部 Node；watch 断开后恢复监听，不可恢复的错误则退出，由 DaemonSet 重启。
 - 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
 
 Agent 先校验 IPv4 CIDR，数据面配置成功后才原子发布 `subnet.json`。变更 CIDR 时会撤下旧配置，在重建期间 CNI `ADD` 可能暂时失败。
@@ -30,7 +30,39 @@ macvlan bridge 和 ipvlan L2 均为经 CNI 父接口出站的本节点 Pod 流�
 
 ipvlan L2 的默认网关是虚拟下一跳：CNI 在 Pod 中写入静态邻居，节点通过 `tc flower` 按目的 MAC 将流量导入 `xnet`，再走宿主机路由。节点内核需支持 `cls_flower`。升级后需重建缺少默认网关静态邻居的已有 Pod。
 
-当前 `CHECK` 不检查网络状态；`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。真实集群里的故障回滚、重启恢复和 Pod 连通性待验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
+## IPvLAN L3/L3S
+
+选择 [ipvlan L3 清单](../script/kube-deploy/xnet-ipvlan-l3.yaml) 或 [ipvlan L3S 清单](../script/kube-deploy/xnet-ipvlan-l3s.yaml)：
+
+```bash
+make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvlan-l3.yaml
+make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvlan-l3s.yaml
+```
+
+两个清单与原有 L2/macvlan 清单共用资源名称，只能选择其一部署。普通 `l3` 只提供路由数据面；没有上游 PodCIDR 回程路由的环境应优先使用 `l3s`。内核需具备 IPvLAN（L3S 另需 `CONFIG_IPVLAN_L3S`）和相应 conntrack/NAT 支持。
+
+例如，集群 PodCIDR 为 `172.24.0.0/21`：
+
+| 项目 | Node A | Node B |
+| --- | --- | --- |
+| IPv4 InternalIP | `192.168.20.101` | `192.168.20.102` |
+| Node PodCIDR | `172.24.0.0/24` | `172.24.1.0/24` |
+| 宿主机 xnet | `172.24.0.1/24` | `172.24.1.1/24` |
+| Pod 分配范围 | `172.24.0.2–254` | `172.24.1.2–254` |
+
+Pod 只有节点网段直连路由和 `default dev eth0`，不使用 L2 的虚拟下一跳。宿主机通过 xnet 访问本地 Pod，并通过 host-gw 访问远端：
+
+```bash
+# Node A 示例
+ip route show proto 200
+# 172.24.1.0/24 via 192.168.20.102 dev eth0
+```
+
+- 要求所有 Node 的首个 IPv4 InternalIP 在 CNI 父接口上直接可达，PodCIDR 互不重叠。协议号 `200` 在 main 路由表中保留给 XNet；Agent 重启、退出及 Node 删除会清理所属路由，不覆盖其他组件的同前缀或更具体路由；发现路由冲突或不可达下一跳时 Agent 会报错退出。显式 `-pod-cidr/-node-cidr/-service-cidr` 测试模式不监听 Kubernetes；需自行管理远端路由。
+- L3S 对本节点 Pod 经父接口的集群外流量做 MASQUERADE，排除集群 PodCIDR 和原始目的为 ServiceCIDR 的流量；经其他接口出站仍需另配规则。由 kube-proxy 处理 Service DNAT；如果目的为本节点 Pod Endpoint，XNet 另在 xnet 出口做 MASQUERADE，保证回包进入宿主机做反向 NAT。已验证模拟 DNAT，但实际 kube-proxy、NodePort、HostPort 及非 Pod Endpoint 场景尚未验收。
+- 同一父接口不能同时运行不同的 IPvLAN 模式。切换 L2/L3/L3S 前需清理已有 Pod 及旧数据面，不能直接对运行中的集群滚动切换。
+
+当前 `CHECK` 不检查网络状态；L3/L3S 的默认路由配置失败会回滚委托 ADD，DEL 失败保留缓存供重试；L2 的 ipvlan 邻居设置失败仍不会返回给运行时。真实集群里的故障回滚、重启恢复和 Pod 连通性待验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 
 ## 单机 xnetd 测试脚本
 
@@ -42,7 +74,20 @@ make test-xnetd
 
 目标先构建二进制，非 root 用户只在运行脚本时用 `sudo`。已有二进制时，可直接执行 `sudo ./script/test/xnetd-smoke.sh`。
 
-脚本在独立网络命名空间里使用临时 veth、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 macvlan bridge、macvlan VEPA、ipvlan L2 及 ipvlan L2 再次启动。它检查 `subnet.json`、`xnet` 接口、iptables/tc 规则和 `SIGTERM` 后的清理，失败时输出可用的 Agent 日志。不需要 Kubernetes 或 CNI 插件，不写本机 CNI 目录；不验证真实 Pod/Service 连通性或 Kubernetes watch。`make check` 不执行该测试。
+脚本在独立网络命名空间里使用临时 veth、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 macvlan bridge、macvlan VEPA、ipvlan L2（含再次启动）、ipvlan L3 和 L3S。它检查 `subnet.json`、`xnet` 接口、iptables/tc 规则和 `SIGTERM` 后的清理，失败时输出可用的 Agent 日志。不需要 Kubernetes 或 CNI 插件，不写本机 CNI 目录；不验证真实 Pod/Service 连通性或 Kubernetes watch。`make check` 不执行该测试。
+
+## 双节点 IPvLAN L3/L3S 测试脚本
+
+在可回滚的 Linux 测试 VM 中，除上述工具外还需 `ping`、`python3` 和标准 `ipvlan`、`host-local` CNI 插件（默认 `/opt/cni/bin`）：
+
+```bash
+make build
+sudo ./script/test/ipvlan-l3-smoke.sh l3
+sudo ./script/test/ipvlan-l3-smoke.sh l3s
+# 插件位于其他目录时：sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh l3s
+```
+
+脚本创建隔离的双节点及 Pod/外部网络命名空间，通过模拟 Node API 启动两个真实 xnetd，验证 host-gw、Pod ADD/DEL、无网关默认路由、宿主机与 Pod 通信、同/跨节点 Pod 通信、普通 L3 上游回程路由、L3S 出口 SNAT 和同/跨节点模拟 ClusterIP DNAT，并注入默认路由冲突验证 ADD 回滚及退出清理。使用独立的临时 IPAM 网络名，不需要真实 Kubernetes，不能替代 kube-proxy/容器运行时的真实集群验收。
 
 ## 单机 CNI 测试脚本
 
@@ -81,12 +126,12 @@ sudo ./script/test/docker-run.sh busybox ip addr  # 需要本机 Docker，前台
 ## 每次提交前
 
 ```bash
-gofmt -w ./path/to/changed.go
-make check smoke
+make fmt
+make check
 git diff --check
 ```
 
-将 `./path/to/changed.go` 替换为本次修改的 Go 文件路径。`make check` 需要 `jq`，但不会执行网络测试脚本。需要 root 或内核资源的测试应单独标记，避免普通单元测试隐式修改宿主机。
+`make check` 不会修改源码，包含 Go 格式、Shell/JSON 语法、Go 测试、vet 和 CNI VERSION 冒烟检查。它需要 `jq`，不执行需要 root 的网络测试脚本，避免普通检查修改宿主机网络。
 
 ## CNI 手工验收清单
 

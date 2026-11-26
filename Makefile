@@ -1,15 +1,24 @@
 GO ?= go
-GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
-IMAGE ?= 192.168.20.1/xnet:$(or $(GIT_COMMIT),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
+IMAGE ?= 192.168.20.1/xnet:$(or $(shell git rev-parse --short HEAD 2>/dev/null),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
 K8S_MANIFEST ?= script/kube-deploy/xnet-ipvlan.yaml
 K8S_CONTEXT ?=
-export GO
+
+docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" .
 
 .DEFAULT_GOAL := build
-.PHONY: build test test-xnetd vet check-scripts check smoke image push k8s-deploy clean help
+.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check smoke image push k8s-deploy clean help
 
 build:
-	./build.sh
+	GO="$(GO)" ./build.sh
+
+fmt:
+	gofmt -w cmd internal
+
+check-fmt:
+	@set -e; files=$$(gofmt -l cmd internal); \
+	if [ -n "$$files" ]; then \
+		printf '请先运行 make fmt：\n%s\n' "$$files" >&2; exit 1; \
+	fi
 
 test:
 	"$(GO)" test ./...
@@ -37,26 +46,29 @@ check-scripts:
 		}; \
 	done
 
-check: test vet check-scripts
+check: check-fmt check-scripts test vet smoke
 
 smoke: build
 	CNI_COMMAND=VERSION ./bin/xnet
 
 image:
-	docker build -f script/image-builder/Dockerfile -t "$(IMAGE)" .
+	$(call docker-build,$(IMAGE))
 
 push:
 	docker push "$(IMAGE)"
 
 # shortcut: image must follow the kube-xnet container name in the manifest; use structured YAML editing if the layout changes.
 k8s-deploy:
-	$(MAKE) image IMAGE="$(IMAGE)"
-	$(MAKE) push IMAGE="$(IMAGE)"
-	@manifest=$$(awk -v image="$(IMAGE)" \
+	@test -n "$(strip $(K8S_CONTEXT))" || { printf '请用 K8S_CONTEXT 显式指定测试集群\n' >&2; exit 1; }
+	@kubectl config get-contexts -o name -- "$(K8S_CONTEXT)" >/dev/null
+	@set -e; image="$(IMAGE)"; \
+	manifest=$$(awk -v image="$$image" \
 		'/^[[:space:]]+image:/ && prev ~ /^[[:space:]]*- name: kube-xnet[[:space:]]*$$/ { sub(/image:.*/, "image: \"" image "\""); found++ } \
-		 { print; prev = $$0 } END { exit (found != 1) }' "$(K8S_MANIFEST)") || { \
+		 { print; prev = $$0 } END { exit (found != 1) }' < "$(K8S_MANIFEST)") || { \
 		printf '无法更新 %s 中 kube-xnet 容器的 image\n' "$(K8S_MANIFEST)" >&2; exit 1; \
 	}; \
+	$(call docker-build,$$image); \
+	docker push "$$image"; \
 	printf '%s\n' "$$manifest" | kubectl --context="$(K8S_CONTEXT)" apply -f -
 
 clean:
@@ -65,14 +77,16 @@ clean:
 help:
 	@printf '%s\n' \
 		'make / make build     构建 bin/xnet 和 bin/xnetd' \
+		'make fmt              格式化 Go 源码' \
+		'make check-fmt        检查 Go 格式，不修改源码' \
 		'make test             运行 Go 测试' \
 		'make test-xnetd       在独立 netns 验证 Agent 启停（仅测试 VM，需要 root）' \
 		'make vet              运行 Go 静态检查' \
 		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
-		'make check            运行 test、vet 和 check-scripts' \
+		'make check            格式、语法、Go 测试、vet 和 CNI VERSION 冒烟检查' \
 		'make smoke            构建并检查 CNI VERSION（无需 root）' \
 		'make image            构建镜像（默认标签为 Git 短提交号，可用 IMAGE 覆盖）' \
 		'make push             推送已构建的镜像（与构建时使用相同的 IMAGE）' \
-		'make k8s-deploy       构建并推送镜像，更新部署清单中的 image 后应用到集群' \
-		'                      默认 ipvlan，可用 K8S_MANIFEST 和 K8S_CONTEXT 覆盖清单与集群' \
+		'make k8s-deploy       构建、推送并部署镜像，必须指定 K8S_CONTEXT' \
+		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
 		'make clean            仅删除本地二进制'

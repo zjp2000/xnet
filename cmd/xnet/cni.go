@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-func cmdAdd(args *skel.CmdArgs) error {
+func cmdAdd(args *skel.CmdArgs) (err error) {
 	// 运行时从标准输入提供 CNI 配置；节点网段和父接口由 xnetd 另行发布。
 	n, err := loadNetConf(args.StdinData)
 	if err != nil {
@@ -45,12 +46,29 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 
-	// shortcut: 邻居表写入失败不影响 ADD 返回成功；完善回滚后再向运行时报告错误。
-	updateNeigh(neighs, args)
+	if conf.IPvlanL3() {
+		// 委托 ADD 已成功，后续配置失败时回收接口和 IPAM；DEL 失败则保留缓存供重试。
+		defer func() {
+			if err != nil {
+				delErr := invoke.DelegateDel(context.TODO(), n.Delegate["type"].(string), buf, nil)
+				if delErr == nil {
+					delErr = os.Remove(path)
+				}
+				err = errors.Join(err, delErr)
+			}
+		}()
+		result, err = configureIPvlanL3(args, result)
+		if err != nil {
+			return err
+		}
+	} else {
+		// shortcut: 邻居表写入失败不影响 ADD 返回成功；完善回滚后再向运行时报告错误。
+		updateNeigh(neighs, args)
+	}
 	return types.PrintResult(result, n.CNIVersion)
 }
 
-func cmdDel(args *skel.CmdArgs) error {
+func cmdDel(args *skel.CmdArgs) (err error) {
 	n, err := loadNetConf(args.StdinData)
 	if err != nil {
 		return err
@@ -66,7 +84,6 @@ func cmdDel(args *skel.CmdArgs) error {
 		return err
 	}
 
-	// shortcut: 这里的 err 不包含 DelegateDel 的返回值；完善 DEL 重试时，应在委托失败后保留缓存。
 	defer func() {
 		cleanup(err)
 	}()

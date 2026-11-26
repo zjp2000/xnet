@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
 	"golang.org/x/sys/unix"
+	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/zjp2000/xnet/internal/datapath"
@@ -23,7 +25,7 @@ func run(ctx context.Context, opts options) (err error) {
 	}
 	conf := opts.config
 
-	var configured bool
+	var configured, routesManaged bool
 	var installed []string
 	defer func() {
 		if errors.Is(err, context.Canceled) {
@@ -32,14 +34,30 @@ func run(ctx context.Context, opts options) (err error) {
 		if configured {
 			err = errors.Join(err, removeFile(opts.subnetFile), datapath.Clean())
 		}
+		if routesManaged {
+			err = errors.Join(err, datapath.CleanHostGWRoutes())
+		}
 		for _, path := range installed {
 			err = errors.Join(err, removeFile(path))
 		}
 	}()
 
 	// 显式配置和 Kubernetes 事件共用同一套节点网络配置流程。
-	apply := func(nodeCIDR string) error {
-		if ctx.Err() != nil || nodeCIDR == conf.NodeCIDR {
+	apply := func(nodeCIDR string, peers []datapath.HostGWPeer) error {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if nodeCIDR == "" && conf.IPvlanL3() {
+			if configured {
+				return fmt.Errorf("local node lost its PodCIDR")
+			}
+			// 等待 controller-manager 分配 PodCIDR，不能继续发布上一次运行留下的配置。
+			return removeFile(opts.subnetFile)
+		}
+		if nodeCIDR == conf.NodeCIDR {
+			if conf.IPvlanL3() {
+				return datapath.SyncHostGWRoutes(conf, peers)
+			}
 			return nil
 		}
 		conf.NodeCIDR = nodeCIDR
@@ -55,12 +73,24 @@ func run(ctx context.Context, opts options) (err error) {
 		if err := removeFile(opts.subnetFile); err != nil {
 			return err
 		}
+		if conf.IPvlanL3() {
+			routesManaged = true
+			// 本节点 CIDR 变化时，原来的远端路由可能变成本地直连网段。
+			if err := datapath.CleanHostGWRoutes(); err != nil {
+				return err
+			}
+		}
 		if err := datapath.UpdateXNetDev(conf, nodeAddr, serviceNet); err != nil {
 			return err
 		}
 		// 即使发布文件失败，已配置的数据面也需要在退出时清理。
 		firstApply := !configured
 		configured = true
+		if conf.IPvlanL3() {
+			if err := datapath.SyncHostGWRoutes(conf, peers); err != nil {
+				return err
+			}
+		}
 		if err := subnet.WriteConf(opts.subnetFile, conf); err != nil {
 			return fmt.Errorf("publish subnet file %q: %w", opts.subnetFile, err)
 		}
@@ -79,7 +109,7 @@ func run(ctx context.Context, opts options) (err error) {
 	}
 
 	if conf.PodCIDR != "" {
-		if err := apply(opts.requestedNodeCIDR); err != nil {
+		if err := apply(opts.requestedNodeCIDR, nil); err != nil {
 			return err
 		}
 		<-ctx.Done()
@@ -96,11 +126,47 @@ func run(ctx context.Context, opts options) (err error) {
 	}
 	conf.PodCIDR, conf.ServiceCIDR = cluster.Networking.PodSubnet, cluster.Networking.ServiceSubnet
 
-	nodeName, err := os.Hostname()
-	if err != nil {
-		return fmt.Errorf("read node hostname: %w", err)
+	nodeName := os.Getenv("NODE_NAME")
+	if nodeName == "" {
+		nodeName, err = os.Hostname()
+		if err != nil {
+			return fmt.Errorf("read node hostname: %w", err)
+		}
 	}
-	return kube.WatchNodeCIDR(ctx, client, nodeName, apply)
+	if !conf.IPvlanL3() {
+		return kube.WatchNodeCIDR(ctx, client, nodeName, func(cidr string) error { return apply(cidr, nil) })
+	}
+	return kube.WatchNodes(ctx, client, func(nodes []*apiv1.Node) error {
+		cidr, peers, err := nodeNetworks(nodeName, nodes)
+		if err != nil {
+			return err
+		}
+		return apply(cidr, peers)
+	})
+}
+
+func nodeNetworks(nodeName string, nodes []*apiv1.Node) (string, []datapath.HostGWPeer, error) {
+	var local *apiv1.Node
+	var peers []datapath.HostGWPeer
+	for _, node := range nodes {
+		if node.Name == nodeName {
+			local = node
+			continue
+		}
+		if node.Spec.PodCIDR == "" {
+			continue
+		}
+		for _, addr := range node.Status.Addresses {
+			if ip := net.ParseIP(addr.Address).To4(); addr.Type == apiv1.NodeInternalIP && ip != nil {
+				peers = append(peers, datapath.HostGWPeer{CIDR: node.Spec.PodCIDR, IP: ip})
+				break
+			}
+		}
+	}
+	if local == nil {
+		return "", nil, fmt.Errorf("node %q not found or deleted", nodeName)
+	}
+	return local.Spec.PodCIDR, peers, nil
 }
 
 func installFiles() ([]string, error) {

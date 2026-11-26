@@ -81,32 +81,7 @@ func GetClusterCIDR(ctx context.Context, client kubernetes.Interface) (*ClusterC
 
 // WatchNodeCIDR 串行回调本节点的初始及后续 PodCIDR，避免并发更新同一套网络资源。
 func WatchNodeCIDR(ctx context.Context, client kubernetes.Interface, nodeName string, onChange func(string) error) error {
-	watchCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-
-	nodes := client.CoreV1().Nodes()
-	selector := fields.OneTermEqualSelector("metadata.name", nodeName).String()
-	// Informer 会重试请求失败，但权限错误应让 xnetd 退出而不是一直等待。
-	stopOnAuthError := func(verb string, err error) {
-		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
-			cancel(fmt.Errorf("%s node %q: %w", verb, nodeName, err))
-		}
-	}
-	lw := &cache.ListWatch{
-		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-			options.FieldSelector = selector
-			list, err := nodes.List(ctx, options)
-			stopOnAuthError("list", err)
-			return list, err
-		},
-		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
-			options.FieldSelector = selector
-			stream, err := nodes.Watch(ctx, options)
-			stopOnAuthError("watch", err)
-			return stream, err
-		},
-	}
-	_, err := watchtools.UntilWithSync(watchCtx, lw, &apiv1.Node{}, func(store cache.Store) (bool, error) {
+	return watchNodes(ctx, client, nodeName, func(store cache.Store) (bool, error) {
 		_, found, err := store.GetByKey(nodeName)
 		if err == nil && !found {
 			err = fmt.Errorf("node %q not found", nodeName)
@@ -125,6 +100,58 @@ func WatchNodeCIDR(ctx context.Context, client kubernetes.Interface, nodeName st
 		}
 		return false, onChange(node.Spec.PodCIDR)
 	})
+}
+
+// WatchNodes 串行协调已同步的全量 Node 快照。重连、重新 List 和删除事件均使用最新缓存。
+func WatchNodes(ctx context.Context, client kubernetes.Interface, onChange func([]*apiv1.Node) error) error {
+	var store cache.Store
+	apply := func() (bool, error) {
+		var nodes []*apiv1.Node
+		for _, obj := range store.List() {
+			nodes = append(nodes, obj.(*apiv1.Node))
+		}
+		return false, onChange(nodes)
+	}
+	return watchNodes(ctx, client, "", func(s cache.Store) (bool, error) {
+		store = s
+		return apply()
+	}, func(watch.Event) (bool, error) {
+		return apply()
+	})
+}
+
+func watchNodes(ctx context.Context, client kubernetes.Interface, nodeName string, precondition watchtools.PreconditionFunc, onEvent watchtools.ConditionFunc) error {
+	watchCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	nodes := client.CoreV1().Nodes()
+	var selector string
+	target := "nodes"
+	if nodeName != "" {
+		selector = fields.OneTermEqualSelector("metadata.name", nodeName).String()
+		target = fmt.Sprintf("node %q", nodeName)
+	}
+	// Informer 会重试请求失败，但权限错误应让 xnetd 退出而不是一直等待。
+	stopOnAuthError := func(verb string, err error) {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			cancel(fmt.Errorf("%s %s: %w", verb, target, err))
+		}
+	}
+	lw := &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			options.FieldSelector = selector
+			list, err := nodes.List(ctx, options)
+			stopOnAuthError("list", err)
+			return list, err
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			options.FieldSelector = selector
+			stream, err := nodes.Watch(ctx, options)
+			stopOnAuthError("watch", err)
+			return stream, err
+		},
+	}
+	_, err := watchtools.UntilWithSync(watchCtx, lw, &apiv1.Node{}, precondition, onEvent)
 	if watchCtx.Err() != nil && wait.Interrupted(err) {
 		if ctx.Err() != nil {
 			return ctx.Err()

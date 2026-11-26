@@ -28,6 +28,15 @@ func genDelegateInfo(n *NetConf, conf *subnet.Config) (map[string]string, error)
 	ipam := map[string]interface{}{}
 	ipam["type"] = "host-local"
 
+	if conf.IPvlanL3() {
+		// host-local 必须返回一个 gateway，但 L3 路由不使用它；ADD 完成后由 XNet 配置直连默认路由。
+		ipam["ranges"] = [][]map[string]interface{}{{{
+			"subnet": conf.NodeCIDR, "rangeStart": start.String(), "rangeEnd": end.String(), "gateway": nodeAddr.IP.String(),
+		}}}
+		n.Delegate["ipam"] = ipam
+		return nil, nil
+	}
+
 	// Pod 使用集群 PodCIDR 的掩码，但 host-local 只从本节点的地址范围中分配。
 	var rangesSlice [][]map[string]interface{}
 	if conf.Master.Type == "macvlan" {
