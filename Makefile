@@ -1,9 +1,10 @@
 GO ?= go
-IMAGE ?= xnet:dev
+GIT_COMMIT = $(shell git rev-parse --short HEAD 2>/dev/null)
+IMAGE ?= 192.168.20.1/xnet:$(or $(GIT_COMMIT),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
 export GO
 
 .DEFAULT_GOAL := build
-.PHONY: build test test-xnetd vet check-scripts check smoke image clean help
+.PHONY: build test test-xnetd vet check-scripts check smoke image push clean help
 
 build:
 	./build.sh
@@ -42,6 +43,9 @@ smoke: build
 image:
 	docker build -f script/image-builder/Dockerfile -t "$(IMAGE)" .
 
+push:
+	docker push "$(IMAGE)"
+
 clean:
 	rm -f bin/xnet bin/xnetd
 
@@ -54,5 +58,6 @@ help:
 		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
 		'make check            运行 test、vet 和 check-scripts' \
 		'make smoke            构建并检查 CNI VERSION（无需 root）' \
-		'make image            构建镜像（IMAGE=$(IMAGE)）' \
+		'make image            构建镜像（默认标签为 Git 短提交号，可用 IMAGE 覆盖）' \
+		'make push             推送已构建的镜像（与构建时使用相同的 IMAGE）' \
 		'make clean            仅删除本地二进制'

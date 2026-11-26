@@ -99,7 +99,7 @@ spec:
       serviceAccountName: xnet
       containers:
       - name: kube-xnet
-        image: xnet:dev
+        image: 192.168.20.1/xnet:dev
         imagePullPolicy: IfNotPresent
         command:
         - /bin/xnetd

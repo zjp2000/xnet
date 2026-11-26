@@ -42,7 +42,7 @@ make check   # Go 测试、vet、Shell 和 JSON 配置语法检查（需要 jq�
 make smoke   # 构建并运行 CNI VERSION，无需 root
 ```
 
-未安装 `jq` 时可单独运行 `make test vet`。`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建 `xnet:dev`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
+未安装 `jq` 时可单独运行 `make test vet`。`make clean` 只删除 `bin/xnet` 和 `bin/xnetd`，也可继续用 `./build.sh` 构建。运行 `make help` 查看所有目标；有 Docker 时可用 `make image` 构建镜像，再用 `make push` 推送到 `192.168.20.1`。部署示例和注意事项见[开发与测试指南](docs/development.md)。
 
 在 Linux 测试虚拟机中，用 [`make test-xnetd`](docs/development.md#单机-xnetd-测试脚本) 验证 Agent 启动和退出清理，无需 Kubernetes。
 
