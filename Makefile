@@ -3,13 +3,20 @@ IMAGE ?= xnet:dev
 export GO
 
 .DEFAULT_GOAL := build
-.PHONY: build test vet check-scripts check smoke image clean help
+.PHONY: build test test-xnetd vet check-scripts check smoke image clean help
 
 build:
 	./build.sh
 
 test:
 	"$(GO)" test ./...
+
+test-xnetd: build
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./script/test/xnetd-smoke.sh; \
+	else \
+		sudo ./script/test/xnetd-smoke.sh; \
+	fi
 
 vet:
 	"$(GO)" vet ./...
@@ -42,6 +49,7 @@ help:
 	@printf '%s\n' \
 		'make / make build     构建 bin/xnet 和 bin/xnetd' \
 		'make test             运行 Go 测试' \
+		'make test-xnetd       在独立 netns 验证 Agent 启停（仅测试 VM，需要 root）' \
 		'make vet              运行 Go 静态检查' \
 		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
 		'make check            运行 test、vet 和 check-scripts' \

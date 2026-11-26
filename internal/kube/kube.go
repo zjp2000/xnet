@@ -6,19 +6,20 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
-	"time"
 
 	"go.yaml.in/yaml/v2"
 	apiv1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
-	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
+	watchtools "k8s.io/client-go/tools/watch"
 	"k8s.io/klog/v2"
 )
 
@@ -80,73 +81,55 @@ func GetClusterCIDR(ctx context.Context, client kubernetes.Interface) (*ClusterC
 
 // WatchNodeCIDR 串行回调本节点的初始及后续 PodCIDR，避免并发更新同一套网络资源。
 func WatchNodeCIDR(ctx context.Context, client kubernetes.Interface, nodeName string, onChange func(string) error) error {
+	watchCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
 	nodes := client.CoreV1().Nodes()
-	for {
-		if err := watchNode(ctx, nodes, nodeName, onChange); err != nil {
-			return err
+	selector := fields.OneTermEqualSelector("metadata.name", nodeName).String()
+	// Informer 会重试请求失败，但权限错误应让 xnetd 退出而不是一直等待。
+	stopOnAuthError := func(verb string, err error) {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			cancel(fmt.Errorf("%s node %q: %w", verb, nodeName, err))
 		}
-		select {
-		case <-ctx.Done():
+	}
+	lw := &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			options.FieldSelector = selector
+			list, err := nodes.List(ctx, options)
+			stopOnAuthError("list", err)
+			return list, err
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			options.FieldSelector = selector
+			stream, err := nodes.Watch(ctx, options)
+			stopOnAuthError("watch", err)
+			return stream, err
+		},
+	}
+	_, err := watchtools.UntilWithSync(watchCtx, lw, &apiv1.Node{}, func(store cache.Store) (bool, error) {
+		_, found, err := store.GetByKey(nodeName)
+		if err == nil && !found {
+			err = fmt.Errorf("node %q not found", nodeName)
+		}
+		return false, err
+	}, func(event watch.Event) (bool, error) {
+		node, ok := event.Object.(*apiv1.Node)
+		if !ok {
+			return false, fmt.Errorf("watch node %q: unexpected object %T", nodeName, event.Object)
+		}
+		if node.Name != nodeName {
+			return false, nil
+		}
+		if event.Type == watch.Deleted {
+			return false, fmt.Errorf("node %q deleted", nodeName)
+		}
+		return false, onChange(node.Spec.PodCIDR)
+	})
+	if watchCtx.Err() != nil && wait.Interrupted(err) {
+		if ctx.Err() != nil {
 			return ctx.Err()
-		case <-time.After(time.Second):
 		}
+		return context.Cause(watchCtx)
 	}
-}
-
-func watchNode(ctx context.Context, nodes corev1.NodeInterface, nodeName string, onChange func(string) error) error {
-	options := metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", nodeName).String()}
-	initial, err := nodes.List(ctx, options)
-	if err != nil {
-		return fmt.Errorf("list node %q: %w", nodeName, err)
-	}
-	i := slices.IndexFunc(initial.Items, func(node apiv1.Node) bool { return node.Name == nodeName })
-	if i < 0 {
-		return fmt.Errorf("node %q not found", nodeName)
-	}
-	if err := onChange(initial.Items[i].Spec.PodCIDR); err != nil {
-		return err
-	}
-
-	// 从 List 返回的版本开始监听，避免漏掉初次应用配置期间的变更。
-	options.ResourceVersion = initial.ResourceVersion
-	stream, err := nodes.Watch(ctx, options)
-	if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("watch node %q: %w", nodeName, err)
-	}
-	defer stream.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case event, ok := <-stream.ResultChan():
-			if !ok {
-				return nil // 服务端正常关闭连接后，外层会重新 List 再继续监听。
-			}
-			switch event.Type {
-			case watch.Error:
-				err := apierrors.FromObject(event.Object)
-				if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
-					return nil
-				}
-				return fmt.Errorf("watch node %q: %w", nodeName, err)
-			case watch.Added, watch.Modified, watch.Deleted:
-				node, ok := event.Object.(*apiv1.Node)
-				if !ok {
-					return fmt.Errorf("watch node %q: unexpected object %T", nodeName, event.Object)
-				}
-				if node.Name != nodeName {
-					continue
-				}
-				if event.Type == watch.Deleted {
-					return fmt.Errorf("node %q deleted", nodeName)
-				}
-				if err := onChange(node.Spec.PodCIDR); err != nil {
-					return err
-				}
-			}
-		}
-	}
+	return err
 }
