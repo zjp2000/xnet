@@ -26,7 +26,9 @@ make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvl
 
 Agent 先校验 IPv4 CIDR，数据面配置成功后才原子发布 `subnet.json`。变更 CIDR 时会撤下旧配置，在重建期间 CNI `ADD` 可能暂时失败。
 
-ipvlan L2 的默认网关是虚拟下一跳：CNI 在 Pod 中写入静态邻居，节点通过 `tc flower` 按目的 MAC 将流量导入 `xnet`，再走宿主机路由。节点内核需支持 `cls_flower`。经父接口出站时，XNet 对本节点 Pod 的集群外 IPv4 流量做 `MASQUERADE`，不匹配发往 Pod 网段或原始目的为 Service 网段的流量。若实际出口不是 CNI 父接口，需另行配置出口或回程路由。升级后需重建缺少默认网关静态邻居的已有 Pod。
+macvlan bridge 和 ipvlan L2 均为经 CNI 父接口出站的本节点 Pod 流量提供 IPv4 SNAT（`MASQUERADE`），集群外目标看到的是节点的出口地址。目的为 Pod 网段或原始目的为 Service 网段的流量不匹配这条规则。若实际出口不是 CNI 父接口，需另行配置出口 SNAT 或回程路由。
+
+ipvlan L2 的默认网关是虚拟下一跳：CNI 在 Pod 中写入静态邻居，节点通过 `tc flower` 按目的 MAC 将流量导入 `xnet`，再走宿主机路由。节点内核需支持 `cls_flower`。升级后需重建缺少默认网关静态邻居的已有 Pod。
 
 当前 `CHECK` 不检查网络状态；`DEL` 委托失败时也可能删除缓存，ipvlan 邻居设置失败不会返回给运行时。真实集群里的故障回滚、重启恢复和 Pod 连通性待验收。Agent 的启动或退出可能重建或清理节点网络资源，勿在生产节点试跑。
 
@@ -40,7 +42,7 @@ make test-xnetd
 
 目标先构建二进制，非 root 用户只在运行脚本时用 `sudo`。已有二进制时，可直接执行 `sudo ./script/test/xnetd-smoke.sh`。
 
-脚本在独立网络命名空间里使用临时 veth、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 macvlan bridge、ipvlan L2 及 ipvlan L2 再次启动。它检查 `subnet.json`、`xnet` 接口、iptables/tc 规则和 `SIGTERM` 后的清理，失败时输出可用的 Agent 日志。不需要 Kubernetes 或 CNI 插件，不写本机 CNI 目录；不验证真实 Pod/Service 连通性或 Kubernetes watch。`make check` 不执行该测试。
+脚本在独立网络命名空间里使用临时 veth、显式 IPv4 CIDR 和占位 `KUBE-MARK-MASQ` 链，依次验证 macvlan bridge、macvlan VEPA、ipvlan L2 及 ipvlan L2 再次启动。它检查 `subnet.json`、`xnet` 接口、iptables/tc 规则和 `SIGTERM` 后的清理，失败时输出可用的 Agent 日志。不需要 Kubernetes 或 CNI 插件，不写本机 CNI 目录；不验证真实 Pod/Service 连通性或 Kubernetes watch。`make check` 不执行该测试。
 
 ## 单机 CNI 测试脚本
 

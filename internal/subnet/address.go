@@ -26,8 +26,22 @@ func ParseIPv4CIDR(field, value string) (*net.IPNet, error) {
 	return nil, fmt.Errorf("%s must be an IPv4 CIDR, got %q", field, value)
 }
 
-// NetworkInfo 计算本节点的 Pod 分配范围、宿主机接口地址和 ipvlan 网关。
-// NodeCIDR 划分可分配范围，但宿主机接口仍使用集群 PodCIDR 的掩码。
+// NetworkInfo 计算本节点的 Pod 分配范围（含两端）、宿主机 xnet 接口地址和 ipvlan L2 网关。
+// Pod 和 xnet 接口都使用集群 PodCIDR 的掩码；NodeCIDR 只限定本节点的分配范围。
+// 因此，不会仅因为某个地址是节点子段的首地址或末地址就将它排除。
+//
+// 例如，集群 PodCIDR 为 172.24.0.0/21，按 /24 划分节点：
+//
+//	NodeCIDR         xnet 接口        Pod 分配范围
+//	172.24.0.0/24    172.24.0.1/21    172.24.0.2 ~ 172.24.0.255（首段）
+//	172.24.1.0/24    172.24.1.0/21    172.24.1.1 ~ 172.24.1.255（中间段示例）
+//	172.24.7.0/24    172.24.7.0/21    172.24.7.1 ~ 172.24.7.254（末段，macvlan）
+//	172.24.7.0/24    172.24.7.0/21    172.24.7.1 ~ 172.24.7.252（末段，ipvlan L2）
+//
+// 172.24.0.0 和 172.24.7.255 分别是集群网段的网络地址和广播地址，不分配。
+// macvlan 以本节点的 xnet 地址为默认网关；ipvlan L2 在集群末段额外保留
+// 172.24.7.253（Service 网关）和 172.24.7.254（默认网关）。
+// 若 NodeCIDR 等于 PodCIDR，同一个节点同时应用首段和末段规则。
 func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGateway, ipvlanServiceGateway net.IP, err error) {
 	podNet, err := ParseIPv4CIDR("podCIDR", conf.PodCIDR)
 	if err != nil {
@@ -55,7 +69,7 @@ func NetworkInfo(conf *Config) (start, end net.IP, nodeAddr *net.IPNet, ipvlanGa
 	if nodeIpv4Int == podIpv4Int {
 		rangeStartOff++
 	}
-	// 末段跳过集群网段的广播地址；ipvlan 还保留此前两个地址作为默认网关和 Service 网关。
+	// 末段跳过集群网段的广播地址；当前非 macvlan 分支不区分模式，统一按 ipvlan L2 规则保留两个网关地址。
 	var reservedEnd uint32
 	if nodeIpv4Int+nodeMaskInt == podIpv4Int+podMaskInt {
 		if conf.Master.Type == "macvlan" {

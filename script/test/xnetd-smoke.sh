@@ -69,18 +69,20 @@ run_case() {
     ' >/dev/null || fail 'xnet 的设备类型、模式或地址不符'
     ns_exec iptables -t nat -C PREROUTING -j XNET-PREROUTING
     ns_exec iptables -t nat -C XNET-PREROUTING -s 172.24.0.0/24 -d 172.23.0.0/24 -i xnet -j KUBE-MARK-MASQ
-    if [[ $kind == ipvlan ]]; then
+    if [[ $kind/$mode == macvlan/bridge || $kind/$mode == ipvlan/l2 ]]; then
         ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
         ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -o lab-parent ! -d 172.24.0.0/21 \
             -m addrtype ! --src-type LOCAL -m conntrack ! --ctorigdst 172.23.0.0/24 -j MASQUERADE
+    elif ns_exec iptables -t nat -S XNET-POSTROUTING >/dev/null 2>&1; then
+        fail "$kind $mode 不应安装出口 SNAT 规则"
+    fi
+    if [[ $kind == ipvlan ]]; then
         filters=$(ns_exec tc filter show dev lab-parent egress pref 40000)
         grep -Fq 'match ac170000/ffffff00 at 16' <<< "$filters" &&
             grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到 Service 的 tc 重定向规则'
         filters=$(ns_exec tc filter show dev lab-parent egress pref 40001)
         grep -Fq 'dst_mac 02:00:00:00:00:fe' <<< "$filters" &&
             grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到默认网关的 tc 重定向规则'
-    elif ns_exec iptables -t nat -S XNET-POSTROUTING >/dev/null 2>&1; then
-        fail 'macvlan 不应安装出口 SNAT 规则'
     fi
 
     kill -TERM "$pid"
@@ -105,6 +107,7 @@ run_case() {
 }
 
 run_case macvlan bridge
+run_case macvlan vepa
 run_case ipvlan l2
 printf '复用父接口，验证 ipvlan L2 再次启动\n'
 run_case ipvlan l2

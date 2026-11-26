@@ -25,7 +25,8 @@ func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
 		return err
 	}
 
-	if !conf.IPvlanL2() {
+	macvlanBridge := conf.Master.Type == "macvlan" && (conf.Master.Mode == "" || conf.Master.Mode == "bridge")
+	if !macvlanBridge && !conf.IPvlanL2() {
 		return removeNATChain(ipt, "POSTROUTING", xnetPostChain)
 	}
 	// shortcut: 只在 CNI 父接口做 SNAT；实际出口不同时需要另行配置出口规则。
