@@ -25,11 +25,11 @@
 
 验收：单节点 Pod 网络生命周期通过自动化测试，失败路径无明显资源泄漏。
 
-## Phase 2：macvlan 与 ipvlan L2
+## Phase 2：macvlan bridge 与 ipvlan L2
 
 目标：完成初始 Linux 数据面选项，并记录限制。
 
-- 实现 macvlan 的明确模式和配置约束。
+- 实现 macvlan bridge 模式和配置约束。
 - 实现 ipvlan L2 的明确模式和配置约束。
 - 对比宿主机、同节点 Pod、不同节点 Pod 的连通性。
 - 验证父接口、混杂模式、MTU、默认网关和底层交换网络要求。
@@ -48,7 +48,7 @@
 
 验收：Agent 重启或配置更新不会破坏已有 Pod 的可删除性，节点状态可诊断。
 
-## Phase 4：ipvlan L3 与跨节点通信
+## Phase 4：ipvlan L3S 与跨节点通信
 
 目标：在多节点环境中验证路由型数据面。
 

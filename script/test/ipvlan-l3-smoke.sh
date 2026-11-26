@@ -4,9 +4,8 @@ set -euo pipefail
 export LC_ALL=C
 unset XNET_FILES_TO_COPY_ON_BOOT
 export CNI_PATH=${CNI_PATH:-/opt/cni/bin}
-fail() { printf 'ipvlan L3 测试失败：%s\n' "$*" >&2; exit 1; }
-mode=${1:-l3s}
-[[ $mode == l3 || $mode == l3s ]] || fail '模式必须为 l3 或 l3s'
+fail() { printf 'ipvlan L3S 测试失败：%s\n' "$*" >&2; exit 1; }
+[[ ${1:-l3s} == l3s ]] || fail '仅支持 l3s 模式'
 (( EUID == 0 )) || fail '请在 Linux 测试虚拟机中以 root 运行'
 for tool in ip iptables jq ping python3; do
     command -v "$tool" >/dev/null || fail "缺少命令 $tool"
@@ -117,7 +116,7 @@ done
 (( i < 100 )) || fail '等待 Node API 超时'
 for node in a b; do
     ip netns exec "${!node}" env NODE_NAME="$node" "$repo/bin/xnetd" \
-        -stick-cni-master=lab-parent -stick-cni-type=ipvlan -stick-cni-mode="$mode" \
+        -stick-cni-master=lab-parent -stick-cni-type=ipvlan -stick-cni-mode=l3s \
         -kubeconfig-file="$work/kubeconfig" -subnet-file="$work/$node.json" >"$work/$node.log" 2>&1 &
     pids+=("$!")
 done
@@ -152,17 +151,12 @@ check_ping "$pa" 172.24.0.1
 check_ping "$pa" 172.24.0.3
 check_ping "$pa" 172.24.1.2
 check_ping "$pb" 172.24.0.2
-if [[ $mode == l3s ]]; then
-    check_ping "$pa" 192.0.2.1 # External namespace has no Pod return route.
-    # Simulate kube-proxy OUTPUT DNAT (not a full Kubernetes Service test).
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.10 -p icmp -j DNAT --to-destination 172.24.0.3
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p icmp -j DNAT --to-destination 172.24.1.2
-    check_ping "$pa" 172.23.0.10
-    check_ping "$pa" 172.23.0.11
-else
-    ip -n "$ext" route add 172.24.0.0/24 via 192.0.2.101
-    check_ping "$pa" 192.0.2.1 # Plain L3 requires an upstream return route.
-fi
+check_ping "$pa" 192.0.2.1 # External namespace has no Pod return route.
+# Simulate kube-proxy OUTPUT DNAT (not a full Kubernetes Service test).
+ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.10 -p icmp -j DNAT --to-destination 172.24.0.3
+ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p icmp -j DNAT --to-destination 172.24.1.2
+check_ping "$pa" 172.23.0.10
+check_ping "$pa" 172.23.0.11
 cni DEL a "$pa"
 cni DEL a "$pa2"
 cni DEL b "$pb"
@@ -178,4 +172,4 @@ if compgen -G "/var/lib/cni/networks/$name/172.24.*" >/dev/null; then fail 'ADD/
 for pid in "${pids[@]:1}"; do kill -TERM "$pid"; wait "$pid"; done
 pids=("${pids[0]}")
 [[ -z $(ip -n "$a" route show proto 200) && -z $(ip -n "$b" route show proto 200) ]] || fail 'Agent 退出后残留 host-gw 路由'
-printf '通过：IPvLAN %s CNI、host-gw、外部访问、回滚和清理\n' "$mode"
+printf '通过：IPvLAN L3S CNI、host-gw、外部访问、回滚和清理\n'

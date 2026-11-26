@@ -72,15 +72,11 @@ run_case() {
         ns_exec iptables -t nat -C PREROUTING -j XNET-PREROUTING
         ns_exec iptables -t nat -C XNET-PREROUTING -s 172.24.0.0/24 -d 172.23.0.0/24 -i xnet -j KUBE-MARK-MASQ
     elif ns_exec iptables -t nat -S XNET-PREROUTING >/dev/null 2>&1; then
-        fail 'L3/L3S 不应安装 L2 的 Service 接管规则'
+        fail 'L3S 不应安装 L2 的 Service 接管规则'
     fi
-    if [[ $kind/$mode == macvlan/bridge || $kind/$mode == ipvlan/l2 || $kind/$mode == ipvlan/l3s ]]; then
-        ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
-        ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -o lab-parent ! -d 172.24.0.0/21 \
-            -m addrtype ! --src-type LOCAL -m conntrack ! --ctorigdst 172.23.0.0/24 -j MASQUERADE
-    elif ns_exec iptables -t nat -S XNET-POSTROUTING >/dev/null 2>&1; then
-        fail "$kind $mode 不应安装出口 SNAT 规则"
-    fi
+    ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
+    ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -o lab-parent ! -d 172.24.0.0/21 \
+        -m addrtype ! --src-type LOCAL -m conntrack ! --ctorigdst 172.23.0.0/24 -j MASQUERADE
     if [[ $kind/$mode == ipvlan/l3s ]]; then
         ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -d 172.24.0.0/24 -o xnet \
             -m conntrack --ctorigdst 172.23.0.0/24 -j MASQUERADE
@@ -93,7 +89,7 @@ run_case() {
         grep -Fq 'dst_mac 02:00:00:00:00:fe' <<< "$filters" &&
             grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到默认网关的 tc 重定向规则'
     elif [[ $kind == ipvlan ]]; then
-        [[ -z $(ns_exec tc filter show dev lab-parent egress) ]] || fail 'L3/L3S 不应安装 TC 重定向'
+        [[ -z $(ns_exec tc filter show dev lab-parent egress) ]] || fail 'L3S 不应安装 TC 重定向'
     fi
 
     kill -TERM "$pid"
@@ -118,9 +114,7 @@ run_case() {
 }
 
 run_case macvlan bridge
-run_case macvlan vepa
 run_case ipvlan l2
 printf '复用父接口，验证 ipvlan L2 再次启动\n'
 run_case ipvlan l2
-run_case ipvlan l3
 run_case ipvlan l3s

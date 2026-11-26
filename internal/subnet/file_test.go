@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,33 @@ func TestReadConfAcceptsLegacyJSON(t *testing.T) {
 		got.Master.Master != "eth0" || got.Master.Mode != "l2" ||
 		got.DefaultNeighMac != "00:11:11:22:22:33" {
 		t.Fatalf("unexpected subnet configuration: %+v", got)
+	}
+}
+
+func TestReadConfChecksMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "subnet.json")
+	for _, tt := range []struct {
+		kind, mode, want string
+	}{
+		{"macvlan", "", "bridge"},
+		{"ipvlan", "", "l2"},
+		{"ipvlan", "l3", ""},
+	} {
+		t.Run(tt.kind+"/"+tt.mode, func(t *testing.T) {
+			conf := Config{PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.7.0/24"}
+			conf.Master.Type, conf.Master.Master, conf.Master.Mode = tt.kind, "eth0", tt.mode
+			if err := WriteConf(path, conf); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadConf(path)
+			if tt.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "mode") {
+					t.Fatalf("ReadConf() error = %v, want mode error", err)
+				}
+			} else if err != nil || got.Master.Mode != tt.want {
+				t.Fatalf("ReadConf() = %+v, %v; want mode %q", got, err, tt.want)
+			}
+		})
 	}
 }
 

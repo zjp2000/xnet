@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"slices"
 
 	"k8s.io/client-go/util/homedir"
 	"k8s.io/klog/v2"
@@ -41,7 +40,7 @@ func parseOptions(args []string) (options, error) {
 
 	flags.StringVar(&conf.Master.Type, "stick-cni-type", "macvlan", "Stick to CNI Plugin, support macvlan/ipvlan, default is macvlan")
 	flags.StringVar(&conf.Master.Master, "stick-cni-master", "", "Stick to CNI Plugin, master netcard")
-	flags.StringVar(&conf.Master.Mode, "stick-cni-mode", "bridge", "Stick to CNI Plugin, work mode")
+	flags.StringVar(&conf.Master.Mode, "stick-cni-mode", "bridge", "CNI mode: bridge for macvlan, l2 or l3s for ipvlan")
 	flags.StringVar(&conf.DefaultNeighMac, "ipvlan-neigh-mac", "", "default neigh mac address for ipvlan")
 
 	if err := flags.Parse(args); err != nil {
@@ -58,14 +57,8 @@ func (opts *options) validateAndDefault() error {
 	if opts.kubeconfig == "" {
 		opts.kubeconfig = filepath.Join(homedir.HomeDir(), ".kube", "config")
 	}
-	if conf.Master.Type != "macvlan" && conf.Master.Type != "ipvlan" {
-		return fmt.Errorf("only support macvlan/ipvlan, use 'stick-cni-type'")
-	}
-	if conf.Master.Type == "macvlan" && !slices.Contains([]string{"bridge", "vepa", "passthru", "private"}, conf.Master.Mode) {
-		return fmt.Errorf("macvlan mode %s not supported, only support bridge, vepa, passthru and private", conf.Master.Mode)
-	}
-	if conf.Master.Type == "ipvlan" && !slices.Contains([]string{"l2", "l3", "l3s"}, conf.Master.Mode) {
-		return fmt.Errorf("ipvlan mode %s not supported, only support l2, l3 or l3s", conf.Master.Mode)
+	if err := conf.ValidateMode(); err != nil {
+		return err
 	}
 
 	if conf.Master.Master == "" {

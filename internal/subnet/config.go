@@ -2,6 +2,8 @@
 
 package subnet
 
+import "fmt"
+
 const (
 	DefaultFile = "/run/xnet/subnet.json"
 
@@ -21,6 +23,23 @@ type Config struct {
 		Mode   string `json:"Mode" yaml:"mode"`
 	} `json:"Master"`
 	DefaultNeighMac string `json:"DefaultNeighMac" yaml:"defaultNeighMac,omitempty"`
+}
+
+func (c Config) ValidateMode() error {
+	mode := c.Master.Mode
+	switch c.Master.Type {
+	case "macvlan":
+		if mode != "bridge" {
+			return fmt.Errorf("macvlan mode %q not supported, only support bridge", mode)
+		}
+	case "ipvlan":
+		if mode != "l2" && mode != "l3s" {
+			return fmt.Errorf("ipvlan mode %q not supported, only support l2 or l3s", mode)
+		}
+	default:
+		return fmt.Errorf("CNI type %q not supported, only support macvlan or ipvlan", c.Master.Type)
+	}
+	return nil
 }
 
 func (c Config) IPvlanL2() bool {
