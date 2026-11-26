@@ -11,16 +11,16 @@ make test                    # 检查 macvlan / ipvlan 的 host-local 委托配�
 make check-scripts           # 只检查 Shell 和 JSON 配置语法，需要 jq
 ```
 
-如需在测试集群验证 DaemonSet，从仓库根目录直接构建镜像，无需先在宿主机编译：
+如需在测试集群验证 DaemonSet，请先确认所选清单的 `-stick-cni-master` 是测试节点的实际父接口，再从仓库根目录运行（需要 Docker 和 `kubectl`，无需先在宿主机编译）：
 
 ```bash
-make image && make push   # 默认镜像为 192.168.20.1/xnet:<Git 短提交号>
+make k8s-deploy K8S_CONTEXT=xnet-test
+make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvlan.yaml
 ```
 
-- 默认标签来自 `git rev-parse --short HEAD`，未提交的改动不会改变标签。需要自定义标签时，构建和推送都传入同一个 `IMAGE=192.168.20.1/xnet:<标签>`。
-- 部署前把所选清单中 `image` 的 `:dev` 示例标签换成实际推送的标签。不要覆盖旧标签，以免节点在 `IfNotPresent` 策略下继续使用缓存的旧镜像。
-- 按测试节点的架构构建，并确保所有节点都能从 `192.168.20.1` 拉取镜像。如果仓库仅提供 HTTP，需在构建机的 Docker 和各节点的容器运行时中允许访问该 HTTP 仓库。
-- 选用 [macvlan](../script/kube-deploy/xnet-macvlan.yaml) 或 [ipvlan L2](../script/kube-deploy/xnet-ipvlan.yaml) 清单之一；把 `-stick-cni-master` 改成测试节点的实际父接口。
+- 目标依次构建、推送镜像，再用同一镜像更新清单并执行 `kubectl apply`，不会改写源 YAML。默认使用 [ipvlan L2 清单](../script/kube-deploy/xnet-ipvlan.yaml)；上面的第二条命令改用 [macvlan 清单](../script/kube-deploy/xnet-macvlan.yaml)，两条任选其一。省略 `K8S_CONTEXT` 时使用 `kubectl` 当前上下文，执行前请确认它指向测试集群。
+- 默认镜像为 `192.168.20.1/xnet:<Git 短提交号>`，未提交的改动不会改变标签。可用 `IMAGE` 指定完整镜像名；不要复用旧标签，以免节点在 `IfNotPresent` 策略下继续使用缓存的旧镜像。若只构建和推送、不部署，运行 `make image && make push`，覆盖 `IMAGE` 时两次使用同一个值。
+- 按测试节点的架构构建，并确保所有节点都能从镜像仓库拉取镜像。如果仓库仅提供 HTTP，需在构建机的 Docker 和各节点的容器运行时中允许访问该 HTTP 仓库。
 - 清单沿用 kubeadm 和 iptables 模式 kube-proxy 的环境假设（需要 `kube-system/kubeadm-config`、节点 Pod CIDR 和 `KUBE-MARK-MASQ` 链，镜像中的 iptables 后端必须与节点一致）。Agent 按主机名匹配节点，只监听本节点；watch 正常关闭后重新读取节点并恢复监听，不可恢复的错误则退出，由 DaemonSet 重启。
 - 测试节点的 `/opt/cni/bin` 需已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local`、`portmap`。Agent 会向宿主机写入 CNI 二进制和配置，并修改 IPv4 转发、网卡与 iptables/tc 规则，不要与现有 CNI 混用。
 

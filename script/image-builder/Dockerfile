@@ -10,11 +10,9 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 RUN CGO_ENABLED=0 bash build.sh -mod=readonly -trimpath -ldflags="-s -w"
 
-FROM debian:bookworm-slim
+FROM alpine:3.23
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iptables \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache ca-certificates iptables
 
 COPY --from=build /src/bin/xnet /src/bin/xnetd /bin/
 CMD ["/bin/xnetd"]
