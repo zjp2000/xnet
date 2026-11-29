@@ -20,6 +20,7 @@ type options struct {
 	kubeconfig        string
 	subnetFile        string
 	requestedNodeCIDR string
+	networkPolicy     bool
 }
 
 func parseOptions(args []string) (options, error) {
@@ -37,6 +38,7 @@ func parseOptions(args []string) (options, error) {
 	flags.StringVar(&conf.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
 	flags.StringVar(&conf.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
 	flags.StringVar(&opts.requestedNodeCIDR, "node-cidr", "", "node CIDR")
+	flags.BoolVar(&opts.networkPolicy, "network-policy", false, "enable experimental IPv4 nftables NetworkPolicy (ipvlan l3s and Kubernetes only)")
 
 	flags.StringVar(&conf.Master.Type, "stick-cni-type", "macvlan", "Stick to CNI Plugin, support macvlan/ipvlan, default is macvlan")
 	flags.StringVar(&conf.Master.Master, "stick-cni-master", "", "Stick to CNI Plugin, master netcard")
@@ -56,6 +58,16 @@ func (opts *options) validateAndDefault() error {
 	}
 	if opts.kubeconfig == "" {
 		opts.kubeconfig = filepath.Join(homedir.HomeDir(), ".kube", "config")
+	}
+	if opts.networkPolicy {
+		if conf.PodCIDR != "" {
+			return fmt.Errorf("NetworkPolicy requires Kubernetes configuration, not explicit CIDRs")
+		}
+		path, err := filepath.Abs(opts.subnetFile)
+		if err != nil {
+			return err
+		}
+		conf.PolicyDir = path + ".policy"
 	}
 	if err := conf.ValidateMode(); err != nil {
 		return err

@@ -93,6 +93,8 @@
 - 覆盖允许、拒绝、多策略叠加、无策略、策略删除等核心场景。
 - 验证规则严格隔离，不泄漏到其他命名空间、节点或网络接口。
 
+**当前进度**：已实现 [IPv4 IPvLAN L3S 的可选 nftables 策略](network-policy.md)，已通过双节点模拟测试和真实 Kubernetes 上的 Pod 直连及 ClusterIP 策略冒烟。NodePort、HostPort、非 Pod Service 后端及大规模策略仍待验收。
+
 **验收标准**：策略实际生效行为与文档完全一致，并具备跨节点及策略动态更新的自动化测试。
 
 ---

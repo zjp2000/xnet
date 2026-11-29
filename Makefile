@@ -6,7 +6,7 @@ K8S_CONTEXT ?=
 docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" .
 
 .DEFAULT_GOAL := build
-.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check smoke image push k8s-deploy clean help
+.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check smoke image push k8s-deploy k8s-uninstall clean help
 
 build:
 	GO="$(GO)" ./build.sh
@@ -71,6 +71,11 @@ k8s-deploy:
 	docker push "$$image"; \
 	printf '%s\n' "$$manifest" | kubectl --context="$(K8S_CONTEXT)" apply -f -
 
+k8s-uninstall:
+	@test -n "$(strip $(K8S_CONTEXT))" || { printf '请用 K8S_CONTEXT 显式指定测试集群\n' >&2; exit 1; }
+	@kubectl config get-contexts -o name -- "$(K8S_CONTEXT)" >/dev/null
+	kubectl --context="$(K8S_CONTEXT)" delete -f "$(K8S_MANIFEST)" --cascade=foreground --ignore-not-found
+
 clean:
 	rm -f bin/xnet bin/xnetd
 
@@ -88,5 +93,7 @@ help:
 		'make image            构建镜像（默认标签为 Git 短提交号，可用 IMAGE 覆盖）' \
 		'make push             推送已构建的镜像（与构建时使用相同的 IMAGE）' \
 		'make k8s-deploy       构建、推送并部署镜像，必须指定 K8S_CONTEXT' \
+		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
+		'make k8s-uninstall    按清单卸载 XNet，必须指定 K8S_CONTEXT' \
 		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
 		'make clean            仅删除本地二进制'

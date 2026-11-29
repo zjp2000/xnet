@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 bash build.sh -mod=readonly -trimpath -ldflags="-s -w"
 
 FROM alpine:3.23
 
-RUN apk add --no-cache ca-certificates iptables
+RUN apk add --no-cache ca-certificates iptables nftables
 
 COPY --from=build /src/bin/xnet /src/bin/xnetd /bin/
 CMD ["/bin/xnetd"]

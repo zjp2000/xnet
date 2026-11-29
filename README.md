@@ -40,7 +40,7 @@ XNet 提供三种数据面模式，**同一集群只能选择其中一种部署*
 
 > [!NOTE]
 > **当前限制**
-> - 仅支持 **IPv4**，暂不支持 IPv6 和 Kubernetes `NetworkPolicy`。
+> - 仅支持 **IPv4**。[实验性 Kubernetes NetworkPolicy](docs/network-policy.md) 仅适用于 IPvLAN L3S，默认关闭，启用前须满足额外权限和工作负载安全条件。
 > - 普通 ipvlan `l3` 模式仅保留在内部代码中，不可作为部署选项。
 > - 双节点隔离环境中的模拟 ClusterIP 测试，不代表真实 `kube-proxy`、NodePort 或 HostPort 已完成验收。
 

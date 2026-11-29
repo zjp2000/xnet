@@ -23,10 +23,14 @@ type Config struct {
 		Mode   string `json:"Mode" yaml:"mode"`
 	} `json:"Master"`
 	DefaultNeighMac string `json:"DefaultNeighMac" yaml:"defaultNeighMac,omitempty"`
+	PolicyDir       string `json:"policyDir,omitempty"`
 }
 
 func (c Config) ValidateMode() error {
 	mode := c.Master.Mode
+	if c.PolicyDir != "" && (c.Master.Type != "ipvlan" || mode != "l3s") {
+		return fmt.Errorf("NetworkPolicy requires ipvlan l3s")
+	}
 	switch c.Master.Type {
 	case "macvlan":
 		if mode != "bridge" {

@@ -77,6 +77,16 @@ make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvla
 > **三份清单共用资源名称，同一集群只能部署其中一份。**
 > 同一父接口不能同时运行不同的 IPvLAN 模式；从旧版普通 `l3` 迁移，或在 macvlan / L2 / L3S 之间切换时，必须**先清理已有 Pod 和宿主机旧数据面**，不可直接滚动切换。
 
+### 从测试集群卸载
+
+先停止或迁移依赖 XNet 的 Pod，并确认其完成 CNI `DEL`，否则旧 Pod 的网络可能无法正常清理。卸载后，在部署替代 CNI 前，节点无法为新 Pod 建立网络。
+
+```bash
+make k8s-uninstall K8S_CONTEXT=xnet-test
+```
+
+卸载会删除清单中的 Kubernetes 资源，等待 DaemonSet 的 Pod 终止；资源已不存在时可以重复执行。若使用了自定义部署清单，请通过 `K8S_MANIFEST` 指定同一份清单。`xnetd` 正常退出时会清理其写入的宿主机 CNI 文件和数据面；若节点离线或进程被强制终止，请检查残留，不要直接安装另一套 CNI。
+
 ### 镜像与参数说明
 
 - **`K8S_CONTEXT` 必填**：`make k8s-deploy` 会校验该上下文是否存在，不会默认使用当前上下文，防止误操作到其他集群。它在内存中临时替换清单里的镜像地址，不会改写源码中的 YAML 文件。
@@ -135,6 +145,16 @@ sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh
   - L3S 出口 SNAT，以及同/跨节点模拟 ClusterIP DNAT（验证本地回流 SNAT）
   - 注入默认路由冲突，验证 `ADD` 失败回滚
 - **测试边界**：使用独立的临时 IPAM 网络名，无需真实 Kubernetes；**不能替代**真实集群中 `kube-proxy`、容器运行时、NodePort、HostPort 及非 Pod Endpoint 的端到端验收。
+
+#### nftables 策略挂点验证
+
+另需安装 `nft`。以下命令在前述双节点测试中临时安装探针，只修改测试 netns 的 `ip xnet_policy_probe` 表：
+
+```bash
+sudo ./script/test/ipvlan-l3-smoke.sh l3s --policy-hooks
+```
+
+探针用新建 TCP 连接验证每个挂点：装规则前可连接，装规则后超时且阻断计数增加，删规则后恢复。覆盖同/跨节点 Pod 直连，以及模拟 ClusterIP 到同/跨节点后端（同时改写地址和端口）。已在 Linux 6.1、nftables 1.0.6、iptables 的 `nf_tables` 后端上通过。这是[数据路径验证](architecture.md#阶段-cnetworkpolicy实验性实现)。要连同控制器验证策略动态增删、首包隔离和 CNI 回滚，使用 [`l3s --network-policy`](network-policy.md#验证与停用)。
 
 ### 单机 CNI 测试脚本
 

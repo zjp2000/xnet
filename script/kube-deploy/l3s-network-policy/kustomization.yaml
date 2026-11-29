@@ -1,0 +1,55 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../xnet-ipvlan-l3s.yaml
+patches:
+- target:
+    kind: ClusterRole
+    name: xnet
+  patch: |-
+    - op: add
+      path: /rules/-
+      value:
+        apiGroups: [""]
+        resources: [pods, namespaces]
+        verbs: [list, watch]
+    - op: add
+      path: /rules/-
+      value:
+        apiGroups: [networking.k8s.io]
+        resources: [networkpolicies]
+        verbs: [list, watch]
+- target:
+    kind: DaemonSet
+    name: kube-xnet-ds
+  patch: |-
+    - op: test
+      path: /spec/template/spec/containers/0/name
+      value: kube-xnet
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: -network-policy
+    - op: add
+      path: /spec/template/spec/containers/0/securityContext/capabilities/add/-
+      value: SYS_ADMIN
+    - op: add
+      path: /spec/template/spec/containers/0/securityContext/seccompProfile
+      value: {type: RuntimeDefault}
+    - op: add
+      path: /spec/template/spec/containers/0/volumeMounts/-
+      value:
+        name: pod-netns
+        mountPath: /run/netns
+        readOnly: true
+        mountPropagation: HostToContainer
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: pod-netns
+        hostPath: {path: /run/netns, type: DirectoryOrCreate}
+    - op: replace
+      path: /spec/template/spec/containers/0/resources/requests/memory
+      value: 100Mi
+    - op: replace
+      path: /spec/template/spec/containers/0/resources/limits/memory
+      value: 256Mi

@@ -12,10 +12,12 @@ import (
 
 	"golang.org/x/sys/unix"
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
 	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/kube"
+	"github.com/zjp2000/xnet/internal/policy"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
@@ -27,7 +29,13 @@ func run(ctx context.Context, opts options) (err error) {
 
 	var configured, routesManaged bool
 	var installed []string
+	var client kubernetes.Interface
+	var nodeName string
+	var stopPolicy func()
 	defer func() {
+		if stopPolicy != nil {
+			stopPolicy()
+		}
 		if errors.Is(err, context.Canceled) {
 			err = nil
 		}
@@ -60,6 +68,9 @@ func run(ctx context.Context, opts options) (err error) {
 			}
 			return nil
 		}
+		if stopPolicy != nil {
+			return fmt.Errorf("changing the local PodCIDR with NetworkPolicy enabled requires draining the node")
+		}
 		conf.NodeCIDR = nodeCIDR
 		_, _, nodeAddr, _, _, err := subnet.NetworkInfo(&conf)
 		if err != nil {
@@ -91,6 +102,12 @@ func run(ctx context.Context, opts options) (err error) {
 				return err
 			}
 		}
+		if conf.PolicyDir != "" {
+			stopPolicy, err = policy.Start(ctx, client, nodeName, conf)
+			if err != nil {
+				return err
+			}
+		}
 		if err := subnet.WriteConf(opts.subnetFile, conf); err != nil {
 			return fmt.Errorf("publish subnet file %q: %w", opts.subnetFile, err)
 		}
@@ -116,7 +133,7 @@ func run(ctx context.Context, opts options) (err error) {
 		return nil
 	}
 
-	client, err := kube.GetClientSet(opts.kubeconfig)
+	client, err = kube.GetClientSet(opts.kubeconfig)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
@@ -126,7 +143,7 @@ func run(ctx context.Context, opts options) (err error) {
 	}
 	conf.PodCIDR, conf.ServiceCIDR = cluster.Networking.PodSubnet, cluster.Networking.ServiceSubnet
 
-	nodeName := os.Getenv("NODE_NAME")
+	nodeName = os.Getenv("NODE_NAME")
 	if nodeName == "" {
 		nodeName, err = os.Hostname()
 		if err != nil {

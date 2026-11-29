@@ -12,7 +12,7 @@
 
 > [!NOTE]
 > **为什么是 `l3s` 而不是普通 `l3`？**
-> 普通 IPvLAN L3 流量会绕过宿主机的 Netfilter / conntrack；选择 **L3S** 是为了让宿主机能够对 Pod 流量执行 conntrack 与 NAT（如出口 SNAT 与 kube-proxy Service 处理）。普通 `l3` 仅保留在内部代码中，不可作为当前部署选项。
+> 对发往 Pod 的入站包，普通 IPvLAN L3 在进入 IP 层前就切换到 Pod 子接口，绕过宿主机的入站 Netfilter。**L3S** 则让宿主机的 conntrack 同时看到出站包和入站回包，从而支持出口 SNAT 和 kube-proxy 的 Service NAT。普通 `l3` 仅保留在内部代码中，不可作为当前部署选项。
 
 ---
 
@@ -61,6 +61,23 @@
 | **远端 Pod** | Pod 走 `default dev eth0` → 源宿主机命中 `host-gw` 路由 → 经 `$PARENT` 交给对端节点 IP → 对端宿主机交付给本地 Pod | 跨节点保留原始 Pod 源 IP；宿主机在底层仅解析对端节点 IP 的 MAC |
 | **集群外部地址** | 交给宿主机按真实路由选出口；若经 `$PARENT` 出站且命中 SNAT 规则，则伪装为节点出口地址 | 若实际出口不是 `$PARENT`，需另配出口 SNAT 或上游回程路由 |
 | **ClusterIP (Service)** | Pod 流量进入宿主机 `OUTPUT` 路径，由 `kube-proxy` 做 Service DNAT，再按 Endpoint IP 选路 | XNet 不在此模式跳入 `KUBE-MARK-MASQ`，也不实现 Service DNAT；若 DNAT 到**本节点 Pod**，触发下述“本地回流 SNAT” |
+
+### IPv4 收发包的 Netfilter 路径
+
+以跨节点 Pod IP 直连为例，`eth0` 指 Pod 内的 IPvLAN 子接口：
+
+```text
+发包：Pod TCP/UDP → Pod OUTPUT → Pod POSTROUTING → Pod eth0
+      → 源宿主机 OUTPUT → 源宿主机 POSTROUTING → 父网卡发出
+收包：父网卡收包 → 目标宿主机 PREROUTING → 目标宿主机 INPUT
+      → IPvLAN 将接收设备切换为 Pod eth0 → Pod TCP/UDP
+```
+
+- **发包经过两个 `OUTPUT`**：应用先从 Pod netns 发包；IPvLAN 收到子接口的出站包后，在宿主机侧查路由并调用 `ip_local_out()`，因此再走一次宿主机 `OUTPUT`，而不是 `FORWARD`。
+- **收包为什么走宿主机 `INPUT`**：L3S 用目标 Pod 子接口在 Pod netns 中查入站路由，发现目的 IP 是本地地址，选择本地交付。查路由并不会改变报文的接收设备，此时仍是宿主机父网卡，所以触发宿主机 `INPUT`。IPvLAN 到 `INPUT` 后段才切换接收设备；报文不会重新进入 IP 收包流程，因此不走 Pod 的 `PREROUTING` 或 `INPUT`。
+- **同节点 Pod IP 直连不同**：同父接口的 IPvLAN 子接口之间直接投递，源 Pod 走自己的 `OUTPUT`，目标 Pod 走自己的 `PREROUTING` 和 `INPUT`，不经过宿主机的这些挂点。
+
+内核实现可参考 Linux 6.1 的 [`ipvlan_core.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/ipvlan/ipvlan_core.c)（发包）和 [`ipvlan_l3s.c`](https://github.com/torvalds/linux/blob/v6.1/drivers/net/ipvlan/ipvlan_l3s.c)（收包）。
 
 ---
 
@@ -202,5 +219,6 @@ iptables -t nat -S
 ## 5. 验证状态与注意事项
 
 - **已通过的双节点隔离测试**：[双节点 IPvLAN L3S 测试脚本](development.md#双节点-ipvlan-l3s-测试脚本)已覆盖真实 `xnetd` + `xnet` CNI `ADD`/`DEL`、同/跨节点 Pod 互通、外网 SNAT、模拟 `OUTPUT` DNAT 到本地/远端后端，以及路由冲突时的 `ADD` 回滚。
-- **尚未验收的范围**：隔离测试**不能**替代真实 Kubernetes 集群中的 `kube-proxy`、NodePort、HostPort、非 Pod Endpoint 及运行期 CIDR 变更/节点重启验收。
+- **真实集群冒烟**：已验证[策略模式下的 Pod 直连及 kube-proxy ClusterIP](network-policy.md#验证与停用)。
+- **尚未验收的范围**：NodePort、HostPort、非 Pod Endpoint 及运行期 CIDR 变更和节点重启。
 - **模式切换警告**：同一父接口**不能**混用 IPvLAN L2 与 L3S，也不可直接滚动切换；从旧版普通 `l3` 迁移或在 L2/L3S 间切换前，务必先清理已有 Pod 和宿主机旧数据面。

@@ -116,13 +116,20 @@ XNet 数据面按从二层到三层、再叠加网络策略的顺序演进：
   - 处理节点新增、更新、删除与重新 List；遇到其他组件已有的同前缀或更具体路由时拒绝覆盖。
   - 前置条件：各节点的下一跳 IP 必须在底层网络上经父接口直接可达。
 - **NAT 与 Service 流量**：借助 L3S 的宿主机 conntrack 能力，处理 Pod 出口 `MASQUERADE`，并对 ClusterIP DNAT 到本节点 Pod 的流量在 `xnet` 出口做回流 SNAT。
-- **验证进度**：双节点隔离网络命名空间已验证真实 CNI、host-gw 路由、连通性及模拟 Service DNAT；真实集群下的 `kube-proxy`、节点地址/CIDR 动态变更、故障收敛与重启恢复仍待验收。
+- **验证进度**：双节点隔离网络命名空间已验证真实 CNI、host-gw 路由、连通性及模拟 Service DNAT；真实集群已通过 [Pod 直连及 kube-proxy ClusterIP 的策略冒烟](network-policy.md#验证与停用)；NodePort、HostPort、节点地址/CIDR 动态变更、故障收敛与重启恢复仍待验收。
 
-### 阶段 C：NetworkPolicy（规划中）
+### 阶段 C：NetworkPolicy（实验性实现）
 
-- 策略实现强依赖底层数据面与流量拦截点。
-- 开发前需先明确支持的策略语义（Ingress/Egress 方向、Selector、连接状态跟踪、规则更新行为、默认放行/拒绝语义），再评估最易维护的实现方案。
-- 验收标准必须是真实流量被正确放行/阻断，而非“创建策略对象成功”。
+首版范围为 IPv4 + IPvLAN L3S，策略使用独立的原生 nftables 表，现有 iptables NAT 不迁移。[双节点探针](development.md#nftables-策略挂点验证)实测的 TCP 路径：
+
+| 路径 | 可阻断的挂点 | 注意事项 |
+| --- | --- | --- |
+| 同节点 Pod 直投 | 源 Pod `OUTPUT`、目标 Pod `INPUT` | 不经过宿主机 `INPUT`、`OUTPUT`、`FORWARD` |
+| 跨节点 Pod 直连 | 源宿主机 `OUTPUT`、目标宿主机 `INPUT` | 不能只靠目标 Pod `INPUT` |
+| ClusterIP → 本地后端 | 源宿主机 `OUTPUT` | 此处看得到源 Pod IP 和 DNAT 后的后端 IP/端口；目标 Pod `INPUT` 已只看到回流 SNAT 后的 `xnet` 源 IP |
+| ClusterIP → 远端后端 | 源宿主机 `OUTPUT`、目标宿主机 `INPUT` | 模拟 DNAT 不代表真实 kube-proxy 的所有 SNAT 行为 |
+
+启用时，`xnetd` 监听 Pod、Namespace 和 NetworkPolicy。CNI `ADD` 按 Pod UID 和 netns inode 登记端点，等待该次 `ADD` 对应的 Pod 和宿主机规则成功下发后才返回。`DEL` 在归还 IP 前撤下端点登记；Agent 重启继续使用已登记的端点和上次成功安装的规则。策略部署需 `SYS_ADMIN`、`NET_ADMIN` 和只读 RBAC，普通部署不变；详见[启用流程和限制](network-policy.md)。
 
 ---
 
