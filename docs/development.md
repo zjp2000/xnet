@@ -125,6 +125,19 @@ make k8s-uninstall K8S_CONTEXT=xnet-test
 - **仅构建与推送（不部署）**：执行 `make image && make push`（若覆盖 `IMAGE`，两次命令须传相同的值）。
 - **架构与仓库连通性**：按测试节点 CPU 架构构建，确保所有节点均可拉取镜像；若使用纯 HTTP 私有仓库，需在构建机 Docker 和各节点容器运行时中显式允许访问该 HTTP 仓库。
 
+### 发布版本镜像
+
+在确认要发布的提交后，先创建 Git 标签，再执行：
+
+```bash
+git tag -a v1.0.1 -m "Release v1.0.1"  # 标签已存在则跳过
+make release VERSION=v1.0.1
+```
+
+该目标只构建标签对应的源码，不包含工作区改动。它先推送 `192.168.20.1/xnet:v1.0.1`，再将同名 Git 标签推送到 `origin`，不会部署集群。可用 `IMAGE_REPO=registry.example.com/xnet` 指定其他镜像仓库（不带标签）。
+
+`origin` 已有同名标签时会拒绝发版。请勿并发发布同一版本，也不要复用镜像版本标签。若镜像已推送但 Git 标签推送失败，修复后只需执行 `git push origin refs/tags/v1.0.1`。
+
 ### 集群前置条件与运行期行为
 
 | 检查项 | 要求与说明 |

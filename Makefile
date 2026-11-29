@@ -1,12 +1,13 @@
 GO ?= go
-IMAGE ?= 192.168.20.1/xnet:$(or $(shell git rev-parse --short HEAD 2>/dev/null),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
+export IMAGE_REPO ?= 192.168.20.1/xnet
+IMAGE ?= $(IMAGE_REPO):$(or $(shell git rev-parse --short HEAD 2>/dev/null),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
 K8S_MANIFEST ?= script/kube-deploy/xnet-ipvlan.yaml
 K8S_CONTEXT ?=
 
-docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" .
+docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" $(or $(2),.)
 
 .DEFAULT_GOAL := build
-.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check-helm check smoke image push k8s-deploy k8s-uninstall clean help
+.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check-helm check smoke image push release k8s-deploy k8s-uninstall clean help
 
 build:
 	GO="$(GO)" ./build.sh
@@ -45,6 +46,7 @@ check-scripts:
 			printf 'JSON 配置检查失败：%s\n' "$$config" >&2; exit 1; \
 		}; \
 	done
+	bash script/test/release-smoke.sh
 
 check-helm:
 	bash script/test/helm-smoke.sh
@@ -59,6 +61,21 @@ image:
 
 push:
 	docker push "$(IMAGE)"
+
+release: SHELL := /bin/bash
+release:
+	@set -euo pipefail; version="$${VERSION:-}"; \
+	[[ "$$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$$ ]] || { printf '请指定 VERSION=vX.Y.Z\n' >&2; exit 1; }; \
+	ref="refs/tags/$$version"; \
+	tag=$$(git rev-parse --verify --quiet "$$ref") || { printf '请先创建本地标签 %s\n' "$$version" >&2; exit 1; }; \
+	remote_tag=$$(git ls-remote --refs origin "$$ref"); \
+	[ -z "$$remote_tag" ] || { printf 'origin 已有标签 %s，请勿重复发版\n' "$$version" >&2; exit 1; }; \
+	image="$$IMAGE_REPO:$$version"; \
+	git archive --format=tar "$$tag^{commit}" | $(call docker-build,$$image,-); \
+	docker push "$$image"; \
+	git push --no-follow-tags origin "$$tag:$$ref" || { \
+		printf '镜像 %s 已推送，但标签推送失败；修复后单独推送 %s\n' "$$image" "$$version" >&2; exit 1; \
+	}
 
 # shortcut: image must follow the kube-xnet container name in the manifest; use structured YAML editing if the layout changes.
 k8s-deploy:
@@ -96,6 +113,7 @@ help:
 		'make smoke            构建并检查 CNI VERSION（无需 root）' \
 		'make image            构建镜像（默认标签为 Git 短提交号，可用 IMAGE 覆盖）' \
 		'make push             推送已构建的镜像（与构建时使用相同的 IMAGE）' \
+		'make release VERSION=vX.Y.Z  从已有 Git 标签构建并推送镜像，再推送标签到 origin' \
 		'make k8s-deploy       构建、推送并部署镜像，必须指定 K8S_CONTEXT' \
 		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
 		'make k8s-uninstall    按清单卸载 XNet，必须指定 K8S_CONTEXT' \
