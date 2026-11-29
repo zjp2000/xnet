@@ -4,10 +4,10 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| **默认状态** | **默认关闭**，需通过专用 Kustomize 覆盖清单显式启用 |
+| **默认状态** | **Helm 默认开启**；普通 YAML 清单关闭，可用专用 Kustomize 覆盖清单启用 |
 | **适用数据面** | 仅支持 XNet 的 **IPv4 [IPvLAN L3S](ipvlan-l3s.md)** |
 | **底层实现** | 独立原生 nftables 表 `inet xnet_policy`（动态写入内核，不落盘 `/etc/nftables.conf`） |
-| **部署入口** | [`script/kube-deploy/l3s-network-policy/`](../script/kube-deploy/l3s-network-policy/kustomization.yaml) |
+| **部署入口** | [Helm Chart](../charts/xnet/) 或 [Kustomize 覆盖清单](../script/kube-deploy/l3s-network-policy/kustomization.yaml) |
 | **额外权限** | `xnetd` 需额外授予 `SYS_ADMIN` 及只读 RBAC；业务 Pod 须满足严格安全约束 |
 
 > [!WARNING]
@@ -338,9 +338,18 @@ ip daddr 198.51.100.0/24 ip daddr != 198.51.100.128/25 tcp dport 8443-8445 retur
 
 ### 部署到测试集群
 
-1. 基于当前版本构建并推送镜像。
-2. 按测试环境修改基础清单 [`script/kube-deploy/xnet-ipvlan-l3s.yaml`](../script/kube-deploy/xnet-ipvlan-l3s.yaml) 中的镜像地址和父接口名称（普通 L3S 配置本身无需改动）。
-3. 使用 Kustomize 策略覆盖清单渲染并部署（`--load-restrictor=LoadRestrictionsNone` 仅用于引用仓库内上一级目录的基础清单）：
+基于当前版本构建并推送镜像（旧版 `v0.1.0` 镜像不支持 NetworkPolicy）。任选一种安装方式。
+
+#### Helm
+
+Chart 默认使用 `mode: ipvlan-l3s` 且开启策略。满足上述条件后，参照 [Helm 部署指南](development.md#使用-helm-部署到测试集群) 配置镜像和父接口即可安装。如需关闭，设置 `networkPolicy.enabled: false`，已有策略部署须先按[安全停用步骤](#安全停用步骤)清理。
+
+Chart 的策略挂载与 Kustomize 一致，使用 `/run/netns`；若 CRI 使用不同路径，部署前须按[启用条件](#启用条件与安全要求)调整挂载。
+
+#### Kustomize
+
+1. 按测试环境修改基础清单 [`script/kube-deploy/xnet-ipvlan-l3s.yaml`](../script/kube-deploy/xnet-ipvlan-l3s.yaml) 中的镜像地址和父接口名称。
+2. 使用 Kustomize 策略覆盖清单渲染并部署（`--load-restrictor=LoadRestrictionsNone` 仅用于引用仓库内上一级目录的基础清单）：
 
 ```bash
 K8S_CONTEXT=xnet-test
@@ -461,7 +470,7 @@ sudo ./script/test/ipvlan-l3-smoke.sh l3s --network-policy
 > 清理节点规则时**切勿执行 `nft flush ruleset`**，以免误删 `kube-proxy` 或宿主机其他组件的防火墙规则！
 
 1. **排空工作负载**：先停止或迁出所有依赖 XNet 的 Pod，等待 CNI `DEL` 执行完成。
-2. **卸载策略部署**：删除策略模式的 XNet DaemonSet / RBAC 清单。
+2. **卸载策略部署**：若使用 Helm，按[部署指南](development.md#使用-helm-部署到测试集群)执行 `helm uninstall`；若使用 Kustomize，使用安装时渲染的清单执行删除。
 3. **清理各节点自有表**：确认没有依赖该防护的存量 Pod 后，在**每台测试节点**仅删除 XNet 自有表（若存在）：
    ```bash
    sudo nft delete table inet xnet_policy

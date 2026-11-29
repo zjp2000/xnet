@@ -40,7 +40,7 @@ XNet 提供三种数据面模式，**同一集群只能选择其中一种部署*
 
 > [!NOTE]
 > **当前限制**
-> - 仅支持 **IPv4**。[实验性 Kubernetes NetworkPolicy](docs/network-policy.md) 仅适用于 IPvLAN L3S，默认关闭，启用前须满足额外权限和工作负载安全条件。
+> - 仅支持 **IPv4**。[实验性 Kubernetes NetworkPolicy](docs/network-policy.md) 仅适用于 IPvLAN L3S；Helm 默认开启，普通 YAML 清单不启用。安装前须确认节点和工作负载满足策略要求。
 > - 普通 ipvlan `l3` 模式仅保留在内部代码中，不可作为部署选项。
 > - 双节点隔离环境中的模拟 ClusterIP 测试，不代表真实 `kube-proxy`、NodePort 或 HostPort 已完成验收。
 
@@ -66,14 +66,26 @@ make check   # 检查格式与配置语法，运行 Go 单元测试、vet 和 CN
 
 1. 集群为可回滚的 `kubeadm` 测试集群，且 `kube-proxy` 运行在 **`iptables` 模式**。
 2. 每个节点的 `/opt/cni/bin` 已安装对应的标准 `macvlan` 或 `ipvlan` 插件，以及 `host-local` 和 `portmap`。
-3. 已修改所选清单中的两个配置项：
-   - `-stick-cni-master`：改为节点的实际父网卡名（默认 `eth0`）。
-   - `image`：改为所有节点都能拉取的 XNet 镜像地址（自行构建推送请参阅[开发指南：构建、推送与集群部署](docs/development.md#3-构建推送与集群部署)）。
+3. 已确认各节点的实际父网卡名，并准备好所有节点都能拉取的 XNet 镜像（见[镜像构建与推送](docs/development.md#镜像与参数说明)）。
 
 > [!CAUTION]
-> 三份部署清单**共用相同的资源名称**。请只选择**一份**清单执行 `kubectl apply -f`，不要对整个 `script/kube-deploy/` 目录执行 apply。切换数据面模式前，务必先清理旧 Pod 和宿主机数据面。
+> Helm 与 YAML 部署**共用资源名称和宿主机路径**。每个集群只能选择一种安装方式、一个数据面模式。切换前先停止或迁出旧 Pod、等待 CNI `DEL` 完成，卸载旧部署并确认宿主机无残留；不要用 Helm 直接接管已有的 YAML 部署。
 
-确认 `kubectl` 指向目标测试集群后，执行部署（以下以 **ipvlan L2** 为例，使用其他模式时替换 YAML 路径即可）：
+#### 使用 Helm
+
+Helm 默认使用 **IPvLAN L3S + 实验性 NetworkPolicy**。确认镜像支持 NetworkPolicy，且节点和 Pod 满足[启用条件](docs/network-policy.md#启用条件与安全要求)后，在仓库根目录执行（替换集群 context、镜像和父网卡名）：
+
+```bash
+helm install xnet ./charts/xnet --kube-context xnet-test -n kube-system \
+  --set-string image=registry.example.com/xnet:dev-123,masterInterface=eth0
+kubectl --context=xnet-test -n kube-system rollout status daemonset/kube-xnet-ds --timeout=2m
+```
+
+可通过 `--set networkPolicy.enabled=false` 关闭策略；选择 `ipvlan-l2` 或 `macvlan-bridge` 时必须同时关闭。配置、升级与卸载参见 [Helm 部署指南](docs/development.md#使用-helm-部署到测试集群)。
+
+#### 使用 YAML
+
+将所选清单中的 `image` 和 `-stick-cni-master` 改为实际值，并确认 `kubectl` 指向目标测试集群。以下以 **IPvLAN L2** 为例，其他模式替换 YAML 路径即可。只应用一份清单，不要对整个 `script/kube-deploy/` 目录执行 apply。
 
 ```bash
 kubectl apply -f script/kube-deploy/xnet-ipvlan.yaml

@@ -52,15 +52,46 @@ git diff --check     # 检查行尾空白与冲突标记
 ```
 
 > [!NOTE]
-> `make check` 不会修改源码，也不会执行需要 root 的特权网络测试脚本，可放心在日常开发机上运行（依赖 `jq`）。
+> `make check` 不会修改源码，也不会执行需要 root 的特权网络测试脚本，可放心在日常开发机上运行（依赖 `jq`）。修改 Helm Chart 或部署清单后，另运行 `make check-helm`（需 Helm 和 `kubectl`，不连接集群）。
 
 ---
 
 ## 3. 构建、推送与集群部署
 
+### 使用 Helm 部署到测试集群
+
+安装 Helm 3 或更新版本，并先[构建和推送镜像](#镜像与参数说明)。[Chart](../charts/xnet/) 沿用 YAML 部署的前置条件、资源名和宿主机路径。同一集群只运行一个 XNet release，不可与 YAML 部署或其他 CNI 混用。
+
+默认安装 IPvLAN L3S 并开启实验性 NetworkPolicy。请使用当前源码构建的镜像，并确认满足[策略启用条件](network-policy.md#启用条件与安全要求)。在仓库根目录创建 `xnet-values.yaml`，填入实际镜像和父接口：
+
+```yaml
+image: registry.example.com/xnet:dev-123  # 必填，使用所有节点都能拉取的镜像
+masterInterface: eth0
+mode: ipvlan-l3s
+networkPolicy:
+  enabled: true
+```
+
+不需要策略时设为 `networkPolicy.enabled: false`；选择 `ipvlan-l2` 或 `macvlan-bridge` 时必须关闭。
+
+```bash
+K8S_CONTEXT=xnet-test
+helm template xnet ./charts/xnet -n kube-system -f xnet-values.yaml
+helm upgrade --install xnet ./charts/xnet --kube-context "$K8S_CONTEXT" -n kube-system -f xnet-values.yaml
+kubectl --context="$K8S_CONTEXT" -n kube-system rollout status daemonset/kube-xnet-ds --timeout=2m
+```
+
+升级已有 release 时，在 values 文件中显式保留原有的 `mode` 和 `networkPolicy.enabled`，以免 Chart 默认值改变现有部署。仅升级镜像时更新标签，再用同一文件执行升级。请勿直接滚动切换数据面或启停 NetworkPolicy；应先停止或迁出依赖 XNet 的 Pod、确认 CNI `DEL` 完成，再卸载旧部署、检查宿主机残留后重新安装。从 YAML 切换到 Helm 时也遵循这个流程，不要直接接管资源。实验性策略的启用条件和额外清理步骤见 [NetworkPolicy 指南](network-policy.md)。
+
+卸载时先完成上述工作负载清理，再运行：
+
+```bash
+helm uninstall xnet --kube-context "$K8S_CONTEXT" -n kube-system --cascade=foreground --wait
+```
+
 ### 一键构建、推送并部署到测试集群
 
-需要本机已安装 Docker 和 `kubectl`（无需提前在宿主机执行 `make build`）。请先确认所选清单中的 `-stick-cni-master` 与测试节点实际父网卡一致，然后在仓库根目录**任选以下一种模式**执行：
+以下为 YAML 安装方式，需要本机已安装 Docker 和 `kubectl`（无需提前在宿主机执行 `make build`）。请先确认所选清单中的 `-stick-cni-master` 与测试节点实际父网卡一致，然后在仓库根目录**任选以下一种模式**执行：
 
 ```bash
 # 1. 部署 IPvLAN L2（默认清单：script/kube-deploy/xnet-ipvlan.yaml）
@@ -79,7 +110,7 @@ make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvla
 
 ### 从测试集群卸载
 
-先停止或迁移依赖 XNet 的 Pod，并确认其完成 CNI `DEL`，否则旧 Pod 的网络可能无法正常清理。卸载后，在部署替代 CNI 前，节点无法为新 Pod 建立网络。
+卸载 YAML 部署前，先停止或迁移依赖 XNet 的 Pod，并确认其完成 CNI `DEL`，否则旧 Pod 的网络可能无法正常清理。卸载后，在部署替代 CNI 前，节点无法为新 Pod 建立网络。
 
 ```bash
 make k8s-uninstall K8S_CONTEXT=xnet-test

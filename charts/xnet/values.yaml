@@ -1,0 +1,10 @@
+# Full XNet image reference. Set this to an image all nodes can pull.
+image: ""
+
+# One of ipvlan-l2, ipvlan-l3s, macvlan-bridge.
+mode: ipvlan-l3s
+masterInterface: eth0
+
+# Experimental; set enabled to false for ipvlan-l2 or macvlan-bridge.
+networkPolicy:
+  enabled: true

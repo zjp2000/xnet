@@ -6,7 +6,7 @@ K8S_CONTEXT ?=
 docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" .
 
 .DEFAULT_GOAL := build
-.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check smoke image push k8s-deploy k8s-uninstall clean help
+.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check-helm check smoke image push k8s-deploy k8s-uninstall clean help
 
 build:
 	GO="$(GO)" ./build.sh
@@ -45,6 +45,9 @@ check-scripts:
 			printf 'JSON 配置检查失败：%s\n' "$$config" >&2; exit 1; \
 		}; \
 	done
+
+check-helm:
+	bash script/test/helm-smoke.sh
 
 check: check-fmt check-scripts test vet smoke
 
@@ -88,6 +91,7 @@ help:
 		'make test-xnetd       在独立 netns 验证 Agent 启停（仅测试 VM，需要 root）' \
 		'make vet              运行 Go 静态检查' \
 		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
+		'make check-helm       检查 Helm Chart 并对照原有清单（需要 Helm、kubectl，无需集群）' \
 		'make check            格式、语法、Go 测试、vet 和 CNI VERSION 冒烟检查' \
 		'make smoke            构建并检查 CNI VERSION（无需 root）' \
 		'make image            构建镜像（默认标签为 Git 短提交号，可用 IMAGE 覆盖）' \
