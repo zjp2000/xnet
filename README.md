@@ -105,11 +105,6 @@ kubectl -n kube-system rollout status daemonset/kube-xnet-ds --timeout=2m
 
 ## 文档导航
 
-### 架构与规划
-
-- [架构设计](docs/architecture.md) — 组件职责边界、当前实现状态、CNI 生命周期与待确认设计问题
-- [开发路线图](docs/roadmap.md) — 分阶段演进计划、当前进度与验收标准
-
 ### 数据面详解
 
 - [macvlan bridge](docs/macvlan-bridge.md) — 二层桥接模式地址规划、流量路径与排障

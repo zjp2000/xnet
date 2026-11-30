@@ -198,7 +198,7 @@ sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh
 sudo ./script/test/ipvlan-l3-smoke.sh l3s --policy-hooks
 ```
 
-探针用新建 TCP 连接验证每个挂点：装规则前可连接，装规则后超时且阻断计数增加，删规则后恢复。覆盖同/跨节点 Pod 直连，以及模拟 ClusterIP 到同/跨节点后端（同时改写地址和端口）。已在 Linux 6.1、nftables 1.0.6、iptables 的 `nf_tables` 后端上通过。这是[数据路径验证](architecture.md#阶段-cnetworkpolicy实验性实现)。要连同控制器验证策略动态增删、首包隔离和 CNI 回滚，使用 [`l3s --network-policy`](network-policy.md#验证与停用)。
+探针用新建 TCP 连接验证每个挂点：装规则前可连接，装规则后超时且阻断计数增加，删规则后恢复。覆盖同/跨节点 Pod 直连，以及模拟 ClusterIP 到同/跨节点后端（同时改写地址和端口）。已在 Linux 6.1、nftables 1.0.6、iptables 的 `nf_tables` 后端上通过。这是数据路径验证。要连同控制器验证策略动态增删、首包隔离和 CNI 回滚，使用 [`l3s --network-policy`](network-policy.md#验证与停用)。
 
 ### 单机 CNI 测试脚本
 
