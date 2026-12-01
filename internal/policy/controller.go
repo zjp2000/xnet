@@ -7,37 +7,99 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	core "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes"
-	corelisters "k8s.io/client-go/listers/core/v1"
-	netlisters "k8s.io/client-go/listers/networking/v1"
-	"k8s.io/client-go/tools/cache"
-	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-type controller struct {
+type policyController struct {
+	client  client.Reader
+	node    string
+	onReady func()
+	fail    context.CancelCauseFunc
+	config  atomic.Pointer[subnet.Config]
+	rules   *ruleset
+}
+
+// SetupWithManager returns a one-shot activation callback for when the local datapath is ready.
+// Rules survive agent exit; deleting them at restart would open traffic.
+func SetupWithManager(mgr ctrl.Manager, node string, onReady func(), fail context.CancelCauseFunc) (func(subnet.Config), error) {
+	c := &policyController{client: mgr.GetCache(), node: node, onReady: onReady, fail: fail}
+	key := ctrl.Request{NamespacedName: client.ObjectKey{Name: node}}
+	enqueueLocal := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
+		return []ctrl.Request{key}
+	})
+	start := make(chan event.GenericEvent, 1)
+	err := ctrl.NewControllerManagedBy(mgr).
+		Named("xnet-networkpolicy").
+		WithOptions(controller.Options{CacheSyncTimeout: 30 * time.Second}).
+		Watches(&core.Pod{}, enqueueLocal).
+		Watches(&core.Namespace{}, enqueueLocal).
+		Watches(&networking.NetworkPolicy{}, enqueueLocal).
+		WatchesRawSource(source.Channel(start, enqueueLocal)).
+		Complete(c)
+	if err != nil {
+		return nil, err
+	}
+	return func(conf subnet.Config) {
+		c.config.Store(&conf)
+		start <- event.GenericEvent{Object: &core.Node{ObjectMeta: metav1.ObjectMeta{Name: node}}}
+	}, nil
+}
+
+func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	conf := c.config.Load()
+	if conf == nil || ctx.Err() != nil {
+		return ctrl.Result{}, nil
+	}
+
+	if c.rules == nil {
+		startup, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		rules, err := newRuleset(c.client, c.node, *conf)
+		if err == nil {
+			err = rules.reconcile(startup)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				c.fail(fmt.Errorf("initialize NetworkPolicy: %w", err))
+			}
+			return ctrl.Result{}, nil
+		}
+		c.rules = rules
+		c.onReady()
+	} else if err := c.rules.reconcile(ctx); err != nil && ctx.Err() == nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Reconcile NetworkPolicy")
+	}
+
+	// shortcut: poll the local CNI registry; switch to a file watch if attach latency or node density warrants it.
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+type ruleset struct {
 	dir, node, pool string
 	cluster, local  netip.Prefix
 	first, last     netip.Addr
-	pods            corelisters.PodLister
-	namespaces      corelisters.NamespaceLister
-	policies        netlisters.NetworkPolicyLister
+	client          client.Reader
 	host            string
 	applied         map[string]string
 }
 
-// Start returns only after the API snapshot and initial kernel rules are ready.
-// Rules survive agent exit; deleting them at restart would open traffic.
-func Start(ctx context.Context, client kubernetes.Interface, node string, conf subnet.Config) (func(), error) {
+func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset, error) {
 	first, last, _, _, _, err := subnet.NetworkInfo(&conf)
 	if err != nil {
 		return nil, err
@@ -61,99 +123,47 @@ func Start(ctx context.Context, client kubernetes.Interface, node string, conf s
 	if !fi.IsDir() || fi.Mode().Perm() != 0700 {
 		return nil, fmt.Errorf("policy directory %s must be a private directory (0700)", conf.PolicyDir)
 	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	factory := informers.NewSharedInformerFactory(client, 0)
-	stop := func() { cancel(); factory.Shutdown() }
-	pods, namespaces, policies := factory.Core().V1().Pods(), factory.Core().V1().Namespaces(), factory.Networking().V1().NetworkPolicies()
-	changes := make(chan struct{}, 1)
-	notify := func() {
-		select {
-		case changes <- struct{}{}:
-		default:
-		}
-	}
-	var syncs []cache.InformerSynced
-	for _, inf := range []cache.SharedIndexInformer{pods.Informer(), namespaces.Informer(), policies.Informer()} {
-		h, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc: func(any) { notify() }, UpdateFunc: func(any, any) { notify() }, DeleteFunc: func(any) { notify() },
-		})
-		if err != nil {
-			stop()
-			return nil, err
-		}
-		syncs = append(syncs, h.HasSynced)
-	}
-	factory.Start(ctx.Done())
-	startup, timeout := context.WithTimeout(ctx, 30*time.Second)
-	defer timeout()
-	if !cache.WaitForCacheSync(startup.Done(), syncs...) {
-		stop()
-		return nil, fmt.Errorf("sync NetworkPolicy API caches (check list/watch RBAC): %w", startup.Err())
-	}
 	cluster, err := netip.ParsePrefix(conf.PodCIDR)
 	if err != nil {
-		stop()
 		return nil, err
 	}
 	local, err := netip.ParsePrefix(conf.NodeCIDR)
 	if err != nil {
-		stop()
 		return nil, err
 	}
-	c := controller{dir: conf.PolicyDir, node: node, pool: first.String() + "-" + last.String(), cluster: cluster, local: local,
+	return &ruleset{dir: conf.PolicyDir, node: node, pool: first.String() + "-" + last.String(), cluster: cluster, local: local,
 		first: netip.MustParseAddr(first.String()), last: netip.MustParseAddr(last.String()),
-		pods: pods.Lister(), namespaces: namespaces.Lister(), policies: policies.Lister(), applied: make(map[string]string)}
-	if err := c.reconcile(startup); err != nil {
-		stop()
-		return nil, err
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// shortcut: poll the local CNI registry; switch to a file watch if attach latency or node density warrants it.
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for ctx.Err() == nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-changes:
-			case <-ticker.C:
-			}
-			if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
-				klog.ErrorS(err, "Reconcile NetworkPolicy; keeping last successful rules")
-			}
-		}
-	}()
-	return func() { stop(); <-done }, nil
+		client: reader, applied: make(map[string]string)}, nil
 }
 
-func (c *controller) reconcile(ctx context.Context) error {
+func (c *ruleset) reconcile(ctx context.Context) error {
 	records, err := endpoint.Read(c.dir)
 	if err != nil {
 		return err
 	}
-	namespaces, err := c.namespaces.List(labels.Everything())
-	if err != nil {
+	// Rule generation only reads these objects, including their labels and specs.
+	var namespaces core.NamespaceList
+	if err := c.client.List(ctx, &namespaces, client.UnsafeDisableDeepCopy); err != nil {
 		return err
 	}
-	policies, err := c.policies.List(labels.Everything())
-	if err != nil {
+	var policies networking.NetworkPolicyList
+	if err := c.client.List(ctx, &policies, client.UnsafeDisableDeepCopy); err != nil {
 		return err
 	}
-	pods, err := c.pods.List(labels.Everything())
-	if err != nil {
+	var pods core.PodList
+	if err := c.client.List(ctx, &pods, client.UnsafeDisableDeepCopy); err != nil {
 		return err
 	}
 	s := snapshot{namespaces: make(map[string]labels.Set), policies: make(map[string][]*networking.NetworkPolicy)}
-	for _, n := range namespaces {
+	for _, n := range namespaces.Items {
 		s.namespaces[n.Name] = n.Labels
 	}
-	for _, p := range policies {
+	for i := range policies.Items {
+		p := &policies.Items[i]
 		s.policies[p.Namespace] = append(s.policies[p.Namespace], p)
 	}
-	for _, pod := range pods {
+	for i := range pods.Items {
+		pod := &pods.Items[i]
 		ip, err := netip.ParseAddr(pod.Status.PodIP)
 		if err == nil && c.cluster.Contains(ip) && !c.local.Contains(ip) && pod.Spec.NodeName != c.node && pod.Spec.NodeName != "" &&
 			safePod(pod) && pod.Status.Phase != core.PodSucceeded && pod.Status.Phase != core.PodFailed {
@@ -177,9 +187,10 @@ func (c *controller) reconcile(ctx context.Context) error {
 		defer n.Close()
 		live[path] = n
 		counts[ep.IP]++
-		p, err := c.pods.Pods(ep.Namespace).Get(ep.Name)
-		if err == nil && string(p.UID) == ep.UID && p.Spec.NodeName == c.node {
-			matches[path] = p
+		var pod core.Pod
+		if err := c.client.Get(ctx, client.ObjectKey{Namespace: ep.Namespace, Name: ep.Name}, &pod, client.UnsafeDisableDeepCopy); err == nil &&
+			string(pod.UID) == ep.UID && pod.Spec.NodeName == c.node {
+			matches[path] = &pod
 		}
 	}
 	for path := range live {

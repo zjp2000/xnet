@@ -110,7 +110,7 @@ xnetd 控制器与规则编译
 CNI ADD ── 写入 .json 端点登记 ───────────┘ (阻塞等待 .ready 确认后才放行 Pod)
 ```
 
-1. **策略编译**（[`controller.go`](../internal/policy/controller.go) · [`rules.go`](../internal/policy/rules.go)）：`xnetd` 监听 Pod、Namespace 和 NetworkPolicy，将标签选择器解析为具体的 IPv4 集合，结合端口与协议生成允许规则。同一 Pod 同一方向命中多条策略时，允许集合取**并集**。
+1. **策略编译**（[`controller.go`](../internal/policy/controller.go) · [`rules.go`](../internal/policy/rules.go)）：`xnetd` 的策略控制器监听 Pod、Namespace 和 NetworkPolicy，并每秒检查本地端点登记。它将标签选择器解析为具体的 IPv4 集合，结合端口与协议生成允许规则。同一 Pod 同一方向命中多条策略时，允许集合取**并集**。
 2. **链内匹配逻辑**（[`nft.go`](../internal/policy/nft.go)）：
    - **未被该方向策略选中**：链内直接 `return`（默认放行）。
    - **已被选中**：先放行 `ct direction reply ct state { established, related }` 回包 → 依次匹配允许规则（命中即 `return`）→ 末尾兜底 `counter drop`。

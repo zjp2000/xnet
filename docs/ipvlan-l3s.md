@@ -85,7 +85,7 @@
 
 ### 3.1 `xnetd` Agent：本地 `xnet` + 远端 `host-gw` 路由
 
-1. **Watch 全集群 Node**（[`cmd/xnetd/agent.go`](../cmd/xnetd/agent.go) · [`internal/kube/kube.go`](../internal/kube/kube.go)）
+1. **Node Controller 监听全集群 Node**（[`cmd/xnetd/controller.go`](../cmd/xnetd/controller.go)）
    - 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，按 `NODE_NAME`（或主机名）识别本节点。
    - List/Watch 集群**所有 Node**，基于全量快照计算远端路由：
      - 远端节点缺少 `spec.podCIDR` 或 IPv4 InternalIP 时自动跳过；有多个 IPv4 InternalIP 时仅取第一个。
@@ -114,7 +114,7 @@
      - 增量同步：保留仍匹配的路由，删除失效的 `proto 200` 路由，补充新增路由。
      - **绝不覆盖**：若发现其他组件已安装了同前缀或更具体的路由，Agent 会直接报错退出。
 4. **发布与更新收敛**
-   - 远端路由协调成功后，才原子发布 `/run/xnet/subnet.json`（样例清单首次发布后安装 CNI 文件）。
+   - 本机数据面和远端路由就绪后，才原子发布 `/run/xnet/subnet.json`（样例清单首次发布后安装 CNI 文件）。启用 NetworkPolicy 时，还会等待同一 Manager 内的策略控制器完成首轮 nftables 下发。
    - 仅远端节点信息变动时，只增量同步路由，不重建 `xnet`。
    - 运行中本节点 PodCIDR 变更或丢失时，Agent 会报错退出，不在线重建。退出时清理配置文件、已安装的 CNI 文件、`xnet`、XNet NAT 链及全部 `proto 200` 路由。
 
