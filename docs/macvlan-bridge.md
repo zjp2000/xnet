@@ -118,8 +118,8 @@ Agent 启动后的执行顺序如下（详见 [`cmd/xnetd/agent.go`](../cmd/xnet
 4. **原子发布与生命周期管理**
    - 仅当宿主机数据面全部就绪后，才[原子写入](../internal/subnet/file.go) `/run/xnet/subnet.json`。
    - 样例 DaemonSet 在首次发布后将 `xnet` 二进制和 `10-xnet.conflist` 复制到宿主机（conflist 中的 `portmap` 为独立插件，非 XNet 的 Service 实现）。
-   - 节点 PodCIDR 变更时：先撤下旧 `subnet.json`，再重建数据面。
-   - 正常退出时：自动清理已发布文件、已安装的 CNI 文件、`xnet` 接口及 XNet 的 NAT 链。
+   - 运行中本节点 PodCIDR 变更或丢失时，Agent 会报错退出，不在线重建。
+   - 退出时：自动清理已发布文件、已安装的 CNI 文件、`xnet` 接口及 XNet 的 NAT 链。
 
 ### 3.2 `xnet` CNI：委托建网卡与地址管理
 

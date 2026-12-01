@@ -146,7 +146,7 @@ make release VERSION=v1.0.1
 | **节点 CNI 插件** | 测试节点 `/opt/cni/bin` 已有对应的 `macvlan` 或 `ipvlan` 插件，以及 `host-local` 和 `portmap`。 |
 | **内核能力** | IPvLAN L2 需内核支持 `cls_flower`；IPvLAN L3S 需开启 `CONFIG_IPVLAN_L3S` 及对应 conntrack/NAT 支持。 |
 | **Agent 节点监听行为** | 通过 `NODE_NAME`（未设置时回退主机名）识别本节点。macvlan bridge 和 IPvLAN L2 仅监听本节点；IPvLAN L3S 监听全部 Node。Watch 断开自动重连；遇到不可恢复错误（如 L3S 路由冲突或不可达下一跳）则报错退出，由 DaemonSet 重启。 |
-| **宿主机改动与 CIDR 变更** | Agent 会写入 CNI 二进制/配置并修改 IPv4 转发、网卡、iptables/tc/路由，**切勿与现有 CNI 混用**。数据面就绪后才原子发布 `/run/xnet/subnet.json`；CIDR 变更时会先撤下旧配置，重建期间 CNI `ADD` 可能短暂失败。 |
+| **宿主机改动与 CIDR 变更** | Agent 会写入 CNI 二进制/配置并修改 IPv4 转发、网卡、iptables/tc/路由，**切勿与现有 CNI 混用**。数据面就绪后才原子发布 `/run/xnet/subnet.json`。本节点 PodCIDR 在单次运行期间固定；若变更或丢失，Agent 会报错退出并清理数据面，不做在线重建。调整前应先排空节点（drain），否则退出清理可能中断现有 Pod 的网络。 |
 | **出口 SNAT 边界** | 三种模式均只为经 CNI 父接口出站的本节点 Pod 外部流量做 `MASQUERADE`（排除 Pod 网段和原始目的为 Service 网段的流量）；若实际默认出口不是 CNI 父接口，需另配出口 SNAT 或回程路由。 |
 | **已知未完善行为** | 当前 `CHECK` 不校验网络状态；L3S 默认路由配置失败会回滚委托 `ADD`（`DEL` 失败保留缓存供重试）；IPvLAN L2 的静态邻居写入失败暂不返回给运行时，且升级后需重建缺少默认网关静态邻居的旧 Pod。真实集群中的故障回滚、重启恢复、Pod/Service/NodePort/HostPort 连通性仍待验收。 |
 

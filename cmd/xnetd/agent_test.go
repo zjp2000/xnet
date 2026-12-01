@@ -11,6 +11,8 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func TestNodeNetworks(t *testing.T) {
@@ -30,6 +32,34 @@ func TestNodeNetworks(t *testing.T) {
 	}
 	if _, _, err := nodeNetworks("missing", nodes); err == nil {
 		t.Fatal("expected error for missing local node")
+	}
+}
+
+func TestSyncConfiguredNode(t *testing.T) {
+	const current = "172.24.0.0/24"
+	const changed = "172.24.1.0/24"
+	for _, tt := range []struct {
+		name, mode, nodeCIDR, wantErr string
+	}{
+		{"l2 unchanged", "l2", current, ""},
+		{"l2 changed", "l2", changed, `PodCIDR changed from "172.24.0.0/24" to "172.24.1.0/24"`},
+		{"l2 lost", "l2", "", "local node lost its PodCIDR"},
+		{"l3s unchanged syncs routes", "l3s", current, "find host-gw master"},
+		{"l3s changed", "l3s", changed, "local node PodCIDR changed"},
+		{"l3s lost", "l3s", "", "local node lost its PodCIDR"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := subnet.Config{NodeCIDR: current}
+			// The master cannot exist, so a route sync stops before modifying the host.
+			conf.Master.Type, conf.Master.Mode, conf.Master.Master = "ipvlan", tt.mode, strings.Repeat("x", 256)
+			err := syncConfiguredNode(conf, tt.nodeCIDR, nil)
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("syncConfiguredNode() = %v, want nil", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("syncConfiguredNode() = %v, want error containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 

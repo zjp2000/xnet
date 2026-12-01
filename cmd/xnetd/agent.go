@@ -55,21 +55,15 @@ func run(ctx context.Context, opts options) (err error) {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if nodeCIDR == "" && conf.IPvlanL3() {
-			if configured {
-				return fmt.Errorf("local node lost its PodCIDR")
-			}
-			// 等待 controller-manager 分配 PodCIDR，不能继续发布上一次运行留下的配置。
-			return removeFile(opts.subnetFile)
+		if configured {
+			return syncConfiguredNode(conf, nodeCIDR, peers)
 		}
-		if nodeCIDR == conf.NodeCIDR {
+		if nodeCIDR == "" {
 			if conf.IPvlanL3() {
-				return datapath.SyncHostGWRoutes(conf, peers)
+				// 等待 controller-manager 分配 PodCIDR，不保留上一次运行留下的配置。
+				return removeFile(opts.subnetFile)
 			}
 			return nil
-		}
-		if stopPolicy != nil {
-			return fmt.Errorf("changing the local PodCIDR with NetworkPolicy enabled requires draining the node")
 		}
 		conf.NodeCIDR = nodeCIDR
 		_, _, nodeAddr, _, _, err := subnet.NetworkInfo(&conf)
@@ -80,13 +74,13 @@ func run(ctx context.Context, opts options) (err error) {
 		if err != nil {
 			return err
 		}
-		// 重建前撤下旧子网文件，避免新的 ADD 按旧配置接入。
+		// 初始化前撤下旧子网文件，避免新的 ADD 按上一次运行的配置接入。
 		if err := removeFile(opts.subnetFile); err != nil {
 			return err
 		}
 		if conf.IPvlanL3() {
 			routesManaged = true
-			// 本节点 CIDR 变化时，原来的远端路由可能变成本地直连网段。
+			// 清理上一次运行残留的路由，以免与本节点直连网段冲突。
 			if err := datapath.CleanHostGWRoutes(); err != nil {
 				return err
 			}
@@ -95,7 +89,6 @@ func run(ctx context.Context, opts options) (err error) {
 			return err
 		}
 		// 即使发布文件失败，已配置的数据面也需要在退出时清理。
-		firstApply := !configured
 		configured = true
 		if conf.IPvlanL3() {
 			if err := datapath.SyncHostGWRoutes(conf, peers); err != nil {
@@ -111,12 +104,10 @@ func run(ctx context.Context, opts options) (err error) {
 		if err := subnet.WriteConf(opts.subnetFile, conf); err != nil {
 			return fmt.Errorf("publish subnet file %q: %w", opts.subnetFile, err)
 		}
-		// 先发布子网文件，再安装 CNI 文件；后续 CIDR 变化无需重装。
-		if firstApply {
-			installed, err = installFiles()
-			if err != nil {
-				return err
-			}
+		// 先发布子网文件，再安装 CNI 文件。
+		installed, err = installFiles()
+		if err != nil {
+			return err
 		}
 		klog.InfoS("Published subnet configuration",
 			"subnetFile", opts.subnetFile, "podCIDR", conf.PodCIDR,
@@ -160,6 +151,19 @@ func run(ctx context.Context, opts options) (err error) {
 		}
 		return apply(cidr, peers)
 	})
+}
+
+func syncConfiguredNode(conf subnet.Config, nodeCIDR string, peers []datapath.HostGWPeer) error {
+	if nodeCIDR == "" {
+		return errors.New("local node lost its PodCIDR")
+	}
+	if nodeCIDR != conf.NodeCIDR {
+		return fmt.Errorf("local node PodCIDR changed from %q to %q; drain the node before changing its PodCIDR", conf.NodeCIDR, nodeCIDR)
+	}
+	if conf.IPvlanL3() {
+		return datapath.SyncHostGWRoutes(conf, peers)
+	}
+	return nil
 }
 
 func nodeNetworks(nodeName string, nodes []*apiv1.Node) (string, []datapath.HostGWPeer, error) {

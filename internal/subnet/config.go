@@ -18,12 +18,17 @@ type Config struct {
 	ServiceCIDR string `json:"serviceCIDR"`
 	NodeCIDR    string `json:"nodeCIDR"`
 	Master      struct {
-		Type   string `json:"Type" yaml:"type"`
+		// ipvlan macvlan
+		Type string `json:"Type" yaml:"type"`
+		// 通常是主机的 eth0 网卡
 		Master string `json:"Master" yaml:"master"`
-		Mode   string `json:"Mode" yaml:"mode"`
+		// l2 l3s
+		Mode string `json:"Mode" yaml:"mode"`
 	} `json:"Master"`
+	// 用于 ipvlan l2 的默认网关的静态 arp 表
 	DefaultNeighMac string `json:"DefaultNeighMac" yaml:"defaultNeighMac,omitempty"`
-	PolicyDir       string `json:"policyDir,omitempty"`
+	// PolicyDir 默认值是 /run/xnet/.policy
+	PolicyDir string `json:"policyDir,omitempty"`
 }
 
 func (c Config) ValidateMode() error {

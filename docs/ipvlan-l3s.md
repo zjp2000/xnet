@@ -89,7 +89,7 @@
    - 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，按 `NODE_NAME`（或主机名）识别本节点。
    - List/Watch 集群**所有 Node**，基于全量快照计算远端路由：
      - 远端节点缺少 `spec.podCIDR` 或 IPv4 InternalIP 时自动跳过；有多个 IPv4 InternalIP 时仅取第一个。
-     - 启动时若本节点尚未分配 PodCIDR，先撤下旧 `subnet.json` 并等待分配；已配置好的本节点若丢失 PodCIDR，则报错退出。
+     - 启动时若本节点尚未分配 PodCIDR，先撤下旧 `subnet.json` 并等待分配。
    - 若通过命令行显式传入 `-pod-cidr` / `-node-cidr` / `-service-cidr`，则跳过 Kubernetes Watch（不自动下发远端路由，多节点实验时需手工配置）。
 2. **创建 `xnet` 接口**（[`internal/datapath/device.go`](../internal/datapath/device.go)）
    - 开启 IPv4 转发，在 `$PARENT` 下创建 `IPVLAN_MODE_L3S` 子接口 `xnet`，配置节点掩码地址（如 `172.24.0.1/24`）并置 `UP`，内核自动安装本节点 PodCIDR 直连路由。
@@ -116,7 +116,7 @@
 4. **发布与更新收敛**
    - 远端路由协调成功后，才原子发布 `/run/xnet/subnet.json`（样例清单首次发布后安装 CNI 文件）。
    - 仅远端节点信息变动时，只增量同步路由，不重建 `xnet`。
-   - 本节点 PodCIDR 变化时，先撤下旧配置并清理旧 `host-gw` 路由再重建；正常退出时清理配置文件、已安装的 CNI 文件、`xnet`、XNet NAT 链及全部 `proto 200` 路由。
+   - 运行中本节点 PodCIDR 变更或丢失时，Agent 会报错退出，不在线重建。退出时清理配置文件、已安装的 CNI 文件、`xnet`、XNet NAT 链及全部 `proto 200` 路由。
 
 ### 3.2 `xnet` CNI：委托配 IP + 安装无网关默认路由
 
@@ -220,5 +220,5 @@ iptables -t nat -S
 
 - **已通过的双节点隔离测试**：[双节点 IPvLAN L3S 测试脚本](development.md#双节点-ipvlan-l3s-测试脚本)已覆盖真实 `xnetd` + `xnet` CNI `ADD`/`DEL`、同/跨节点 Pod 互通、外网 SNAT、模拟 `OUTPUT` DNAT 到本地/远端后端，以及路由冲突时的 `ADD` 回滚。
 - **真实集群冒烟**：已验证[策略模式下的 Pod 直连及 kube-proxy ClusterIP](network-policy.md#验证与停用)。
-- **尚未验收的范围**：NodePort、HostPort、非 Pod Endpoint 及运行期 CIDR 变更和节点重启。
+- **尚未验收的范围**：NodePort、HostPort、非 Pod Endpoint 及节点重启。
 - **模式切换警告**：同一父接口**不能**混用 IPvLAN L2 与 L3S，也不可直接滚动切换；从旧版普通 `l3` 迁移或在 L2/L3S 间切换前，务必先清理已有 Pod 和宿主机旧数据面。

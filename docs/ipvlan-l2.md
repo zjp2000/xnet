@@ -105,7 +105,7 @@
 4. **安装 NAT 规则与发布配置**：
    - 在 `nat` 表安装 `XNET-PREROUTING`（首次安装插在链首，`-i xnet -s 本节点PodCIDR -d ServiceCIDR -j KUBE-MARK-MASQ`）和 `XNET-POSTROUTING`（出口 `MASQUERADE`）。详见 [`internal/datapath/iptables.go`](../internal/datapath/iptables.go)。
    - 数据面全部就绪后，才原子发布 `/run/xnet/subnet.json`；样例清单在首次发布后复制 CNI 二进制与 conflist。
-   - **变更与退出清理**：PodCIDR 变更时先撤下旧文件再重建；正常退出时清理文件、`xnet` 设备与 XNet NAT 链，TC 清理**仅删除**符合 XNet 特征且指向该 `xnet` 的 filter，保留可能被其他组件共用的 `clsact`。
+   - **变更与退出清理**：运行中本节点 PodCIDR 变更或丢失时，Agent 会报错退出，不在线重建。退出时清理文件、`xnet` 设备与 XNet NAT 链，TC 清理**仅删除**符合 XNet 特征且指向该 `xnet` 的 filter，保留可能被其他组件共用的 `clsact`。
 
 ### 4.2 `xnet` CNI：委托建网卡、配路由与静态邻居
 
