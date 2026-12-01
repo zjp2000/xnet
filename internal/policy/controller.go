@@ -62,6 +62,7 @@ func SetupWithManager(mgr ctrl.Manager, node string, onReady func(), fail contex
 }
 
 func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	// nodeController 会将 config 写入
 	conf := c.config.Load()
 	if conf == nil || ctx.Err() != nil {
 		return ctrl.Result{}, nil

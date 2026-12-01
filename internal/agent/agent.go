@@ -18,11 +18,16 @@ import (
 
 // NodeNetwork owns the local datapath and the published CNI files.
 type NodeNetwork struct {
-	conf                      subnet.Config
-	subnetFile                string
+	conf       subnet.Config
+	subnetFile string
+	// configured 宿主机 xnet 设备  主机 snat 相关的 iptablse 规则是否配置好
+	// routesManaged 表示路由是否配置好
 	configured, routesManaged bool
-	published                 bool
-	installed                 []string
+	// installed 的文件是否发布成功
+	published bool
+
+	// 保存 /etc/cni/net.d/*.conf 和 /opt/cni/bin/xnet
+	installed []string
 }
 
 func NewNodeNetwork(conf subnet.Config, subnetFile string) *NodeNetwork {
@@ -49,6 +54,7 @@ func (n *NodeNetwork) RunStandalone(ctx context.Context, nodeCIDR string) error 
 	return nil
 }
 
+// initialize 配置
 func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	n.conf.NodeCIDR = nodeCIDR
 	_, _, nodeAddr, _, _, err := subnet.NetworkInfo(&n.conf)
@@ -77,6 +83,8 @@ func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	return nil
 }
 
+// 发布子网 subnet.json , 默认是 /run/xnet/subnet.json
+// 安装 /etc/cni/net.d/*.conf 和 /opt/cni/bin/xnet
 func (n *NodeNetwork) publish() error {
 	conf := n.conf
 	if err := subnet.WriteConf(n.subnetFile, conf); err != nil {
@@ -109,6 +117,7 @@ func (n *NodeNetwork) Cleanup() (err error) {
 	return err
 }
 
+// 准备 /etc/cni/net.d/ *.conf 和 /opt/cni/bin/xnet 两个文件
 func installFiles() ([]string, error) {
 	var installed []string
 	for pair := range strings.SplitSeq(os.Getenv("XNET_FILES_TO_COPY_ON_BOOT"), ",") {

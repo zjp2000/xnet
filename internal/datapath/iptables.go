@@ -16,6 +16,7 @@ const (
 	xnetPostChain = "XNET-POSTROUTING"
 )
 
+// 添加 snat 规则
 func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
 	if conf.IPvlanL3() {
 		// L3 流量从宿主机 OUTPUT 进入 Netfilter，不需要 L2 的 TC/PREROUTING 接管。
@@ -39,6 +40,7 @@ func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
 	}
 	// shortcut: 只在 CNI 父接口做 SNAT；实际出口不同时需要另行配置出口规则。
 	// Service 到这里可能已被 DNAT，须按连接的原始目的地址排除。
+	// 对 pod 访问集群外部的网络做 snat ，这个外部网络指的是 非 podCIDR 和 serviceCIDR
 	rules := [][]string{{
 		"-s", conf.NodeCIDR, "-o", conf.Master.Master, "!", "-d", conf.PodCIDR,
 		"-m", "addrtype", "!", "--src-type", "LOCAL",

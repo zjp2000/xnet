@@ -54,15 +54,20 @@ func (c *NodeController) SetupWithManager(mgr ctrl.Manager, startPolicy func(sub
 			return err
 		}
 	}
+
+	// 初始状态如果 watches 和 watchesRawSource 都监听到本节点 node 事件，在加入 workqueue 的时候会去重，所以只会 reconcile 一次。
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("xnet-node").
+		// 监听节点变更事件
 		Watches(&core.Node{}, handler.EnqueueRequestsFromMapFunc(c.requests), builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
 				old, next := e.ObjectOld.(*core.Node), e.ObjectNew.(*core.Node)
+				// 只关心 node 的 uid  podCIDR 以及远端 Node 的 address 发生变化的情况。 node 其他字段的变更不关心。
 				return old.UID != next.UID || old.Spec.PodCIDR != next.Spec.PodCIDR ||
 					(next.Name != c.local && !slices.Equal(old.Status.Addresses, next.Status.Addresses))
 			},
 		})).
+		// 监听进程内的 localEvents 事件
 		WatchesRawSource(source.Channel(c.localEvents, &handler.EnqueueRequestForObject{})).
 		Complete(c)
 }
@@ -81,9 +86,12 @@ func (c *NodeController) enqueueLocal() {
 }
 
 func (c *NodeController) requests(_ context.Context, obj client.Object) []ctrl.Request {
+	// 节点名入队
 	if obj.GetName() == c.local {
 		return []ctrl.Request{{NamespacedName: client.ObjectKey{Name: c.local}}}
 	}
+	// 批量的远端节点变更加入队列时会进行去重。这样只用 reconcile 一次就行。reconcile 中会拉取全量的 Node 资源对象
+	// 如果不同的远端节点使用不同的 key ，那 reconcile 就会进行多次，就会有多次的获取全量 Node 信息 然后路由更新
 	if c.watchPeers {
 		return []ctrl.Request{{}} // All remote changes share one full-snapshot reconcile.
 	}
@@ -101,6 +109,7 @@ func (c *NodeController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 func (c *NodeController) reconcile(ctx context.Context, name string) error {
 	n := c.network
+	// 监听到其他主机的 PodCIDR 和 address 相关字段发生变更，同步本地路由表
 	if name != c.local {
 		if n.configured && n.conf.IPvlanL3() {
 			return c.syncRoutes(ctx)
@@ -116,6 +125,8 @@ func (c *NodeController) reconcile(ctx context.Context, name string) error {
 		return err
 	}
 	cidr := local.Spec.PodCIDR
+
+	// 通常情况 cidr == n.conf.NodeCIDR，因此下方的 switch 的两个case都不会触发。
 	if n.configured {
 		switch {
 		case cidr == "":
@@ -139,6 +150,7 @@ func (c *NodeController) reconcile(ctx context.Context, name string) error {
 			}
 		}
 		if c.startPolicy != nil {
+			// 触发一次 policyController 的 reconcile
 			c.startPolicy(n.conf)
 			return nil // The policy-ready event rechecks local state before publishing.
 		}
@@ -146,6 +158,7 @@ func (c *NodeController) reconcile(ctx context.Context, name string) error {
 	if n.published {
 		return nil
 	}
+	// 如果 policy 一直没有 ready ，那就阻塞在这，直到 policyReady之后才会调用 n.publish
 	if c.policyReady != nil {
 		select {
 		case <-c.policyReady:
@@ -160,11 +173,13 @@ func (c *NodeController) reconcile(ctx context.Context, name string) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	// 发布子网 cni插件和配置文件
 	return n.publish()
 }
 
 func (c *NodeController) syncRoutes(ctx context.Context) error {
 	var nodes core.NodeList
+	// unsafeDisableDeepCopy 表示拿到对象的指针而不是深拷贝后的对象
 	if err := c.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {
 		return err
 	}

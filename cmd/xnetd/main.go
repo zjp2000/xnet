@@ -67,6 +67,7 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 		}
 	}()
 
+	// PodCIDR 通过命令行传入而不是从 kubernetes 获取的情况。
 	if opts.Config.PodCIDR != "" {
 		network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile)
 		return network.RunStandalone(ctx, opts.RequestedNodeCIDR)

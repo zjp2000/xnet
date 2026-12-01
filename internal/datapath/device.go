@@ -77,7 +77,7 @@ func addDevice(master netlink.Link, conf subnet.Config) error {
 	return netlink.LinkAdd(&netlink.IPVlan{LinkAttrs: attrs, Mode: mapIPVlanMode(conf.Master.Mode)})
 }
 
-// UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和转发规则。
+// UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和 snat 转发规则。
 // 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
 func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err error) {
 	if conf.Master.Type != "macvlan" && conf.Master.Type != "ipvlan" {
