@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"testing"
 
 	"k8s.io/klog/v2"
@@ -28,7 +29,15 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 }
 
 func TestParseOptionsSetsLogVerbosity(t *testing.T) {
-	defer klog.CaptureState().Restore()
+	flags := flag.NewFlagSet("klog", flag.ContinueOnError)
+	klog.InitFlags(flags)
+	verbosity := flags.Lookup("v").Value
+	original := verbosity.String()
+	t.Cleanup(func() {
+		if err := verbosity.Set(original); err != nil {
+			t.Error(err)
+		}
+	})
 
 	if _, err := parseOptions([]string{"-v=2"}); err != nil {
 		t.Fatal(err)

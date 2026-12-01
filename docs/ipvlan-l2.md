@@ -75,7 +75,7 @@
 
 ### 4.1 `xnetd` Agent：建接口、装 TC、配 NAT
 
-1. **获取配置**：[`agent.Run`](../internal/agent/agent.go) 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，仅监听本节点 `spec.podCIDR`（显式传入三个 CIDR 时跳过 Kubernetes）。父接口由 `-stick-cni-master` 指定，省略时取默认路由接口。
+1. **获取配置**：[`xnetd`](../cmd/xnetd/main.go) 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，仅监听本节点 `spec.podCIDR`（显式传入三个 CIDR 时跳过 Kubernetes）。父接口由 `-stick-cni-master` 指定，省略时取默认路由接口。
 2. **创建 `xnet` 接口**：[`UpdateXNetDev`](../internal/datapath/device.go) 开启 IPv4 转发，清理旧设备，创建 `IPVLAN_MODE_L2` 子接口 `xnet`，配置 `/21` 地址并置 `UP`（内核自动生成集群 PodCIDR 直连路由，不安装 host-gw 路由）。
 3. **安装父接口 TC 重定向**（**仅 IPvLAN L2 模式调用** [`updateTC`](../internal/datapath/tc.go)）：
    - 在 `$PARENT` 上复用或添加 `clsact` qdisc，并在 `egress` 方向按优先级安装两条 IPv4 filter，动作均为 `mirred ingress redirect dev xnet`：

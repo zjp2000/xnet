@@ -5,12 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"slices"
-	"strings"
 
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,37 +22,38 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// A watch-list authorization failure can be swallowed by the reflector's fallback to List.
-type nodeAuthTransport struct {
-	http.RoundTripper
-	fail context.CancelCauseFunc
-}
-
-func (t nodeAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.RoundTripper.RoundTrip(req)
-	if err == nil && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/api/v1/nodes") &&
-		(resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-		verb := "list"
-		if req.URL.Query().Get("watch") == "true" {
-			verb = "watch"
-		}
-		t.fail(fmt.Errorf("%s nodes: HTTP %d", verb, resp.StatusCode))
-	}
-	return resp, err
-}
-
-type nodeController struct {
+// NodeController reconciles local networking and, for ipvlan l3s, peer routes.
+type NodeController struct {
 	client.Reader
 	local            string
-	network          *nodeNetwork
+	network          *NodeNetwork
 	watchPeers       bool
 	syncHostGWRoutes func(subnet.Config, []datapath.HostGWPeer) error
+	localEvents      chan event.GenericEvent
 	startPolicy      func(subnet.Config)
-	policyReady      <-chan struct{}
+	policyReady      chan struct{}
 	fail             context.CancelCauseFunc
 }
 
-func (c *nodeController) setupWithManager(mgr ctrl.Manager, localEvents <-chan event.GenericEvent) error {
+func NewNodeController(nodeName string, network *NodeNetwork, fail context.CancelCauseFunc) *NodeController {
+	return &NodeController{
+		local: nodeName, network: network, fail: fail,
+		watchPeers: network.conf.IPvlanL3(), syncHostGWRoutes: datapath.SyncHostGWRoutes,
+	}
+}
+
+// SetupWithManager registers the Node watches before the manager starts.
+func (c *NodeController) SetupWithManager(mgr ctrl.Manager, startPolicy func(subnet.Config)) error {
+	c.Reader = mgr.GetCache()
+	c.localEvents = make(chan event.GenericEvent, 1)
+	c.enqueueLocal() // Check for the local Node even if the initial List is empty.
+	if startPolicy != nil {
+		c.startPolicy, c.policyReady = startPolicy, make(chan struct{})
+		// The policy caches may block startup; do not serve an old subnet meanwhile.
+		if err := removeFile(c.network.subnetFile); err != nil {
+			return err
+		}
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("xnet-node").
 		Watches(&core.Node{}, handler.EnqueueRequestsFromMapFunc(c.requests), builder.WithPredicates(predicate.Funcs{
@@ -63,11 +63,24 @@ func (c *nodeController) setupWithManager(mgr ctrl.Manager, localEvents <-chan e
 					(next.Name != c.local && !slices.Equal(old.Status.Addresses, next.Status.Addresses))
 			},
 		})).
-		WatchesRawSource(source.Channel(localEvents, &handler.EnqueueRequestForObject{})).
+		WatchesRawSource(source.Channel(c.localEvents, &handler.EnqueueRequestForObject{})).
 		Complete(c)
 }
 
-func (c *nodeController) requests(_ context.Context, obj client.Object) []ctrl.Request {
+// MarkPolicyReady is called once after the initial policy sync to wake the node reconcile.
+func (c *NodeController) MarkPolicyReady() {
+	close(c.policyReady)
+	c.enqueueLocal()
+}
+
+func (c *NodeController) enqueueLocal() {
+	select {
+	case c.localEvents <- event.GenericEvent{Object: &core.Node{ObjectMeta: metav1.ObjectMeta{Name: c.local}}}:
+	default: // Already queued.
+	}
+}
+
+func (c *NodeController) requests(_ context.Context, obj client.Object) []ctrl.Request {
 	if obj.GetName() == c.local {
 		return []ctrl.Request{{NamespacedName: client.ObjectKey{Name: c.local}}}
 	}
@@ -77,7 +90,7 @@ func (c *nodeController) requests(_ context.Context, obj client.Object) []ctrl.R
 	return nil
 }
 
-func (c *nodeController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (c *NodeController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if ctx.Err() == nil {
 		if err := c.reconcile(ctx, req.Name); err != nil && ctx.Err() == nil {
 			c.fail(err) // Do not keep serving stale network configuration on retry.
@@ -86,7 +99,7 @@ func (c *nodeController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	return ctrl.Result{}, nil
 }
 
-func (c *nodeController) reconcile(ctx context.Context, name string) error {
+func (c *NodeController) reconcile(ctx context.Context, name string) error {
 	n := c.network
 	if name != c.local {
 		if n.configured && n.conf.IPvlanL3() {
@@ -150,7 +163,7 @@ func (c *nodeController) reconcile(ctx context.Context, name string) error {
 	return n.publish()
 }
 
-func (c *nodeController) syncRoutes(ctx context.Context) error {
+func (c *NodeController) syncRoutes(ctx context.Context) error {
 	var nodes core.NodeList
 	if err := c.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {
 		return err

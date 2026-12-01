@@ -21,7 +21,8 @@ type Options struct {
 	NetworkPolicy     bool
 }
 
-func (opts *Options) validateAndDefault() error {
+// ValidateAndDefault checks the options and fills in missing defaults.
+func (opts *Options) ValidateAndDefault() error {
 	conf := &opts.Config
 	if conf.PodCIDR != "" && (conf.ServiceCIDR == "" || opts.RequestedNodeCIDR == "") {
 		return fmt.Errorf("user-defined pod network requires ServiceCIDR and NodeCIDR")

@@ -16,43 +16,8 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// Run configures node networking and manages it until ctx is canceled or a fatal error occurs.
-func Run(ctx context.Context, opts Options) (err error) {
-	if err := opts.validateAndDefault(); err != nil {
-		return err
-	}
-	network := nodeNetwork{conf: opts.Config, subnetFile: opts.SubnetFile}
-	defer func() {
-		if errors.Is(err, context.Canceled) {
-			err = nil
-		}
-		err = errors.Join(err, network.cleanup())
-	}()
-
-	if network.conf.PodCIDR == "" {
-		return runControllers(ctx, opts.Kubeconfig, &network)
-	}
-
-	// Explicit CIDRs do not need Kubernetes.
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if err := network.initialize(opts.RequestedNodeCIDR); err != nil {
-		return err
-	}
-	if network.conf.IPvlanL3() {
-		if err := datapath.SyncHostGWRoutes(network.conf, nil); err != nil {
-			return err
-		}
-	}
-	if err := network.publish(); err != nil {
-		return err
-	}
-	<-ctx.Done()
-	return nil
-}
-
-type nodeNetwork struct {
+// NodeNetwork owns the local datapath and the published CNI files.
+type NodeNetwork struct {
 	conf                      subnet.Config
 	subnetFile                string
 	configured, routesManaged bool
@@ -60,7 +25,31 @@ type nodeNetwork struct {
 	installed                 []string
 }
 
-func (n *nodeNetwork) initialize(nodeCIDR string) error {
+func NewNodeNetwork(conf subnet.Config, subnetFile string) *NodeNetwork {
+	return &NodeNetwork{conf: conf, subnetFile: subnetFile}
+}
+
+// RunStandalone configures networking from explicit CIDRs without contacting Kubernetes.
+func (n *NodeNetwork) RunStandalone(ctx context.Context, nodeCIDR string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := n.initialize(nodeCIDR); err != nil {
+		return err
+	}
+	if n.conf.IPvlanL3() {
+		if err := datapath.SyncHostGWRoutes(n.conf, nil); err != nil {
+			return err
+		}
+	}
+	if err := n.publish(); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	n.conf.NodeCIDR = nodeCIDR
 	_, _, nodeAddr, _, _, err := subnet.NetworkInfo(&n.conf)
 	if err != nil {
@@ -88,7 +77,7 @@ func (n *nodeNetwork) initialize(nodeCIDR string) error {
 	return nil
 }
 
-func (n *nodeNetwork) publish() error {
+func (n *NodeNetwork) publish() error {
 	conf := n.conf
 	if err := subnet.WriteConf(n.subnetFile, conf); err != nil {
 		return fmt.Errorf("publish subnet file %q: %w", n.subnetFile, err)
@@ -106,7 +95,8 @@ func (n *nodeNetwork) publish() error {
 	return nil
 }
 
-func (n *nodeNetwork) cleanup() (err error) {
+// Cleanup removes host state after the controllers have stopped.
+func (n *NodeNetwork) Cleanup() (err error) {
 	if n.configured {
 		err = errors.Join(removeFile(n.subnetFile), datapath.Clean())
 	}

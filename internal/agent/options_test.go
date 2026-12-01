@@ -19,8 +19,8 @@ func TestValidateSupportedModes(t *testing.T) {
 		t.Run(tt.kind+"/"+tt.mode, func(t *testing.T) {
 			var opts Options
 			opts.Config.Master.Type, opts.Config.Master.Mode, opts.Config.Master.Master = tt.kind, tt.mode, "eth0"
-			if err := opts.validateAndDefault(); (err == nil) != tt.supported {
-				t.Fatalf("validateAndDefault() = %v, want supported = %v", err, tt.supported)
+			if err := opts.ValidateAndDefault(); (err == nil) != tt.supported {
+				t.Fatalf("ValidateAndDefault() = %v, want supported = %v", err, tt.supported)
 			}
 		})
 	}
