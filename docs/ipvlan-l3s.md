@@ -85,7 +85,7 @@
 
 ### 3.1 `xnetd` Agent：本地 `xnet` + 远端 `host-gw` 路由
 
-1. **Node Controller 监听全集群 Node**（[`cmd/xnetd/controller.go`](../cmd/xnetd/controller.go)）
+1. **Node Controller 监听全集群 Node**（[`internal/agent/node_controller.go`](../internal/agent/node_controller.go)）
    - 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，按 `NODE_NAME`（或主机名）识别本节点。
    - List/Watch 集群**所有 Node**，基于全量快照计算远端路由：
      - 远端节点缺少 `spec.podCIDR` 或 IPv4 InternalIP 时自动跳过；有多个 IPv4 InternalIP 时仅取第一个。

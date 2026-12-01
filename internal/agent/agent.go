@@ -1,6 +1,6 @@
 // Modified for XNet.
 
-package main
+package agent
 
 import (
 	"context"
@@ -16,11 +16,12 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-func run(ctx context.Context, opts options) (err error) {
+// Run configures node networking and manages it until ctx is canceled or a fatal error occurs.
+func Run(ctx context.Context, opts Options) (err error) {
 	if err := opts.validateAndDefault(); err != nil {
 		return err
 	}
-	network := nodeNetwork{conf: opts.config, subnetFile: opts.subnetFile}
+	network := nodeNetwork{conf: opts.Config, subnetFile: opts.SubnetFile}
 	defer func() {
 		if errors.Is(err, context.Canceled) {
 			err = nil
@@ -29,14 +30,14 @@ func run(ctx context.Context, opts options) (err error) {
 	}()
 
 	if network.conf.PodCIDR == "" {
-		return runControllers(ctx, opts.kubeconfig, &network)
+		return runControllers(ctx, opts.Kubeconfig, &network)
 	}
 
 	// Explicit CIDRs do not need Kubernetes.
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := network.initialize(opts.requestedNodeCIDR); err != nil {
+	if err := network.initialize(opts.RequestedNodeCIDR); err != nil {
 		return err
 	}
 	if network.conf.IPvlanL3() {

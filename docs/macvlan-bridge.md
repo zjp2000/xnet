@@ -74,7 +74,7 @@
 
 ### 3.1 `xnetd` Agent：准备宿主机接口与 NAT 规则
 
-Agent 启动后的执行顺序如下（详见 [`cmd/xnetd/agent.go`](../cmd/xnetd/agent.go) 与 [`cmd/xnetd/options.go`](../cmd/xnetd/options.go)）：
+Agent 启动后的执行顺序如下（详见 [`internal/agent/agent.go`](../internal/agent/agent.go) 与 [`cmd/xnetd/options.go`](../cmd/xnetd/options.go)）：
 
 1. **获取网络配置**
    - 从 `kube-system/kubeadm-config` 读取 `networking.podSubnet` 和 `serviceSubnet`。

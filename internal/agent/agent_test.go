@@ -1,4 +1,4 @@
-package main
+package agent
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
@@ -25,16 +27,15 @@ func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 			}
 
 			// Linux cannot have an interface with this name, so the test cannot mutate it.
-			opts, err := parseOptions([]string{"-stick-cni-master=" + strings.Repeat("x", 256),
-				"-subnet-file=" + path, "-node-cidr=172.24.7.0/24",
-				"-pod-cidr=" + tt.pod, "-service-cidr=" + tt.service})
-			if err != nil {
-				t.Fatal(err)
+			opts := Options{
+				Config:     subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service},
+				SubnetFile: path, RequestedNodeCIDR: "172.24.7.0/24",
 			}
+			opts.Config.Master.Type, opts.Config.Master.Mode, opts.Config.Master.Master = "macvlan", "bridge", strings.Repeat("x", 256)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("run error = %v, want %q", err, tt.wantErr)
+			if err := Run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Run error = %v, want %q", err, tt.wantErr)
 			}
 			data, err := os.ReadFile(path)
 			if tt.keepOld {
