@@ -13,12 +13,41 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	core "k8s.io/api/core/v1"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
+
+type countingManager struct {
+	ctrl.Manager
+	added int
+}
+
+func (m *countingManager) Add(r manager.Runnable) error {
+	m.added++
+	return m.Manager.Add(r)
+}
+
+func TestSetupRegistersOnePolicyController(t *testing.T) {
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1"}, ctrl.Options{
+		Controller: config.Controller{SkipNameValidation: new(true)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingManager{Manager: mgr}
+	if _, err := SetupWithManager(counting, "node", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if counting.added != 1 {
+		t.Fatalf("registered %d policy controllers, want 1", counting.added)
+	}
+}
 
 func TestPolicyControllerDoesNotSignalReadyOnStartupFailure(t *testing.T) {
 	ctx, fail := context.WithCancelCause(t.Context())

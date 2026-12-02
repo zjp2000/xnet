@@ -24,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
@@ -46,58 +45,44 @@ type policyController struct {
 func SetupWithManager(mgr ctrl.Manager, node string, onReady func(), fail context.CancelCauseFunc) (func(subnet.Config), error) {
 	c := &policyController{client: mgr.GetCache(), node: node, onReady: onReady, fail: fail}
 	key := ctrl.Request{NamespacedName: client.ObjectKey{Name: node}}
-	enqueueLocal := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
-		return []ctrl.Request{key}
-	})
-	events := make(chan event.GenericEvent, 1)
-	notify := func() {
-		c.revision.Add(1)
-		select {
-		case events <- event.GenericEvent{Object: &core.Node{ObjectMeta: metav1.ObjectMeta{Name: node}}}:
-		default: // A reconcile is already queued for the shared state.
-		}
-	}
-	// Pod and Namespace controllers invalidate the shared membership index; only
-	// the NetworkPolicy controller computes and commits the combined nft state.
-	watchMembers := func(name string, obj client.Object, changed func(event.UpdateEvent) bool) error {
-		return ctrl.NewControllerManagedBy(mgr).Named(name).
-			WithOptions(controller.Options{CacheSyncTimeout: 30 * time.Second}).
-			Watches(obj, enqueueLocal, builder.WithPredicates(predicate.Funcs{UpdateFunc: changed})).
-			Complete(reconcile.Func(func(context.Context, ctrl.Request) (ctrl.Result, error) {
-				notify()
-				return ctrl.Result{}, nil
-			}))
-	}
-	if err := watchMembers("xnet-policy-pod", &core.Pod{}, func(e event.UpdateEvent) bool {
-		return podPolicyChanged(e.ObjectOld.(*core.Pod), e.ObjectNew.(*core.Pod))
-	}); err != nil {
-		return nil, err
-	}
-	if err := watchMembers("xnet-policy-namespace", &core.Namespace{}, func(e event.UpdateEvent) bool {
-		return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
-	}); err != nil {
-		return nil, err
-	}
-	policyEvent := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
+	enqueueChange := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
 		c.revision.Add(1)
 		return []ctrl.Request{key}
 	})
+	activationEvents := make(chan event.GenericEvent, 1)
+
+	// All watches share one node key because each reconcile uses the combined snapshot.
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("xnet-networkpolicy").
 		WithOptions(controller.Options{CacheSyncTimeout: 30 * time.Second}).
-		Watches(&networking.NetworkPolicy{}, policyEvent, builder.WithPredicates(predicate.Funcs{
+		Watches(&core.Pod{}, enqueueChange, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
-				return !reflect.DeepEqual(e.ObjectOld.(*networking.NetworkPolicy).Spec, e.ObjectNew.(*networking.NetworkPolicy).Spec)
+				return podPolicyChanged(e.ObjectOld.(*core.Pod), e.ObjectNew.(*core.Pod))
 			},
 		})).
-		WatchesRawSource(source.Channel(events, enqueueLocal)).
+		Watches(&core.Namespace{}, enqueueChange, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+			},
+		})).
+		Watches(&networking.NetworkPolicy{}, enqueueChange, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				old, next := e.ObjectOld.(*networking.NetworkPolicy), e.ObjectNew.(*networking.NetworkPolicy)
+				return !reflect.DeepEqual(old.Spec, next.Spec)
+			},
+		})).
+		WatchesRawSource(source.Channel(activationEvents, &handler.EnqueueRequestForObject{})).
 		Complete(c)
 	if err != nil {
 		return nil, err
 	}
 	return func(conf subnet.Config) {
 		c.config.Store(&conf)
-		notify()
+		c.revision.Add(1)
+		select {
+		case activationEvents <- event.GenericEvent{Object: &core.Node{ObjectMeta: metav1.ObjectMeta{Name: node}}}:
+		default: // A pending activation will reconcile the latest config.
+		}
 	}, nil
 }
 
@@ -105,9 +90,12 @@ func podPolicyChanged(old, next *core.Pod) bool {
 	samePorts := func(a, b core.Container) bool {
 		return slices.Equal(a.Ports, b.Ports) && restartableInit(a) == restartableInit(b)
 	}
-	return old.UID != next.UID || old.Spec.NodeName != next.Spec.NodeName ||
-		old.Status.PodIP != next.Status.PodIP || terminalPod(old) != terminalPod(next) ||
-		!maps.Equal(old.Labels, next.Labels) || safePod(old) != safePod(next) ||
+	return old.UID != next.UID ||
+		old.Spec.NodeName != next.Spec.NodeName ||
+		old.Status.PodIP != next.Status.PodIP ||
+		terminalPod(old) != terminalPod(next) ||
+		!maps.Equal(old.Labels, next.Labels) ||
+		safePod(old) != safePod(next) ||
 		!slices.EqualFunc(old.Spec.Containers, next.Spec.Containers, samePorts) ||
 		!slices.EqualFunc(old.Spec.InitContainers, next.Spec.InitContainers, samePorts)
 }
@@ -224,49 +212,49 @@ func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset
 	if err != nil {
 		return nil, err
 	}
-	return &ruleset{dir: conf.PolicyDir, node: node, pool: first.String() + "-" + last.String(), cluster: cluster, local: local,
-		first: netip.MustParseAddr(first.String()), last: netip.MustParseAddr(last.String()),
-		client: reader, applied: make(map[string]appliedTable)}, nil
+	return &ruleset{
+		dir:     conf.PolicyDir,
+		node:    node,
+		pool:    first.String() + "-" + last.String(),
+		cluster: cluster,
+		local:   local,
+		first:   netip.MustParseAddr(first.String()),
+		last:    netip.MustParseAddr(last.String()),
+		client:  reader,
+		applied: make(map[string]appliedTable),
+	}, nil
 }
 
 func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
-	records, err := endpoint.Read(c.dir)
+	records, err := c.readEndpointRecords()
 	if err != nil {
 		return err
 	}
-	for path, ep := range records {
-		if ep.IP.Less(c.first) || c.last.Less(ep.IP) {
-			return fmt.Errorf("endpoint %s/%s IP %s is outside this node's pool", ep.Namespace, ep.Name, ep.IP)
-		}
-		// A netns can disappear even if CNI never removes the endpoint record.
-		if err := ep.CheckNetNSIdentity(); errors.Is(err, endpoint.ErrStaleNamespace) {
-			delete(records, path)
-		} else if err != nil {
-			return err
-		}
-	}
-	changed := c.records == nil || c.revision != revision || !maps.Equal(c.records, records)
-	audit := !time.Now().Before(c.nextAudit)
-	if !changed && !audit {
+	refreshIndex := c.records == nil || c.revision != revision || !maps.Equal(c.records, records)
+	auditDue := !time.Now().Before(c.nextAudit)
+	if !refreshIndex && !auditDue {
 		return nil
 	}
+
 	// Do not skip a retry after a partial apply, even if the records revert.
 	c.records = nil
-	live := make(map[string]ns.NetNS, len(records))
+	netnsByPath := make(map[string]ns.NetNS, len(records))
 	for path, ep := range records {
-		n, err := ep.OpenNS()
+		// OpenNS rechecks identity because the netns can change after the poll.
+		netns, err := ep.OpenNS()
 		if errors.Is(err, endpoint.ErrStaleNamespace) {
 			delete(records, path)
-			changed = true
+			refreshIndex = true
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		defer n.Close()
-		live[path] = n
+		defer netns.Close()
+		netnsByPath[path] = netns
 	}
-	if changed {
+
+	if refreshIndex {
 		input, err := c.readPolicyInput(ctx, records)
 		if err != nil {
 			return err
@@ -274,14 +262,33 @@ func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
 		c.index.update(input.policies, input.pods, input.namespaces)
 		c.rejected = input.rejected
 	}
-	if err := c.apply(ctx, records, live, audit); err != nil {
+	if err := c.apply(ctx, records, netnsByPath, auditDue); err != nil {
 		return err
 	}
 	c.records, c.revision = records, revision
-	if audit {
+	if auditDue {
 		c.nextAudit = time.Now().Add(policyAuditInterval)
 	}
 	return nil
+}
+
+func (c *ruleset) readEndpointRecords() (map[string]endpoint.Endpoint, error) {
+	records, err := endpoint.Read(c.dir)
+	if err != nil {
+		return nil, err
+	}
+	for path, ep := range records {
+		if ep.IP.Less(c.first) || c.last.Less(ep.IP) {
+			return nil, fmt.Errorf("endpoint %s/%s IP %s is outside this node's pool", ep.Namespace, ep.Name, ep.IP)
+		}
+		// A netns can disappear even if CNI never removes the endpoint record.
+		if err := ep.CheckNetNSIdentity(); errors.Is(err, endpoint.ErrStaleNamespace) {
+			delete(records, path)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
 }
 
 type policyInput struct {
@@ -356,37 +363,41 @@ func (c *ruleset) readPolicyInput(ctx context.Context, records map[string]endpoi
 	return policyInput{policies: policyList, pods: eligible, namespaces: nsLabels, rejected: rejected}, nil
 }
 
-func (c *ruleset) apply(ctx context.Context, records map[string]endpoint.Endpoint, live map[string]ns.NetNS, audit bool) error {
-	ready := make(map[string]string)
-	applied := make(map[string]appliedTable, len(live))
-	for path, n := range live {
+func (c *ruleset) apply(ctx context.Context, records map[string]endpoint.Endpoint, netnsByPath map[string]ns.NetNS, audit bool) error {
+	acks := make(map[string]string)
+	nextApplied := make(map[string]appliedTable, len(netnsByPath))
+	for path, netns := range netnsByPath {
 		ep := records[path]
 		approved := c.index.pods[ep.IP].local
 		if approved {
-			ready[path] = "ok:" + ep.Ticket
+			acks[path] = "ok:" + ep.Ticket
 		} else if c.rejected[path] {
-			ready[path] = "reject:" + ep.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"
+			acks[path] = "reject:" + ep.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"
 		}
 		key := path + ":" + ep.Ticket
 		state := c.applied[key]
-		if err := state.sync(ctx, n, c.index.podRules(c.pool, ep, approved), audit); err != nil {
+		if err := state.sync(ctx, netns, c.index.podRules(c.pool, ep, approved), audit); err != nil {
 			delete(c.applied, key)
 			return fmt.Errorf("apply NetworkPolicy in %s/%s: %w", ep.Namespace, ep.Name, err)
 		}
+		// Keep successful Pod state even if a later table fails to sync.
 		c.applied[key] = state
-		applied[key] = state
+		nextApplied[key] = state
 	}
 	if err := c.host.sync(ctx, nil, c.index.hostRules(c.pool), audit); err != nil {
 		return err
 	}
-	c.applied = applied
+	c.applied = nextApplied
+
 	// CNI ADD can finish only after both Pod and host rules are installed.
-	for path, ack := range ready {
-		previous, _ := os.ReadFile(path + ".ready")
-		if string(previous) != ack {
-			if err := os.WriteFile(path+".ready", []byte(ack), 0600); err != nil {
-				return err
-			}
+	for path, ack := range acks {
+		ackPath := path + ".ready"
+		previous, _ := os.ReadFile(ackPath)
+		if string(previous) == ack {
+			continue
+		}
+		if err := os.WriteFile(ackPath, []byte(ack), 0600); err != nil {
+			return err
 		}
 	}
 	return nil
