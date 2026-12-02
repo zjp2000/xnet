@@ -94,10 +94,22 @@ def load(items):
     state = json.loads((Path(work) / "policies.json").read_text())
     return state["rv"], state["items"]
 
+networking_version = {"groupVersion": "networking.k8s.io/v1", "version": "v1"}
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
-        if url.path.endswith("/kubeadm-config"):
+        if url.path == "/api":
+            body = {"kind": "APIVersions", "versions": ["v1"]}
+        elif url.path == "/apis":
+            body = {"kind": "APIGroupList", "groups": [{"name": "networking.k8s.io",
+                    "versions": [networking_version], "preferredVersion": networking_version}]}
+        elif url.path in ("/api/v1", "/apis/networking.k8s.io/v1"):
+            body = {"kind": "APIResourceList", "groupVersion": url.path.split("/", 2)[2],
+                    "resources": [{"name": path.rsplit("/", 1)[1], "kind": kind,
+                                   "namespaced": kind in ("Pod", "NetworkPolicy")}
+                                  for path, (_, kind, _) in resources.items() if path.rsplit("/", 1)[0] == url.path]}
+        elif url.path.endswith("/kubeadm-config"):
             body = {"apiVersion": "v1", "kind": "ConfigMap", "data": {"ClusterConfiguration":
                     "networking:\n  podSubnet: 172.24.0.0/21\n  serviceSubnet: 172.23.0.0/24\n"}}
         elif url.path in resources:
@@ -298,13 +310,18 @@ JSON
 JSON
     update_policies 3 < "$work/allow-policies.json"
     check_paths allow
-    jq 'map(select(.name != "send"))' "$work/allow-policies.json" | update_policies 4
-    check_paths drop # Egress still denies despite allowed ingress.
+    jq 'map(if .name == "send" then .spec.egress[0].ports[0].port = "missing" else . end)' \
+        "$work/allow-policies.json" | update_policies 4
+    check_paths drop # Only an existing policy's spec changed.
     update_policies 5 < "$work/allow-policies.json"
     check_paths allow
-    jq 'map(select(.name != "receive"))' "$work/allow-policies.json" | update_policies 6
+    jq 'map(select(.name != "send"))' "$work/allow-policies.json" | update_policies 6
+    check_paths drop # Egress still denies despite allowed ingress.
+    update_policies 7 < "$work/allow-policies.json"
+    check_paths allow
+    jq 'map(select(.name != "receive"))' "$work/allow-policies.json" | update_policies 8
     check_paths drop # Ingress still denies despite allowed egress.
-    update_policies 7 <<<'[]'
+    update_policies 9 <<<'[]'
     check_paths allow
     printf '通过：NetworkPolicy 默认拒绝、允许规则叠加、连接回包和删除恢复\n'
 fi

@@ -35,6 +35,16 @@ func (e Endpoint) valid() bool {
 
 var ErrStaleNamespace = errors.New("endpoint netns disappeared or no longer matches")
 
+// CheckNetNSIdentity is a cheap poll; OpenNS still validates the opened handle before use.
+func (e Endpoint) CheckNetNSIdentity() error {
+	var info unix.Stat_t
+	err := unix.Stat(e.NetNS, &info)
+	if errors.Is(err, os.ErrNotExist) || err == nil && (info.Dev != e.Device || info.Ino != e.Inode) {
+		return ErrStaleNamespace
+	}
+	return err
+}
+
 func (e Endpoint) OpenNS() (ns.NetNS, error) {
 	n, err := ns.GetNS(e.NetNS)
 	if err != nil {

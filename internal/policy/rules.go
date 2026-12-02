@@ -28,9 +28,10 @@ type snapshot struct {
 	pods       []podIP
 	namespaces map[string]labels.Set
 	policies   map[string][]*networking.NetworkPolicy
+	peers      map[peerKey]peer // one cache per snapshot, keyed by immutable policy entries
 }
 
-func (s snapshot) rules(pod *core.Pod) acl {
+func (s *snapshot) rules(pod *core.Pod) acl {
 	if pod == nil {
 		return denyAll
 	}
@@ -72,22 +73,36 @@ type peer struct {
 	pods  []podIP
 }
 
-func (s snapshot) selectPeer(p networking.NetworkPolicyPeer, namespace, direction string) (peer, bool) {
+type peerKey struct {
+	entry                *networking.NetworkPolicyPeer
+	namespace, direction string
+}
+
+func (s *snapshot) selectPeer(p *networking.NetworkPolicyPeer, namespace, direction string) (out peer) {
+	key := peerKey{p, namespace, direction}
+	if cached, ok := s.peers[key]; ok {
+		return cached
+	}
+	if s.peers == nil {
+		s.peers = make(map[peerKey]peer)
+	}
+	defer func() { s.peers[key] = out }()
+
 	if p.IPBlock != nil {
 		cidr, err := netip.ParsePrefix(p.IPBlock.CIDR)
 		if err != nil || !cidr.Addr().Is4() || p.PodSelector != nil || p.NamespaceSelector != nil {
-			return peer{}, false
+			return peer{}
 		}
 		cidr = cidr.Masked()
 		var except []netip.Prefix
 		for _, entry := range p.IPBlock.Except {
 			prefix, err := netip.ParsePrefix(entry)
 			if err != nil || !cidr.Contains(prefix.Masked().Addr()) || prefix.Bits() <= cidr.Bits() {
-				return peer{}, false
+				return peer{}
 			}
 			except = append(except, prefix.Masked())
 		}
-		out := peer{match: direction + " " + cidr.String() + " "}
+		out.match = direction + " " + cidr.String() + " "
 		for _, prefix := range except {
 			out.match += direction + " != " + prefix.String() + " "
 		}
@@ -96,26 +111,25 @@ func (s snapshot) selectPeer(p networking.NetworkPolicyPeer, namespace, directio
 				out.pods = append(out.pods, p)
 			}
 		}
-		return out, true
+		return out
 	}
 	if p.PodSelector == nil && p.NamespaceSelector == nil {
-		return peer{}, false
+		return peer{}
 	}
 	podLabels, namespaceLabels := labels.Everything(), labels.Everything()
 	var err error
 	if p.PodSelector != nil {
 		podLabels, err = metav1.LabelSelectorAsSelector(p.PodSelector)
 		if err != nil {
-			return peer{}, false
+			return peer{}
 		}
 	}
 	if p.NamespaceSelector != nil {
 		namespaceLabels, err = metav1.LabelSelectorAsSelector(p.NamespaceSelector)
 		if err != nil {
-			return peer{}, false
+			return peer{}
 		}
 	}
-	var out peer
 	for _, pIP := range s.pods {
 		ns := pIP.pod.Namespace
 		nsLabels, found := s.namespaces[ns]
@@ -123,11 +137,10 @@ func (s snapshot) selectPeer(p networking.NetworkPolicyPeer, namespace, directio
 			out.pods = append(out.pods, pIP)
 		}
 	}
-	if len(out.pods) == 0 {
-		return peer{}, false
+	if len(out.pods) != 0 {
+		out.match = addressMatch(direction, out.pods)
 	}
-	out.match = addressMatch(direction, out.pods)
-	return out, true
+	return out
 }
 
 func addressMatch(direction string, pods []podIP) string {
@@ -139,7 +152,7 @@ func addressMatch(direction string, pods []podIP) string {
 	return direction + " { " + strings.Join(slices.Compact(addrs), ", ") + " } "
 }
 
-func (s snapshot) allow(peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort, pod *core.Pod, ingress bool) []string {
+func (s *snapshot) allow(peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort, pod *core.Pod, ingress bool) []string {
 	direction := "ip daddr"
 	if ingress {
 		direction = "ip saddr"
@@ -148,8 +161,8 @@ func (s snapshot) allow(peers []networking.NetworkPolicyPeer, ports []networking
 	if len(peers) == 0 {
 		selected = []peer{{pods: s.pods}}
 	}
-	for _, p := range peers {
-		if group, ok := s.selectPeer(p, pod.Namespace, direction); ok {
+	for i := range peers {
+		if group := s.selectPeer(&peers[i], pod.Namespace, direction); group.match != "" {
 			selected = append(selected, group)
 		}
 	}
@@ -205,6 +218,10 @@ func (s snapshot) allow(peers []networking.NetworkPolicyPeer, ports []networking
 	return out
 }
 
+func restartableInit(c core.Container) bool {
+	return c.RestartPolicy != nil && *c.RestartPolicy == core.ContainerRestartPolicyAlways
+}
+
 func namedPorts(pod *core.Pod, name string, proto core.Protocol) (ports []int32) {
 	add := func(c core.Container) {
 		for _, p := range c.Ports {
@@ -217,7 +234,7 @@ func namedPorts(pod *core.Pod, name string, proto core.Protocol) (ports []int32)
 		add(c)
 	}
 	for _, c := range pod.Spec.InitContainers {
-		if c.RestartPolicy != nil && *c.RestartPolicy == core.ContainerRestartPolicyAlways {
+		if restartableInit(c) {
 			add(c)
 		}
 	}

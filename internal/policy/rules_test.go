@@ -40,6 +40,9 @@ func TestSelectorAndIPBlockRules(t *testing.T) {
 		!slices.Equal(got.egress, []string{"ip daddr 192.0.2.0/24 ip daddr != 192.0.2.128/25 "}) {
 		t.Fatalf("unexpected ACL: %+v", got)
 	}
+	if other := s.rules(app("main", "server")); !slices.Equal(other.ingress, got.ingress) || !slices.Equal(other.egress, got.egress) || len(s.peers) != 2 {
+		t.Fatalf("second server must reuse both peer matches; acl=%+v cached=%d", other, len(s.peers))
+	}
 	if got := s.rules(app("main", "client")); got.ingress != nil || got.egress != nil {
 		t.Fatalf("unselected Pod should not be isolated: %+v", got)
 	}

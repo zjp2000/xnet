@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -16,10 +18,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
@@ -27,12 +31,13 @@ import (
 )
 
 type policyController struct {
-	client  client.Reader
-	node    string
-	onReady func()
-	fail    context.CancelCauseFunc
-	config  atomic.Pointer[subnet.Config]
-	rules   *ruleset
+	client   client.Reader
+	node     string
+	onReady  func()
+	fail     context.CancelCauseFunc
+	config   atomic.Pointer[subnet.Config]
+	revision atomic.Uint64
+	rules    *ruleset
 }
 
 // SetupWithManager returns a one-shot activation callback for when the local datapath is ready.
@@ -41,15 +46,28 @@ func SetupWithManager(mgr ctrl.Manager, node string, onReady func(), fail contex
 	c := &policyController{client: mgr.GetCache(), node: node, onReady: onReady, fail: fail}
 	key := ctrl.Request{NamespacedName: client.ObjectKey{Name: node}}
 	enqueueLocal := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []ctrl.Request {
+		c.revision.Add(1)
 		return []ctrl.Request{key}
 	})
 	start := make(chan event.GenericEvent, 1)
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("xnet-networkpolicy").
 		WithOptions(controller.Options{CacheSyncTimeout: 30 * time.Second}).
-		Watches(&core.Pod{}, enqueueLocal).
-		Watches(&core.Namespace{}, enqueueLocal).
-		Watches(&networking.NetworkPolicy{}, enqueueLocal).
+		Watches(&core.Pod{}, enqueueLocal, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return podPolicyChanged(e.ObjectOld.(*core.Pod), e.ObjectNew.(*core.Pod))
+			},
+		})).
+		Watches(&core.Namespace{}, enqueueLocal, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+			},
+		})).
+		Watches(&networking.NetworkPolicy{}, enqueueLocal, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return !reflect.DeepEqual(e.ObjectOld.(*networking.NetworkPolicy).Spec, e.ObjectNew.(*networking.NetworkPolicy).Spec)
+			},
+		})).
 		WatchesRawSource(source.Channel(start, enqueueLocal)).
 		Complete(c)
 	if err != nil {
@@ -61,6 +79,21 @@ func SetupWithManager(mgr ctrl.Manager, node string, onReady func(), fail contex
 	}, nil
 }
 
+func podPolicyChanged(old, next *core.Pod) bool {
+	samePorts := func(a, b core.Container) bool {
+		return slices.Equal(a.Ports, b.Ports) && restartableInit(a) == restartableInit(b)
+	}
+	return old.UID != next.UID || old.Spec.NodeName != next.Spec.NodeName ||
+		old.Status.PodIP != next.Status.PodIP || terminalPod(old) != terminalPod(next) ||
+		!maps.Equal(old.Labels, next.Labels) || safePod(old) != safePod(next) ||
+		!slices.EqualFunc(old.Spec.Containers, next.Spec.Containers, samePorts) ||
+		!slices.EqualFunc(old.Spec.InitContainers, next.Spec.InitContainers, samePorts)
+}
+
+func terminalPod(pod *core.Pod) bool {
+	return pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed
+}
+
 func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	// nodeController 会将 config 写入
 	conf := c.config.Load()
@@ -68,12 +101,14 @@ func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 		return ctrl.Result{}, nil
 	}
 
+	// An event received during compilation must remain pending for the next reconcile.
+	revision := c.revision.Load()
 	if c.rules == nil {
 		startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		rules, err := newRuleset(c.client, c.node, *conf)
 		if err == nil {
-			err = rules.reconcile(startup)
+			err = rules.reconcile(startup, revision)
 		}
 		if err != nil {
 			if ctx.Err() == nil {
@@ -83,7 +118,7 @@ func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 		}
 		c.rules = rules
 		c.onReady()
-	} else if err := c.rules.reconcile(ctx); err != nil && ctx.Err() == nil {
+	} else if err := c.rules.reconcile(ctx, revision); err != nil && ctx.Err() == nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Reconcile NetworkPolicy")
 	}
 
@@ -98,6 +133,8 @@ type ruleset struct {
 	client          client.Reader
 	host            string
 	applied         map[string]string
+	records         map[string]endpoint.Endpoint
+	revision        uint64
 }
 
 func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset, error) {
@@ -137,11 +174,35 @@ func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset
 		client: reader, applied: make(map[string]string)}, nil
 }
 
-func (c *ruleset) reconcile(ctx context.Context) error {
+func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
 	records, err := endpoint.Read(c.dir)
 	if err != nil {
 		return err
 	}
+	for path, ep := range records {
+		if ep.IP.Less(c.first) || c.last.Less(ep.IP) {
+			return fmt.Errorf("endpoint %s/%s IP %s is outside this node's pool", ep.Namespace, ep.Name, ep.IP)
+		}
+		// A netns can disappear even if CNI never removes the endpoint record.
+		if err := ep.CheckNetNSIdentity(); errors.Is(err, endpoint.ErrStaleNamespace) {
+			delete(records, path)
+		} else if err != nil {
+			return err
+		}
+	}
+	if c.records != nil && c.revision == revision && maps.Equal(c.records, records) {
+		return nil
+	}
+	// Do not skip a retry after a partial apply, even if the records revert.
+	c.records = nil
+	if err := c.sync(ctx, records); err != nil {
+		return err
+	}
+	c.records, c.revision = records, revision
+	return nil
+}
+
+func (c *ruleset) sync(ctx context.Context, records map[string]endpoint.Endpoint) error {
 	// Rule generation only reads these objects, including their labels and specs.
 	var namespaces core.NamespaceList
 	if err := c.client.List(ctx, &namespaces, client.UnsafeDisableDeepCopy); err != nil {
@@ -163,11 +224,16 @@ func (c *ruleset) reconcile(ctx context.Context) error {
 		p := &policies.Items[i]
 		s.policies[p.Namespace] = append(s.policies[p.Namespace], p)
 	}
+	localPods := make(map[client.ObjectKey]*core.Pod)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		if pod.Spec.NodeName == c.node {
+			localPods[client.ObjectKeyFromObject(pod)] = pod
+			continue
+		}
 		ip, err := netip.ParseAddr(pod.Status.PodIP)
-		if err == nil && c.cluster.Contains(ip) && !c.local.Contains(ip) && pod.Spec.NodeName != c.node && pod.Spec.NodeName != "" &&
-			safePod(pod) && pod.Status.Phase != core.PodSucceeded && pod.Status.Phase != core.PodFailed {
+		if err == nil && c.cluster.Contains(ip) && !c.local.Contains(ip) && pod.Spec.NodeName != "" &&
+			safePod(pod) && !terminalPod(pod) {
 			s.pods = append(s.pods, podIP{pod, ip})
 		}
 	}
@@ -175,11 +241,9 @@ func (c *ruleset) reconcile(ctx context.Context) error {
 	counts := make(map[netip.Addr]int)
 	live := make(map[string]ns.NetNS)
 	for path, ep := range records {
-		if ep.IP.Less(c.first) || c.last.Less(ep.IP) {
-			return fmt.Errorf("endpoint %s/%s IP %s is outside this node's pool", ep.Namespace, ep.Name, ep.IP)
-		}
 		n, err := ep.OpenNS()
 		if errors.Is(err, endpoint.ErrStaleNamespace) {
+			delete(records, path)
 			continue
 		}
 		if err != nil {
@@ -188,10 +252,8 @@ func (c *ruleset) reconcile(ctx context.Context) error {
 		defer n.Close()
 		live[path] = n
 		counts[ep.IP]++
-		var pod core.Pod
-		if err := c.client.Get(ctx, client.ObjectKey{Namespace: ep.Namespace, Name: ep.Name}, &pod, client.UnsafeDisableDeepCopy); err == nil &&
-			string(pod.UID) == ep.UID && pod.Spec.NodeName == c.node {
-			matches[path] = &pod
+		if pod := localPods[client.ObjectKey{Namespace: ep.Namespace, Name: ep.Name}]; pod != nil && string(pod.UID) == ep.UID {
+			matches[path] = pod
 		}
 	}
 	for path := range live {
@@ -230,8 +292,11 @@ func (c *ruleset) reconcile(ctx context.Context) error {
 		key := path + ":" + ep.Ticket
 		if c.applied[key] != script {
 			if err := n.Do(func(ns.NetNS) error { return applyRules(ctx, script) }); err != nil {
+				// A timed-out command may have committed before reporting failure.
+				delete(c.applied, key)
 				return fmt.Errorf("apply NetworkPolicy in %s/%s: %w", ep.Namespace, ep.Name, err)
 			}
+			c.applied[key] = script
 		}
 		applied[key] = script
 	}
@@ -239,6 +304,7 @@ func (c *ruleset) reconcile(ctx context.Context) error {
 	script := hostRules(c.pool, attachments)
 	if c.host != script {
 		if err := applyRules(ctx, script); err != nil {
+			c.host = ""
 			return err
 		}
 		c.host = script

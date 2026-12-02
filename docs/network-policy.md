@@ -110,7 +110,7 @@ xnetd 控制器与规则编译
 CNI ADD ── 写入 .json 端点登记 ───────────┘ (阻塞等待 .ready 确认后才放行 Pod)
 ```
 
-1. **策略编译**（[`controller.go`](../internal/policy/controller.go) · [`rules.go`](../internal/policy/rules.go)）：`xnetd` 的策略控制器监听 Pod、Namespace 和 NetworkPolicy，并每秒检查本地端点登记。它将标签选择器解析为具体的 IPv4 集合，结合端口与协议生成允许规则。同一 Pod 同一方向命中多条策略时，允许集合取**并集**。
+1. **策略编译**（[`controller.go`](../internal/policy/controller.go) · [`rules.go`](../internal/policy/rules.go)）：`xnetd` 监听 Pod、Namespace 和 NetworkPolicy，忽略不影响策略的更新（如 Pod 就绪状态或 NetworkPolicy 注解变化）。每秒轮询本地端点登记和 netns 身份；没有变更、也没有失败待重试时，不读取 Kubernetes 缓存或重算 ACL。需要编译时，从 informer 缓存读取完整资源，在同一轮内复用每个策略 peer 的匹配结果，再结合端口与协议生成允许规则。同一 Pod 同一方向命中多条策略时，允许集合取**并集**。
 2. **链内匹配逻辑**（[`nft.go`](../internal/policy/nft.go)）：
    - **未被该方向策略选中**：链内直接 `return`（默认放行）。
    - **已被选中**：先放行 `ct direction reply ct state { established, related }` 回包 → 依次匹配允许规则（命中即 `return`）→ 末尾兜底 `counter drop`。
@@ -119,7 +119,7 @@ CNI ADD ── 写入 .json 端点登记 ───────────┘ (�
    - `<hash>.json`：记录 Pod UID、IP、网卡名、netns 路径及设备号/inode。
    - `<hash>.ready`：`xnetd` 写回的本次接入就绪确认。
    - `DEL` 阶段会在归还 IP 之前撤下端点登记。
-4. **原子性与计数器边界**：单张表在一次 nftables 事务内原子替换，但**不同 Pod netns、宿主机及节点之间不是同一个事务**。每次重建表都会重置 `counter`，因此不能将丢包计数当作长期累计流量指标。
+4. **原子性与计数器边界**：仅在生成的脚本变化时才下发。当前下发粒度是整张表，在一次 nftables 事务内原子替换；**不同 Pod netns、宿主机及节点之间不是同一个事务**。每次重建表都会重置 `counter`，因此不能将丢包计数当作长期累计流量指标。
 
 ---
 
