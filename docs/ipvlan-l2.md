@@ -4,7 +4,7 @@
 
 | 配置项 | 值 |
 | --- | --- |
-| **部署清单** | [`script/kube-deploy/xnet-ipvlan.yaml`](../script/kube-deploy/xnet-ipvlan.yaml) |
+| **部署清单** | [`examples/k8s/xnet-ipvlan.yaml`](../examples/k8s/xnet-ipvlan.yaml) |
 | **关键启动参数** | `-stick-cni-type=ipvlan -stick-cni-mode=l2` |
 | **跨节点要求** | 节点父接口处于**同一二层网络**（共享父接口 MAC，无需底层支持多 MAC） |
 | **内核要求** | 支持 IPvLAN L2 与 TC `cls_flower`，且容器镜像与宿主机使用相同的 iptables 后端 |

@@ -34,9 +34,9 @@ XNet 提供三种数据面模式，**同一集群只能选择其中一种部署*
 
 | 模式 | 适用场景与跨节点方式 | 核心机制 | 当前验证状态 | 部署清单 |
 | --- | --- | --- | --- | --- |
-| **[macvlan bridge](docs/macvlan-bridge.md)** | 节点处于**同一二层网络**，且底层网络允许同一网口出现多个源 MAC | 宿主机 `xnet` 作为 Pod 真实默认网关；跨节点直接 ARP 互通 | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-macvlan.yaml`](script/kube-deploy/xnet-macvlan.yaml) |
-| **[ipvlan L2](docs/ipvlan-l2.md)** | 节点处于**同一二层网络**，但底层限制单网口多 MAC（子接口与父接口共享 MAC） | Pod 使用静态邻居指向虚拟网关，父接口通过 `tc` 重定向回宿主机 `xnet` | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-ipvlan.yaml`](script/kube-deploy/xnet-ipvlan.yaml) |
-| **[ipvlan L3S](docs/ipvlan-l3s.md)** | 节点三层直连，追求更简洁的数据面（无虚拟网关、无 TC） | 节点间通过 `host-gw` 路由转发（要求各节点 IPv4 InternalIP 在父接口上直接可达） | **双节点 netns 测试已通过**（覆盖 `ADD`/`DEL`、同/跨节点连通性、出口 SNAT、模拟 ClusterIP DNAT） | [`xnet-ipvlan-l3s.yaml`](script/kube-deploy/xnet-ipvlan-l3s.yaml) |
+| **[macvlan bridge](docs/macvlan-bridge.md)** | 节点处于**同一二层网络**，且底层网络允许同一网口出现多个源 MAC | 宿主机 `xnet` 作为 Pod 真实默认网关；跨节点直接 ARP 互通 | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-macvlan.yaml`](examples/k8s/xnet-macvlan.yaml) |
+| **[ipvlan L2](docs/ipvlan-l2.md)** | 节点处于**同一二层网络**，但底层限制单网口多 MAC（子接口与父接口共享 MAC） | Pod 使用静态邻居指向虚拟网关，父接口通过 `tc` 重定向回宿主机 `xnet` | 单机 Agent 冒烟测试已通过；真实 Pod 连通性待验收 | [`xnet-ipvlan.yaml`](examples/k8s/xnet-ipvlan.yaml) |
+| **[ipvlan L3S](docs/ipvlan-l3s.md)** | 节点三层直连，追求更简洁的数据面（无虚拟网关、无 TC） | 节点间通过 `host-gw` 路由转发（要求各节点 IPv4 InternalIP 在父接口上直接可达） | **双节点 netns 测试已通过**（覆盖 `ADD`/`DEL`、同/跨节点连通性、出口 SNAT、模拟 ClusterIP DNAT） | [`xnet-ipvlan-l3s.yaml`](examples/k8s/xnet-ipvlan-l3s.yaml) |
 
 > [!NOTE]
 > **当前限制**
@@ -85,12 +85,14 @@ kubectl --context=xnet-test -n kube-system rollout status daemonset/kube-xnet-ds
 
 #### 使用 YAML
 
-将所选清单中的 `image` 和 `-stick-cni-master` 改为实际值，并确认 `kubectl` 指向目标测试集群。以下以 **IPvLAN L2** 为例，其他模式替换 YAML 路径即可。只应用一份清单，不要对整个 `script/kube-deploy/` 目录执行 apply。
+将所选清单中的 `image` 和 `-stick-cni-master` 改为实际值，并确认 `kubectl` 指向目标测试集群。以下以 **IPvLAN L2** 为例，其他模式替换 YAML 路径即可。三份 XNet 基础清单只选一份，不要对整个 `examples/k8s/` 目录执行 `kubectl apply -f`。
 
 ```bash
-kubectl apply -f script/kube-deploy/xnet-ipvlan.yaml
+kubectl apply -f examples/k8s/xnet-ipvlan.yaml
 kubectl -n kube-system rollout status daemonset/kube-xnet-ds --timeout=2m
 ```
+
+使用 IPvLAN L3S 并按 [NetworkPolicy 指南](docs/network-policy.md#部署到测试集群)启用策略后，可在专用的 `demo` 测试命名空间单独试用 [`networkpolicy.yaml`](examples/k8s/networkpolicy.yaml)。
 
 ---
 

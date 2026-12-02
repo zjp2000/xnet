@@ -1,7 +1,7 @@
 GO ?= go
 export IMAGE_REPO ?= 192.168.20.1/xnet
 IMAGE ?= $(IMAGE_REPO):$(or $(shell git rev-parse --short HEAD 2>/dev/null),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
-K8S_MANIFEST ?= script/kube-deploy/xnet-ipvlan.yaml
+K8S_MANIFEST ?= examples/k8s/xnet-ipvlan.yaml
 K8S_CONTEXT ?=
 
 docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" $(or $(2),.)

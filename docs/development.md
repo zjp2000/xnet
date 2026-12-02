@@ -94,14 +94,14 @@ helm uninstall xnet --kube-context "$K8S_CONTEXT" -n kube-system --cascade=foreg
 以下为 YAML 安装方式，需要本机已安装 Docker 和 `kubectl`（无需提前在宿主机执行 `make build`）。请先确认所选清单中的 `-stick-cni-master` 与测试节点实际父网卡一致，然后在仓库根目录**任选以下一种模式**执行：
 
 ```bash
-# 1. 部署 IPvLAN L2（默认清单：script/kube-deploy/xnet-ipvlan.yaml）
+# 1. 部署 IPvLAN L2（默认清单：examples/k8s/xnet-ipvlan.yaml）
 make k8s-deploy K8S_CONTEXT=xnet-test
 
 # 2. 部署 macvlan bridge
-make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-macvlan.yaml
+make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=examples/k8s/xnet-macvlan.yaml
 
 # 3. 部署 IPvLAN L3S
-make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=script/kube-deploy/xnet-ipvlan-l3s.yaml
+make k8s-deploy K8S_CONTEXT=xnet-test K8S_MANIFEST=examples/k8s/xnet-ipvlan-l3s.yaml
 ```
 
 > [!IMPORTANT]

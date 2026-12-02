@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 chart=charts/xnet
-manifests=script/kube-deploy
+manifests=examples/k8s
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 printf 'resources: [manifest.yaml]\n' > "$tmp/kustomization.yaml"

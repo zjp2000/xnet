@@ -4,7 +4,7 @@
 
 | 配置项 | 值 |
 | --- | --- |
-| **部署清单** | [`script/kube-deploy/xnet-macvlan.yaml`](../script/kube-deploy/xnet-macvlan.yaml) |
+| **部署清单** | [`examples/k8s/xnet-macvlan.yaml`](../examples/k8s/xnet-macvlan.yaml) |
 | **关键启动参数** | `-stick-cni-type=macvlan -stick-cni-mode=bridge` |
 | **跨节点要求** | 节点父接口处于**同一二层网络**，且底层网络允许单个网口出现多个源 MAC |
 | **与其他模式对比** | [IPvLAN L2](ipvlan-l2.md)（共享 MAC + 虚拟网关 + TC） · [IPvLAN L3S](ipvlan-l3s.md)（三层 host-gw 路由） |

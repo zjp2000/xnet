@@ -4,7 +4,7 @@
 
 | 配置项 | 值 |
 | --- | --- |
-| **部署清单** | [`script/kube-deploy/xnet-ipvlan-l3s.yaml`](../script/kube-deploy/xnet-ipvlan-l3s.yaml) |
+| **部署清单** | [`examples/k8s/xnet-ipvlan-l3s.yaml`](../examples/k8s/xnet-ipvlan-l3s.yaml) |
 | **关键启动参数** | `-stick-cni-type=ipvlan -stick-cni-mode=l3s` |
 | **跨节点要求** | 所有节点的**首个 IPv4 InternalIP** 必须在父接口 `$PARENT` 上直接可达，且各节点 PodCIDR 互不重叠 |
 | **内核要求** | 开启 `CONFIG_IPVLAN_L3S` 及相应 conntrack / NAT 支持 |

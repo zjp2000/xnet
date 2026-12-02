@@ -7,7 +7,7 @@
 | **默认状态** | **Helm 默认开启**；普通 YAML 清单关闭，可用专用 Kustomize 覆盖清单启用 |
 | **适用数据面** | 仅支持 XNet 的 **IPv4 [IPvLAN L3S](ipvlan-l3s.md)** |
 | **底层实现** | 独立原生 nftables 表 `inet xnet_policy`（动态写入内核，不落盘 `/etc/nftables.conf`） |
-| **部署入口** | [Helm Chart](../charts/xnet/) 或 [Kustomize 覆盖清单](../script/kube-deploy/l3s-network-policy/kustomization.yaml) |
+| **部署入口** | [Helm Chart](../charts/xnet/) 或 [Kustomize 覆盖清单](../examples/k8s/l3s-network-policy/kustomization.yaml) |
 | **额外权限** | `xnetd` 需额外授予 `SYS_ADMIN` 及只读 RBAC；业务 Pod 须满足严格安全约束 |
 
 > [!WARNING]
@@ -180,41 +180,17 @@ table inet xnet_policy {
 
 ### 例 2：按标签与命名端口放行（Pod 直连 & ClusterIP）
 
-保留例 1，额外添加一对 Egress / Ingress 允许策略：
+在默认拒绝的基础上，需要成对放行：`client-to-web` 允许客户端访问同一命名空间中 Web Pod 的 TCP 命名端口 `http`；`web-from-client` 允许 Web Pod 接收同一命名空间中客户端发往 TCP 8080 的流量。
 
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: client-to-web
-  namespace: demo
-spec:
-  podSelector:
-    matchLabels: {role: client}
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - podSelector:
-            matchLabels: {role: web}
-      ports:
-        - {protocol: TCP, port: http}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: web-from-client
-  namespace: demo
-spec:
-  podSelector:
-    matchLabels: {role: web}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels: {role: client}
-      ports:
-        - {protocol: TCP, port: 8080}
+[`networkpolicy.yaml`](../examples/k8s/networkpolicy.yaml) 可一次应用这对策略。和例 1 不同，文件只对 `demo` 中带 `role: client` 或 `role: web` 标签的 Pod 默认拒绝入站与出站，并额外放行这两类 Pod 到集群 DNS 的 UDP/TCP 53。DNS 规则假设后端是由 XNet 接入、位于 `kube-system` 且带 `k8s-app: kube-dns` 标签的 Pod；如果集群的 DNS 部署不同，先核对实际后端。
+
+先在测试集群上[启用策略](#部署到测试集群)，并准备专用的 `demo` 命名空间和上文所述的 Pod（Web 容器须声明名为 `http` 的 TCP 8080 端口）。示例文件不会创建命名空间或工作负载。
+
+```bash
+kubectl --context=xnet-test apply -f examples/k8s/networkpolicy.yaml
 ```
+
+测试结束后，可用 `kubectl --context=xnet-test delete -f examples/k8s/networkpolicy.yaml` 删除这四条策略。
 
 XNet 将两个 Web Pod 的地址与 `http` 解析出的端口写入同一个三元组 set。以下是 **Node A 宿主机表**摘录；Pod netns 中的策略链同样引用 named set，但只包含本节点成员。
 
@@ -366,12 +342,12 @@ Chart 的策略挂载与 Kustomize 一致，使用 `/run/netns`；若 CRI 使用
 
 #### Kustomize
 
-1. 按测试环境修改基础清单 [`script/kube-deploy/xnet-ipvlan-l3s.yaml`](../script/kube-deploy/xnet-ipvlan-l3s.yaml) 中的镜像地址和父接口名称。
+1. 按测试环境修改基础清单 [`examples/k8s/xnet-ipvlan-l3s.yaml`](../examples/k8s/xnet-ipvlan-l3s.yaml) 中的镜像地址和父接口名称。
 2. 使用 Kustomize 策略覆盖清单渲染并部署（`--load-restrictor=LoadRestrictionsNone` 仅用于引用仓库内上一级目录的基础清单）：
 
 ```bash
 K8S_CONTEXT=xnet-test
-kubectl kustomize script/kube-deploy/l3s-network-policy --load-restrictor=LoadRestrictionsNone > /tmp/xnet-l3s-policy.yaml
+kubectl kustomize examples/k8s/l3s-network-policy --load-restrictor=LoadRestrictionsNone > /tmp/xnet-l3s-policy.yaml
 kubectl --context="$K8S_CONTEXT" apply -f /tmp/xnet-l3s-policy.yaml
 kubectl --context="$K8S_CONTEXT" -n kube-system rollout status daemonset/kube-xnet-ds
 ```
