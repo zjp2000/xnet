@@ -84,14 +84,16 @@ pods.append({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": pa + "-unsa
               "uid": "uid-" + pa + "-unsafe", "resourceVersion": "1"},
              "spec": {"nodeName": "a", "containers": [{"name": "app"}]}})
 ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "lab", "resourceVersion": "1"}}
-resources = {"/api/v1/nodes": ("v1", "Node", nodes), "/api/v1/pods": ("v1", "Pod", pods),
-             "/api/v1/namespaces": ("v1", "Namespace", [ns]),
-             "/apis/networking.k8s.io/v1/networkpolicies": ("networking.k8s.io/v1", "NetworkPolicy", None)}
+for kind, items in [("pods", pods), ("namespaces", [ns])]:
+    (Path(work) / (kind + ".json")).write_text(json.dumps({"rv": "1", "items": items}))
+resources = {"/api/v1/nodes": ("v1", "Node", nodes), "/api/v1/pods": ("v1", "Pod", "pods"),
+             "/api/v1/namespaces": ("v1", "Namespace", "namespaces"),
+             "/apis/networking.k8s.io/v1/networkpolicies": ("networking.k8s.io/v1", "NetworkPolicy", "policies")}
 
-def load(items):
-    if items is not None:
-        return "1", items
-    state = json.loads((Path(work) / "policies.json").read_text())
+def load(source):
+    if isinstance(source, list):
+        return "1", source
+    state = json.loads((Path(work) / (source + ".json")).read_text())
     return state["rv"], state["items"]
 
 networking_version = {"groupVersion": "networking.k8s.io/v1", "version": "v1"}
@@ -126,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
                         send("ADDED", obj)
                     send("BOOKMARK", {"apiVersion": api, "kind": kind, "metadata": {"resourceVersion": rv,
                                        "annotations": {"k8s.io/initial-events-end": "true"}}})
-                if source is not None:
+                if isinstance(source, list):
                     time.sleep(30)
                     return
                 old = {obj["metadata"]["name"]: obj for obj in items}
@@ -141,7 +143,8 @@ class Handler(BaseHTTPRequestHandler):
                             obj = old[name]; obj["metadata"]["resourceVersion"] = current
                             send("DELETED", obj)
                         for name, obj in new.items():
-                            send("MODIFIED" if name in old else "ADDED", obj)
+                            if old.get(name) != obj:
+                                send("MODIFIED" if name in old else "ADDED", obj)
                         rv, old = current, new
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -305,14 +308,21 @@ JSON
  {"name":"send","spec":{"podSelector":{"matchLabels":{"role":"client"}},"policyTypes":["Egress"],
    "egress":[{"to":[{"podSelector":{"matchLabels":{"role":"server"}}}],"ports":[{"port":"web"}]}]}},
  {"name":"receive","spec":{"podSelector":{"matchLabels":{"role":"server"}},"policyTypes":["Ingress"],
-   "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"client"}}}],"ports":[{"port":8081}]}]}}
+   "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"client"}}}],"ports":[{"port":"web"}]}]}}
 ]
 JSON
     update_policies 3 < "$work/allow-policies.json"
     check_paths allow
+    unchanged_chains() {
+        ip netns exec "$a" nft -a -s list chain inet xnet_policy host_out
+        ip netns exec "$pa" nft -a -s list chain inet xnet_policy incoming
+    }
+    unchanged_chains > "$work/chains-before.nft"
     jq 'map(if .name == "send" then .spec.egress[0].ports[0].port = "missing" else . end)' \
         "$work/allow-policies.json" | update_policies 4
     check_paths drop # Only an existing policy's spec changed.
+    unchanged_chains > "$work/chains-after.nft"
+    cmp -s "$work/chains-before.nft" "$work/chains-after.nft" || fail '策略变更重建了未修改的 nftables 链或规则'
     update_policies 5 < "$work/allow-policies.json"
     check_paths allow
     jq 'map(select(.name != "send"))' "$work/allow-policies.json" | update_policies 6
@@ -321,9 +331,52 @@ JSON
     check_paths allow
     jq 'map(select(.name != "receive"))' "$work/allow-policies.json" | update_policies 8
     check_paths drop # Ingress still denies despite allowed egress.
-    update_policies 9 <<<'[]'
+    update_policies 9 <<'JSON'
+[{"name":"lock","spec":{"podSelector":{"matchLabels":{"role":"locked"}},"policyTypes":["Egress"],
+  "egress":[{"to":[{"namespaceSelector":{"matchLabels":{"access":"open"}},"podSelector":{"matchLabels":{"role":"server"}}}],
+             "ports":[{"port":"web"}]}]}}]
+JSON
+    check_paths allow # Unselected client does not hit the isolation set.
+    nft_layouts() {
+        local ns
+        for ns in "$a" "$b" "$pa" "$pa2" "$pb"; do
+            ip netns exec "$ns" nft -a -s -t list table inet xnet_policy
+        done
+    }
+    nft_layouts > "$work/before.nft"
+    jq --arg pod "$pa" '.rv = "2" | (.items[] | select(.metadata.name == $pod) | .metadata) |=
+        (.resourceVersion = "2" | .labels.role = "locked")' "$work/pods.json" > "$work/pods.new"
+    mv "$work/pods.new" "$work/pods.json"
+    check_paths drop # Client entered the isolation set; its peer set is still empty.
+    nft_layouts > "$work/label.nft"
+    cmp -s "$work/before.nft" "$work/label.nft" || fail 'Pod 标签变化重建了 nftables 对象'
+    set_namespace_access() {
+        jq --arg rv "$1" --arg access "$2" '.rv = $rv | .items[0].metadata |=
+            (.resourceVersion = $rv | .labels.access = $access)' "$work/namespaces.json" > "$work/namespaces.new"
+        mv "$work/namespaces.new" "$work/namespaces.json"
+    }
+    set_namespace_access 2 open
+    check_paths allow # Namespace selector now admits both named-port servers.
+    set_namespace_access 3 closed
+    check_paths drop
+    nft_layouts > "$work/label.nft"
+    cmp -s "$work/before.nft" "$work/label.nft" || fail 'Namespace 标签变化重建了 nftables 对象'
+
+    # The idle audit must recover both a missing host table and an edited Pod table.
+    ip netns exec "$b" nft delete table inet xnet_policy
+    ip netns exec "$pa" nft flush chain inet xnet_policy outgoing
+    for ((i=0; i<160; i++)); do
+        if ip netns exec "$b" nft list chain inet xnet_policy host_in >/dev/null 2>&1 &&
+            ip netns exec "$pa" nft -s list chain inet xnet_policy outgoing | grep -q 'counter drop'; then
+            break
+        fi
+        sleep 0.25
+    done
+    (( i < 160 )) || fail '无 API 事件时未修复 nftables 规则漂移'
+    check_paths drop
+    update_policies 10 <<<'[]'
     check_paths allow
-    printf '通过：NetworkPolicy 默认拒绝、允许规则叠加、连接回包和删除恢复\n'
+    printf '通过：NetworkPolicy 默认拒绝、允许规则叠加、连接回包、链和成员增量更新、漂移修复和删除恢复\n'
 fi
 
 if [[ ${2:-} == --policy-hooks ]]; then

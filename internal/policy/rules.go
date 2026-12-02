@@ -1,8 +1,11 @@
 package policy
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,257 +17,256 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// nil means not isolated; non-nil (even empty) means default deny in that direction.
-type acl struct{ ingress, egress []string }
+type direction int
 
-var denyAll = acl{[]string{}, []string{}}
+const (
+	ingress direction = iota
+	egress
+)
 
-type podIP struct {
-	pod *core.Pod
-	ip  netip.Addr
+var targetAddr = [...]string{"ip daddr", "ip saddr"}
+var peerAddr = [...]string{"ip saddr", "ip daddr"}
+
+type namespaceRules struct {
+	allow    [2][]string
+	isolated [2]string
+	sets     map[string]string // name -> nft type
 }
 
-type snapshot struct {
-	pods       []podIP
-	namespaces map[string]labels.Set
-	policies   map[string][]*networking.NetworkPolicy
-	peers      map[peerKey]peer // one cache per snapshot, keyed by immutable policy entries
+func objectName(prefix, key string) string {
+	hash := sha256.Sum256([]byte(key))
+	return fmt.Sprintf("%s_%x", prefix, hash[:16])
 }
 
-func (s *snapshot) rules(pod *core.Pod) acl {
-	if pod == nil {
-		return denyAll
+func (s *policyIndex) useSet(p *namespaceRules, prefix string, match podMatch, proto core.Protocol, port string) string {
+	name := objectName(prefix, fmt.Sprintf("%q/%q/%q", match.key, proto, port))
+	if _, ok := s.sets[name]; !ok {
+		s.sets[name] = &policySet{match: match, proto: proto, port: port}
 	}
-	var out acl
-	for _, policy := range s.policies[pod.Namespace] {
-		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.PodSelector)
-		if err != nil {
-			return denyAll
+	kind := "ipv4_addr"
+	if port != "" {
+		kind += " . inet_proto . inet_service"
+	}
+	p.sets[name] = kind
+	return name
+}
+
+func (s *policyIndex) compilePoliciesIfChanged(policies []*networking.NetworkPolicy) {
+	slices.SortFunc(policies, func(a, b *networking.NetworkPolicy) int {
+		if n := cmp.Compare(a.Namespace, b.Namespace); n != 0 {
+			return n
 		}
-		if !selector.Matches(labels.Set(pod.Labels)) {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	if slices.EqualFunc(policies, s.policies, func(a, b *networking.NetworkPolicy) bool {
+		return a.Namespace == b.Namespace && a.Name == b.Name && reflect.DeepEqual(a.Spec, b.Spec)
+	}) {
+		return
+	}
+
+	// New set definitions need a fresh membership calculation, even for unchanged Pods.
+	*s = policyIndex{policies: policies, programs: make(map[string]*namespaceRules), sets: make(map[string]*policySet)}
+	for len(policies) != 0 {
+		namespace := policies[0].Namespace
+		end := 1
+		for end < len(policies) && policies[end].Namespace == namespace {
+			end++
+		}
+		s.programs[namespace] = s.compileNamespace(namespace, policies[:end])
+		policies = policies[end:]
+	}
+}
+
+func (s *policyIndex) compileNamespace(namespace string, policies []*networking.NetworkPolicy) *namespaceRules {
+	program := &namespaceRules{sets: make(map[string]string)}
+	var targets [2][]podMatch
+	for _, policy := range policies {
+		spec := &policy.Spec
+		selector, err := metav1.LabelSelectorAsSelector(&spec.PodSelector)
+		if err != nil {
+			// An invalid target selector must not silently remove isolation.
+			program = &namespaceRules{sets: make(map[string]string)}
+			all := localMatch(namespace, labels.Everything())
+			targets = [2][]podMatch{{all}, {all}}
+			break
+		}
+		target := localMatch(namespace, selector)
+		defaultTypes := len(spec.PolicyTypes) == 0
+		if defaultTypes || slices.Contains(spec.PolicyTypes, networking.PolicyTypeIngress) {
+			targets[ingress] = append(targets[ingress], target)
+			for _, rule := range spec.Ingress {
+				s.addAllows(program, ingress, target, namespace, rule.From, rule.Ports)
+			}
+		}
+		if slices.Contains(spec.PolicyTypes, networking.PolicyTypeEgress) || (defaultTypes && len(spec.Egress) > 0) {
+			targets[egress] = append(targets[egress], target)
+			for _, rule := range spec.Egress {
+				s.addAllows(program, egress, target, namespace, rule.To, rule.Ports)
+			}
+		}
+	}
+	for dir, matches := range targets {
+		if len(matches) == 0 {
 			continue
 		}
-		if slices.Contains(policy.Spec.PolicyTypes, networking.PolicyTypeIngress) || len(policy.Spec.PolicyTypes) == 0 {
-			if out.ingress == nil {
-				out.ingress = []string{}
-			}
-			for _, rule := range policy.Spec.Ingress {
-				out.ingress = append(out.ingress, s.allow(rule.From, rule.Ports, pod, true)...)
-			}
-		}
-		if slices.Contains(policy.Spec.PolicyTypes, networking.PolicyTypeEgress) || len(policy.Spec.PolicyTypes) == 0 && len(policy.Spec.Egress) > 0 {
-			if out.egress == nil {
-				out.egress = []string{}
-			}
-			for _, rule := range policy.Spec.Egress {
-				out.egress = append(out.egress, s.allow(rule.To, rule.Ports, pod, false)...)
-			}
-		}
+		program.isolated[dir] = s.useSet(program, "isolated", podMatch{
+			key: fmt.Sprintf("%q/%d", namespace, dir),
+			matches: func(p podIP, ns map[string]labels.Set) bool {
+				return slices.ContainsFunc(matches, func(m podMatch) bool { return m.matches(p, ns) })
+			},
+		}, "", "")
+		slices.Sort(program.allow[dir])
+		program.allow[dir] = slices.Compact(program.allow[dir])
 	}
-	slices.Sort(out.ingress)
-	slices.Sort(out.egress)
-	out.ingress = slices.Compact(out.ingress)
-	out.egress = slices.Compact(out.egress)
-	return out
+	return program
 }
 
-type peer struct {
-	match string
-	pods  []podIP
+func localMatch(namespace string, selector labels.Selector) podMatch {
+	return podMatch{
+		key: fmt.Sprintf("%q/%q", namespace, selector.String()),
+		matches: func(p podIP, _ map[string]labels.Set) bool {
+			return p.local && p.pod.Namespace == namespace && selector.Matches(labels.Set(p.pod.Labels))
+		},
+	}
 }
 
-type peerKey struct {
-	entry                *networking.NetworkPolicyPeer
-	namespace, direction string
+type peerMatch struct {
+	podMatch
+	literal string // nft address expression for IPBlock
 }
 
-func (s *snapshot) selectPeer(p *networking.NetworkPolicyPeer, namespace, direction string) (out peer) {
-	key := peerKey{p, namespace, direction}
-	if cached, ok := s.peers[key]; ok {
-		return cached
-	}
-	if s.peers == nil {
-		s.peers = make(map[peerKey]peer)
-	}
-	defer func() { s.peers[key] = out }()
-
-	if p.IPBlock != nil {
-		cidr, err := netip.ParsePrefix(p.IPBlock.CIDR)
-		if err != nil || !cidr.Addr().Is4() || p.PodSelector != nil || p.NamespaceSelector != nil {
-			return peer{}
+func selectPeer(peer networking.NetworkPolicyPeer, namespace, address string) peerMatch {
+	if peer.IPBlock != nil {
+		if peer.PodSelector != nil || peer.NamespaceSelector != nil {
+			return peerMatch{}
 		}
-		cidr = cidr.Masked()
-		var except []netip.Prefix
-		for _, entry := range p.IPBlock.Except {
-			prefix, err := netip.ParsePrefix(entry)
-			if err != nil || !cidr.Contains(prefix.Masked().Addr()) || prefix.Bits() <= cidr.Bits() {
-				return peer{}
-			}
-			except = append(except, prefix.Masked())
-		}
-		out.match = direction + " " + cidr.String() + " "
-		for _, prefix := range except {
-			out.match += direction + " != " + prefix.String() + " "
-		}
-		for _, p := range s.pods {
-			if cidr.Contains(p.ip) && !slices.ContainsFunc(except, func(n netip.Prefix) bool { return n.Contains(p.ip) }) {
-				out.pods = append(out.pods, p)
-			}
-		}
-		return out
+		return selectIPBlock(peer.IPBlock, address)
 	}
-	if p.PodSelector == nil && p.NamespaceSelector == nil {
-		return peer{}
+	if peer.PodSelector == nil && peer.NamespaceSelector == nil {
+		return peerMatch{}
 	}
-	podLabels, namespaceLabels := labels.Everything(), labels.Everything()
-	var err error
-	if p.PodSelector != nil {
-		podLabels, err = metav1.LabelSelectorAsSelector(p.PodSelector)
+	podSelector := labels.Everything()
+	if peer.PodSelector != nil {
+		var err error
+		podSelector, err = metav1.LabelSelectorAsSelector(peer.PodSelector)
 		if err != nil {
-			return peer{}
+			return peerMatch{}
 		}
 	}
-	if p.NamespaceSelector != nil {
-		namespaceLabels, err = metav1.LabelSelectorAsSelector(p.NamespaceSelector)
-		if err != nil {
-			return peer{}
-		}
+	if peer.NamespaceSelector == nil {
+		return peerMatch{podMatch: podMatch{
+			key: fmt.Sprintf("scope:%q/%q", namespace, podSelector.String()),
+			matches: func(p podIP, _ map[string]labels.Set) bool {
+				return p.pod.Namespace == namespace && podSelector.Matches(labels.Set(p.pod.Labels))
+			},
+		}}
 	}
-	for _, pIP := range s.pods {
-		ns := pIP.pod.Namespace
-		nsLabels, found := s.namespaces[ns]
-		if (p.NamespaceSelector == nil && ns == namespace || p.NamespaceSelector != nil && found && namespaceLabels.Matches(nsLabels)) && podLabels.Matches(labels.Set(pIP.pod.Labels)) {
-			out.pods = append(out.pods, pIP)
-		}
+	nsSelector, err := metav1.LabelSelectorAsSelector(peer.NamespaceSelector)
+	if err != nil {
+		return peerMatch{}
 	}
-	if len(out.pods) != 0 {
-		out.match = addressMatch(direction, out.pods)
-	}
-	return out
+	return peerMatch{podMatch: podMatch{
+		key:                 fmt.Sprintf("selectors:%q/%q", nsSelector.String(), podSelector.String()),
+		usesNamespaceLabels: true,
+		matches: func(p podIP, ns map[string]labels.Set) bool {
+			nsLabels, found := ns[p.pod.Namespace]
+			return found && nsSelector.Matches(nsLabels) && podSelector.Matches(labels.Set(p.pod.Labels))
+		},
+	}}
 }
 
-func addressMatch(direction string, pods []podIP) string {
-	addrs := make([]string, 0, len(pods))
-	for _, p := range pods {
-		addrs = append(addrs, p.ip.String())
+func selectIPBlock(block *networking.IPBlock, address string) peerMatch {
+	cidr, err := netip.ParsePrefix(block.CIDR)
+	if err != nil || !cidr.Addr().Is4() {
+		return peerMatch{}
 	}
-	slices.Sort(addrs)
-	return direction + " { " + strings.Join(slices.Compact(addrs), ", ") + " } "
+	cidr = cidr.Masked()
+	var except []netip.Prefix
+	for _, entry := range block.Except {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil || !cidr.Contains(prefix.Masked().Addr()) || prefix.Bits() <= cidr.Bits() {
+			return peerMatch{}
+		}
+		except = append(except, prefix.Masked())
+	}
+	slices.SortFunc(except, netip.Prefix.Compare)
+	except = slices.Compact(except)
+	key, literal := "cidr:"+cidr.String(), address+" "+cidr.String()+" "
+	for _, prefix := range except {
+		key += "/" + prefix.String()
+		literal += address + " != " + prefix.String() + " "
+	}
+	return peerMatch{podMatch: podMatch{key: key, matches: func(p podIP, _ map[string]labels.Set) bool {
+		return cidr.Contains(p.ip) && !slices.ContainsFunc(except, func(n netip.Prefix) bool { return n.Contains(p.ip) })
+	}}, literal: literal}
 }
 
-func (s *snapshot) allow(peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort, pod *core.Pod, ingress bool) []string {
-	direction := "ip daddr"
-	if ingress {
-		direction = "ip saddr"
-	}
-	var selected []peer
+func (s *policyIndex) addAllows(p *namespaceRules, dir direction, target podMatch, namespace string, peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort) {
 	if len(peers) == 0 {
-		selected = []peer{{pods: s.pods}}
+		anyPeer := peerMatch{podMatch: podMatch{key: "any", matches: func(podIP, map[string]labels.Set) bool { return true }}}
+		s.addPeerAllows(p, dir, target, anyPeer, ports)
+		return
 	}
-	for i := range peers {
-		if group := s.selectPeer(&peers[i], pod.Namespace, direction); group.match != "" {
-			selected = append(selected, group)
+	for _, peer := range peers {
+		match := selectPeer(peer, namespace, peerAddr[dir])
+		if match.matches != nil {
+			s.addPeerAllows(p, dir, target, match, ports)
 		}
 	}
-	var out []string
-	for _, group := range selected {
-		if len(ports) == 0 {
-			out = append(out, group.match)
+}
+
+func (s *policyIndex) addPeerAllows(p *namespaceRules, dir direction, target podMatch, peer peerMatch, ports []networking.NetworkPolicyPort) {
+	targetExpr := func() string {
+		return targetAddr[dir] + " @" + s.useSet(p, "target", target, "", "") + " "
+	}
+	peerExpr := func() string {
+		if peer.literal != "" || peer.key == "any" {
+			return peer.literal
 		}
-		for _, p := range ports {
-			proto := core.ProtocolTCP
-			if p.Protocol != nil {
-				proto = *p.Protocol
+		return peerAddr[dir] + " @" + s.useSet(p, "peer", peer.podMatch, "", "") + " "
+	}
+	add := func(expr string) {
+		p.allow[dir] = append(p.allow[dir], expr+"return")
+	}
+	if len(ports) == 0 {
+		add(targetExpr() + peerExpr())
+	}
+	for _, port := range ports {
+		proto := core.ProtocolTCP
+		if port.Protocol != nil {
+			proto = *port.Protocol
+		}
+		if proto != core.ProtocolTCP && proto != core.ProtocolUDP && proto != core.ProtocolSCTP {
+			continue
+		}
+		protoName := strings.ToLower(string(proto))
+		switch {
+		case port.Port == nil && port.EndPort == nil:
+			add(targetExpr() + peerExpr() + "meta l4proto " + protoName + " ")
+		case port.Port != nil && port.Port.Type == intstr.Int:
+			start, end := port.Port.IntVal, port.Port.IntVal
+			if port.EndPort != nil {
+				end = *port.EndPort
 			}
-			if proto != core.ProtocolTCP && proto != core.ProtocolUDP && proto != core.ProtocolSCTP {
+			if start < 1 || end < start || end > 65535 {
 				continue
 			}
-			protoName := strings.ToLower(string(proto))
-			switch {
-			case p.Port == nil && p.EndPort == nil:
-				out = append(out, group.match+"meta l4proto "+protoName+" ")
-			case p.Port != nil && p.Port.Type == intstr.Int:
-				start, end := p.Port.IntVal, p.Port.IntVal
-				if p.EndPort != nil {
-					end = *p.EndPort
-				}
-				if start < 1 || end < start || end > 65535 {
-					continue
-				}
-				port := strconv.Itoa(int(start))
-				if end != start {
-					port += "-" + strconv.Itoa(int(end))
-				}
-				out = append(out, group.match+protoName+" dport "+port+" ")
-			case p.Port != nil && p.Port.Type == intstr.String && p.EndPort == nil:
-				if ingress {
-					for _, port := range namedPorts(pod, p.Port.StrVal, proto) {
-						out = append(out, fmt.Sprintf("%s%s dport %d ", group.match, protoName, port))
-					}
-					continue
-				}
-				byPort := make(map[int32][]podIP)
-				for _, dst := range group.pods {
-					for _, port := range namedPorts(dst.pod, p.Port.StrVal, proto) {
-						byPort[port] = append(byPort[port], dst)
-					}
-				}
-				for port, pods := range byPort {
-					out = append(out, fmt.Sprintf("%s%s dport %d ", addressMatch(direction, pods), protoName, port))
-				}
+			number := strconv.Itoa(int(start))
+			if end != start {
+				number += "-" + strconv.Itoa(int(end))
+			}
+			add(targetExpr() + peerExpr() + protoName + " dport " + number + " ")
+		case port.Port != nil && port.Port.Type == intstr.String && port.Port.StrVal != "" && port.EndPort == nil:
+			// Named ports belong to the destination: the target on ingress, the peer on egress.
+			l4 := "meta l4proto " + protoName + " "
+			const tuple = " . meta l4proto . th dport @"
+			if dir == ingress {
+				name := s.useSet(p, "target_port", target, proto, port.Port.StrVal)
+				add(l4 + targetAddr[dir] + tuple + name + " " + peerExpr())
+			} else {
+				name := s.useSet(p, "peer_port", peer.podMatch, proto, port.Port.StrVal)
+				add(targetExpr() + l4 + peerAddr[dir] + tuple + name + " ")
 			}
 		}
 	}
-	return out
-}
-
-func restartableInit(c core.Container) bool {
-	return c.RestartPolicy != nil && *c.RestartPolicy == core.ContainerRestartPolicyAlways
-}
-
-func namedPorts(pod *core.Pod, name string, proto core.Protocol) (ports []int32) {
-	add := func(c core.Container) {
-		for _, p := range c.Ports {
-			if p.Name == name && (p.Protocol == proto || p.Protocol == "" && proto == core.ProtocolTCP) && p.ContainerPort > 0 && p.ContainerPort <= 65535 {
-				ports = append(ports, p.ContainerPort)
-			}
-		}
-	}
-	for _, c := range pod.Spec.Containers {
-		add(c)
-	}
-	for _, c := range pod.Spec.InitContainers {
-		if restartableInit(c) {
-			add(c)
-		}
-	}
-	return ports
-}
-
-func safePod(p *core.Pod) bool {
-	if p == nil || p.Spec.HostNetwork || len(p.Spec.Containers) == 0 {
-		return false
-	}
-	// AF_PACKET can bypass IP OUTPUT; workloads must not hold NET_RAW or NET_ADMIN.
-	safe := func(ctx *core.SecurityContext) bool {
-		if ctx == nil || ctx.Privileged != nil && *ctx.Privileged || ctx.Capabilities == nil {
-			return false
-		}
-		return slices.Contains(ctx.Capabilities.Drop, "ALL") && !slices.ContainsFunc(ctx.Capabilities.Add, func(capability core.Capability) bool {
-			return capability != "NET_BIND_SERVICE"
-		})
-	}
-	for _, containers := range [][]core.Container{p.Spec.InitContainers, p.Spec.Containers} {
-		for _, c := range containers {
-			if !safe(c.SecurityContext) {
-				return false
-			}
-		}
-	}
-	for _, c := range p.Spec.EphemeralContainers {
-		if !safe(c.SecurityContext) {
-			return false
-		}
-	}
-	return true
 }

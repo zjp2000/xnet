@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/containernetworking/plugins/pkg/ns"
 	core "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -74,8 +76,8 @@ func (r *listCounter) List(context.Context, client.ObjectList, ...client.ListOpt
 func TestRulesetSkipsIdlePollAndRetries(t *testing.T) {
 	reader := &listCounter{}
 	pool := "10.0.0.2-10.0.0.5"
-	c := ruleset{client: reader, dir: t.TempDir(), pool: pool, host: hostRules(pool, nil),
-		first: netip.MustParseAddr("10.0.0.2"), last: netip.MustParseAddr("10.0.0.5")}
+	c := ruleset{client: reader, dir: t.TempDir(), pool: pool, host: appliedTable{state: (&policyIndex{}).hostRules(pool)},
+		nextAudit: time.Now().Add(policyAuditInterval), first: netip.MustParseAddr("10.0.0.2"), last: netip.MustParseAddr("10.0.0.5")}
 	reconcile := func(revision uint64, wantLists int) {
 		t.Helper()
 		reader.lists = 0
@@ -104,4 +106,57 @@ func TestRulesetSkipsIdlePollAndRetries(t *testing.T) {
 	reader.err = nil
 	reconcile(1, 3) // retry even without another event
 	reconcile(1, 0)
+}
+
+type testNetNS struct {
+	ns.NetNS
+	err error
+}
+
+func (n testNetNS) Do(run func(ns.NetNS) error) error {
+	if n.err != nil {
+		return n.err
+	}
+	return run(n)
+}
+
+func TestReadyRequiresPodAndHostTransactions(t *testing.T) {
+	// Never call the real nft from a unit test.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "nft"), []byte(`#!/bin/sh
+case "$1" in
+    -s) echo 'stateless table';;
+    -f) if grep -q 'add chain inet xnet_policy host_in' && [ "$FAIL_HOST" = 1 ]; then exit 1; fi;;
+    *) exit 2;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	pod := policyPod("lab", "web", "10.0.0.2", true, 80)
+	path := filepath.Join(t.TempDir(), "endpoint")
+	records := map[string]endpoint.Endpoint{path: {Namespace: "lab", IP: pod.ip, IfName: "eth0", Ticket: "ticket"}}
+	c := ruleset{pool: "10.0.0.2-10.0.0.5", index: policyIndex{pods: map[netip.Addr]podIP{pod.ip: pod}}, applied: make(map[string]appliedTable)}
+	live := map[string]ns.NetNS{path: testNetNS{err: errors.New("pod write failed")}}
+	wantNoAck := func() {
+		t.Helper()
+		if err := c.apply(t.Context(), records, live, false); err == nil {
+			t.Fatal("expected an apply error")
+		}
+		if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("acknowledgement exists after apply error: %v", err)
+		}
+	}
+	wantNoAck()
+	live[path] = testNetNS{}
+	t.Setenv("FAIL_HOST", "1")
+	wantNoAck()
+	t.Setenv("FAIL_HOST", "0")
+	if err := c.apply(t.Context(), records, live, false); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := os.ReadFile(path + ".ready")
+	if err != nil || string(ack) != "ok:ticket" {
+		t.Fatalf("acknowledgement = %q, %v", ack, err)
+	}
 }

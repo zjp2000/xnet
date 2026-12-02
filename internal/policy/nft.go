@@ -2,102 +2,218 @@ package policy
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
-	"net/netip"
+	"maps"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/zjp2000/xnet/internal/policy/endpoint"
+	"github.com/containernetworking/plugins/pkg/ns"
+	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-const table = "inet xnet_policy"
+const (
+	tableFamily = "inet"
+	tableName   = "xnet_policy"
+	table       = tableFamily + " " + tableName
+)
 
-func replaceTable() *strings.Builder {
-	b := new(strings.Builder)
-	fmt.Fprintf(b, "add table %[1]s\ndelete table %[1]s\nadd table %[1]s\n", table)
-	return b
+type elements struct {
+	entries map[string]string // element key -> verdict (empty for a set)
 }
 
-func chain(b *strings.Builder, name, hook string) {
-	fmt.Fprintf(b, "add chain %s %s", table, name)
-	if hook != "" {
-		fmt.Fprintf(b, " { type filter hook %s priority filter; policy accept; }", hook)
+func (e *elements) entriesOrEmpty() map[string]string {
+	if e == nil {
+		return nil
 	}
-	b.WriteByte('\n')
+	return e.entries
 }
 
-func rule(b *strings.Builder, name, format string, args ...any) {
-	fmt.Fprintf(b, "add rule %s %s ", table, name)
-	fmt.Fprintf(b, format, args...)
-	b.WriteByte('\n')
+type nftChain struct {
+	hook  string
+	rules []string
 }
 
-func writeACL(b *strings.Builder, name string, allow []string) {
-	chain(b, name, "")
-	if allow == nil {
-		rule(b, name, "return")
+type nftSet struct {
+	kind, typ string // set or map, and its nft type
+	elements  *elements
+}
+
+type nftState struct {
+	chains map[string]*nftChain
+	sets   map[string]nftSet
+}
+
+func (next nftState) canUpdate(previous nftState) bool {
+	for name, chain := range next.chains {
+		if old := previous.chains[name]; old != nil && old.hook != chain.hook {
+			return false
+		}
+	}
+	for name, set := range next.sets {
+		if old, ok := previous.sets[name]; ok && (old.kind != set.kind || old.typ != set.typ) {
+			return false
+		}
+	}
+	return previous.chains != nil
+}
+
+func (next nftState) script(previous nftState) string {
+	var b strings.Builder
+	if !next.canUpdate(previous) {
+		fmt.Fprintf(&b, "add table %[1]s\ndelete table %[1]s\nadd table %[1]s\n", table)
+		previous = nftState{}
+	}
+	chainNames := slices.Sorted(maps.Keys(previous.chains))
+	setNames := slices.Sorted(maps.Keys(previous.sets))
+	var changed []string
+	for _, name := range slices.Sorted(maps.Keys(next.chains)) {
+		chain := next.chains[name]
+		if old := previous.chains[name]; old == nil {
+			fmt.Fprintf(&b, "add chain %s %s", table, name)
+			if chain.hook != "" {
+				fmt.Fprintf(&b, " { type filter hook %s priority filter; policy accept; }", chain.hook)
+			}
+			b.WriteByte('\n')
+		} else if slices.Equal(chain.rules, old.rules) {
+			continue
+		} else {
+			fmt.Fprintf(&b, "flush chain %s %s\n", table, name)
+		}
+		changed = append(changed, name)
+	}
+	// Remove references from old rules and verdict maps before deleting their targets.
+	for _, name := range chainNames {
+		if next.chains[name] == nil {
+			fmt.Fprintf(&b, "flush chain %s %s\n", table, name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(next.sets)) {
+		set := next.sets[name]
+		old, ok := previous.sets[name]
+		if !ok {
+			fmt.Fprintf(&b, "add %s %s %s { type %s; }\n", set.kind, table, name, set.typ)
+		}
+		writeElementDiff(&b, name, set.elements, old.elements)
+	}
+	for _, name := range setNames {
+		if _, ok := next.sets[name]; !ok {
+			fmt.Fprintf(&b, "delete %s %s %s\n", previous.sets[name].kind, table, name)
+		}
+	}
+	for _, name := range chainNames {
+		if next.chains[name] == nil {
+			fmt.Fprintf(&b, "delete chain %s %s\n", table, name)
+		}
+	}
+	for _, name := range changed {
+		for _, rule := range next.chains[name].rules {
+			fmt.Fprintf(&b, "add rule %s %s %s\n", table, name, rule)
+		}
+	}
+	return b.String()
+}
+
+func writeElementDiff(b *strings.Builder, name string, next, previous *elements) {
+	if next == previous {
 		return
 	}
-	rule(b, name, "ct direction reply ct state { established, related } return")
-	for _, match := range allow {
-		rule(b, name, "%sreturn", match)
+	want, have := next.entriesOrEmpty(), previous.entriesOrEmpty()
+	var remove, add []string
+	for key, value := range have {
+		if other, ok := want[key]; !ok || value != other {
+			remove = append(remove, key)
+		}
 	}
-	rule(b, name, "counter drop")
-}
-
-type attachment struct {
-	ip netip.Addr
-	acl
-}
-
-func hostRules(pool string, endpoints []attachment) string {
-	b := replaceTable()
-	chain(b, "incoming", "")
-	chain(b, "outgoing", "")
-	for i, ep := range endpoints {
-		in, out := fmt.Sprintf("in%d", i), fmt.Sprintf("out%d", i)
-		writeACL(b, in, ep.ingress)
-		writeACL(b, out, ep.egress)
-		rule(b, "incoming", "ip daddr %s goto %s", ep.ip, in)
-		rule(b, "outgoing", "ip saddr %s goto %s", ep.ip, out)
+	for key, value := range want {
+		if other, ok := have[key]; !ok || value != other {
+			if value != "" {
+				key += " : " + value
+			}
+			add = append(add, key)
+		}
 	}
-	// Unregistered or rejected Pod IPs must not inherit another Pod's ACL.
-	rule(b, "incoming", "counter drop")
-	rule(b, "outgoing", "counter drop")
-	chain(b, "host_in", "input")
-	chain(b, "host_fwd", "forward")
-	chain(b, "host_out", "output")
-	rule(b, "host_in", "ip daddr %s jump incoming", pool)
-	rule(b, "host_fwd", "ip daddr %s jump incoming", pool)
-	rule(b, "host_out", "ip saddr %s fib daddr type != local jump outgoing", pool)
-	// OUTPUT is after Service DNAT but before XNet's local hairpin SNAT.
-	rule(b, "host_out", "ip saddr %s ip daddr %s jump incoming", pool, pool)
-	return b.String()
+	writeElements(b, "delete", name, remove)
+	writeElements(b, "add", name, add)
 }
 
-func podRules(pool string, ep endpoint.Endpoint, acl acl) string {
-	b := replaceTable()
-	writeACL(b, "incoming", acl.ingress)
-	writeACL(b, "outgoing", acl.egress)
-	chain(b, "pod_in", "input")
-	chain(b, "pod_out", "output")
-	rule(b, "pod_in", "iifname %q meta nfproto ipv6 drop", ep.IfName)
-	rule(b, "pod_out", "oifname %q meta nfproto ipv6 drop", ep.IfName)
-	rule(b, "pod_out", "oifname %q ip saddr != %s counter drop", ep.IfName, ep.IP)
-	// Only direct Pod-to-Pod traffic needs the Pod netns ACL. Other paths use the node ACL.
-	rule(b, "pod_in", "iifname %q ip saddr %s jump incoming", ep.IfName, pool)
-	rule(b, "pod_out", "oifname %q ip daddr %s jump outgoing", ep.IfName, pool)
-	return b.String()
+func writeElements(b *strings.Builder, op, name string, elements []string) {
+	if len(elements) != 0 {
+		slices.Sort(elements)
+		fmt.Fprintf(b, "%s element %s %s { %s }\n", op, table, name, strings.Join(elements, ", "))
+	}
 }
 
-func applyRules(ctx context.Context, script string) error {
+type appliedTable struct {
+	state  nftState
+	digest [sha256.Size]byte
+}
+
+func (a *appliedTable) sync(ctx context.Context, n ns.NetNS, next nftState, audit bool) error {
+	script := next.script(a.state)
+	if script == "" && !audit {
+		a.state = next
+		return nil
+	}
+	apply := func(ns.NetNS) error {
+		if a.state.chains != nil {
+			digest, err := tableDigest(ctx)
+			if err != nil || digest != a.digest {
+				netns := "host"
+				if n != nil {
+					netns = n.Path()
+				}
+				ctrl.LoggerFrom(ctx).Info("Rebuilding NetworkPolicy table after failed verification", "netns", netns, "error", err)
+				script = next.script(nftState{})
+			}
+		}
+		if script == "" {
+			a.state = next
+			return nil
+		}
+		if _, err := runNFT(ctx, script, "-f", "-"); err != nil {
+			return err
+		}
+		// shortcut: a readback is not part of the write transaction; use a change monitor if external writers must be tracked concurrently.
+		digest, err := tableDigest(ctx)
+		if err != nil {
+			return err
+		}
+		*a = appliedTable{state: next, digest: digest}
+		return nil
+	}
+	var err error
+	if n == nil {
+		err = apply(nil)
+	} else {
+		err = n.Do(apply)
+	}
+	if err != nil {
+		// A timed-out command may have committed before reporting failure.
+		*a = appliedTable{}
+	}
+	return err
+}
+
+func tableDigest(ctx context.Context) ([sha256.Size]byte, error) {
+	// Ignore packet/byte counts, but include rules and all set/map members.
+	out, err := runNFT(ctx, "", "-s", "list", "table", tableFamily, tableName)
+	return sha256.Sum256(out), err
+}
+
+func runNFT(ctx context.Context, script string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd := exec.CommandContext(ctx, "nft", args...)
 	cmd.Stdin = strings.NewReader(script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("nft %s transaction: %w: %s", table, err, strings.TrimSpace(string(out)))
+	out, err := cmd.Output()
+	if err != nil {
+		if e, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("nft %s on %s: %w: %s", strings.Join(args, " "), table, err, strings.TrimSpace(string(e.Stderr)))
+		}
+		return nil, fmt.Errorf("nft %s on %s: %w", strings.Join(args, " "), table, err)
 	}
-	return nil
+	return out, nil
 }
