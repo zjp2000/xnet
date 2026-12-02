@@ -152,6 +152,7 @@ type appliedTable struct {
 }
 
 func (a *appliedTable) sync(ctx context.Context, n ns.NetNS, next nftState, audit bool) error {
+	// next 把期望状态和上次应用的状态 previous 的差异翻译成 nft 文本
 	script := next.script(a.state)
 	if script == "" && !audit {
 		a.state = next

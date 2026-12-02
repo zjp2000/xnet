@@ -133,6 +133,7 @@ func safePod(p *core.Pod) bool {
 }
 
 func (c *policyController) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	// conf 用于确定当前节点的网络是否准备好了。 nil 说明没准备好直接返回。
 	conf := c.config.Load()
 	if conf == nil || ctx.Err() != nil {
 		return ctrl.Result{}, nil
@@ -181,10 +182,12 @@ type ruleset struct {
 }
 
 func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset, error) {
+	// 计算本节点实际可分配的 PodIP 范围
 	first, last, _, _, _, err := subnet.NetworkInfo(&conf)
 	if err != nil {
 		return nil, err
 	}
+	// 探测 setns 是否可用, 能否进入 pod 的 netns
 	host, err := ns.GetCurrentNS()
 	if err != nil {
 		return nil, err
@@ -194,6 +197,8 @@ func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset
 	if err != nil {
 		return nil, fmt.Errorf("NetworkPolicy needs setns (CAP_SYS_ADMIN and a compatible seccomp profile): %w", err)
 	}
+
+	// 准备 policyDir
 	if err := os.MkdirAll(conf.PolicyDir, 0700); err != nil {
 		return nil, err
 	}
@@ -226,6 +231,7 @@ func newRuleset(reader client.Reader, node string, conf subnet.Config) (*ruleset
 }
 
 func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
+	// records 记录本机运行的 pod 信息。 从 policyDir 获取
 	records, err := c.readEndpointRecords()
 	if err != nil {
 		return err
@@ -237,6 +243,7 @@ func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
 	}
 
 	// Do not skip a retry after a partial apply, even if the records revert.
+	// 打开有效 pod 的 netns
 	c.records = nil
 	netnsByPath := make(map[string]ns.NetNS, len(records))
 	for path, ep := range records {
@@ -255,13 +262,16 @@ func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
 	}
 
 	if refreshIndex {
+		// 获取集群中的 policies  ns  pods 存到 input
 		input, err := c.readPolicyInput(ctx, records)
 		if err != nil {
 			return err
 		}
+		// 更新本地的规则
 		c.index.update(input.policies, input.pods, input.namespaces)
 		c.rejected = input.rejected
 	}
+	// 真正把规则同步到  nftables
 	if err := c.apply(ctx, records, netnsByPath, auditDue); err != nil {
 		return err
 	}
@@ -273,10 +283,12 @@ func (c *ruleset) reconcile(ctx context.Context, revision uint64) error {
 }
 
 func (c *ruleset) readEndpointRecords() (map[string]endpoint.Endpoint, error) {
+	// 从 policyDir 读取 endpoint 信息保存到 records
 	records, err := endpoint.Read(c.dir)
 	if err != nil {
 		return nil, err
 	}
+	// 检查每个 endpoint 是否有效
 	for path, ep := range records {
 		if ep.IP.Less(c.first) || c.last.Less(ep.IP) {
 			return nil, fmt.Errorf("endpoint %s/%s IP %s is outside this node's pool", ep.Namespace, ep.Name, ep.IP)
@@ -320,6 +332,7 @@ func (c *ruleset) readPolicyInput(ctx context.Context, records map[string]endpoi
 	for i := range policies.Items {
 		policyList = append(policyList, &policies.Items[i])
 	}
+	// 保存本地 pod 和远端 pod。通过 ip 索引
 	eligible := make(map[netip.Addr]podIP)
 	addPod := func(ip netip.Addr, pod *core.Pod, local bool) {
 		// Conflicting IP identities must never supply a selector-based allow rule.
@@ -329,6 +342,8 @@ func (c *ruleset) readPolicyInput(ctx context.Context, records map[string]endpoi
 		}
 		eligible[ip] = podIP{pod: pod, ip: ip, local: local}
 	}
+	// 筛选出远端 pod 和 本机 pod
+	// 将远端 pod 纳入索引
 	localPods := make(map[client.ObjectKey]*core.Pod)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -347,6 +362,7 @@ func (c *ruleset) readPolicyInput(ctx context.Context, records map[string]endpoi
 	for _, ep := range records {
 		counts[ep.IP]++
 	}
+	// 将本地 pod 纳入索引
 	rejected := make(map[string]bool)
 	for path, ep := range records {
 		pod := localPods[client.ObjectKey{Namespace: ep.Namespace, Name: ep.Name}]
@@ -376,6 +392,7 @@ func (c *ruleset) apply(ctx context.Context, records map[string]endpoint.Endpoin
 		}
 		key := path + ":" + ep.Ticket
 		state := c.applied[key]
+		// state.sync 同步 pod netns 中的 nft policy 到期望状态
 		if err := state.sync(ctx, netns, c.index.podRules(c.pool, ep, approved), audit); err != nil {
 			delete(c.applied, key)
 			return fmt.Errorf("apply NetworkPolicy in %s/%s: %w", ep.Namespace, ep.Name, err)
