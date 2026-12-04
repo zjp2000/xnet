@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type direction int
@@ -46,14 +47,31 @@ func objectName(prefix, key string) string {
 	return fmt.Sprintf("%s_%x", prefix, hash[:16])
 }
 
+func namespaceObjectName(prefix, namespace string) string {
+	if len(validation.IsDNS1123Label(namespace)) == 0 {
+		return prefix + "_" + namespace
+	}
+	return objectName(prefix+"_", namespace)
+}
+
+func setNameHint(value string) string {
+	hint := strings.Join(strings.FieldsFunc(value, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+	}), "_")
+	return strings.TrimRight(hint[:min(len(hint), 48)], "_")
+}
+
 func (s policySets) useSet(p *namespaceRules, prefix string, match podMatch, proto core.Protocol, port string) string {
+	prefix += "_" + setNameHint(match.hint)
+	kind := "ipv4_addr"
+	if port != "" {
+		prefix += "_" + strings.ToLower(string(proto)) + "_" + setNameHint(port)
+		kind += " . inet_proto . inet_service"
+	}
+	// Only the full semantic key can distinguish selectors with the same readable hint.
 	name := objectName(prefix, fmt.Sprintf("%q/%q/%q", match.key, proto, port))
 	if _, ok := s[name]; !ok {
 		s[name] = &policySet{match: match, proto: proto, port: port}
-	}
-	kind := "ipv4_addr"
-	if port != "" {
-		kind += " . inet_proto . inet_service"
 	}
 	p.sets[name] = kind
 	return name
@@ -136,12 +154,11 @@ func (s policySets) compileNamespace(namespace string, policies []*networking.Ne
 		if len(matches) == 0 {
 			continue
 		}
-		program.isolated[dir] = s.useSet(program, "isolated", podMatch{
-			key: fmt.Sprintf("%q/%d", namespace, dir),
-			matches: func(p podIP, ns map[string]labels.Set) bool {
-				return slices.ContainsFunc(matches, func(m podMatch) bool { return m.matches(p, ns) })
-			},
-		}, "", "")
+		name := namespaceObjectName([...]string{"isolated_ingress", "isolated_egress"}[dir], namespace)
+		program.isolated[dir], program.sets[name] = name, "ipv4_addr"
+		s[name] = &policySet{match: podMatch{matches: func(p podIP, ns map[string]labels.Set) bool {
+			return slices.ContainsFunc(matches, func(m podMatch) bool { return m.matches(p, ns) })
+		}}}
 		slices.Sort(program.allow[dir])
 		program.allow[dir] = slices.Compact(program.allow[dir])
 	}
@@ -149,8 +166,10 @@ func (s policySets) compileNamespace(namespace string, policies []*networking.Ne
 }
 
 func localMatch(namespace string, selector labels.Selector) podMatch {
+	text := selector.String()
 	return podMatch{
-		key: fmt.Sprintf("%q/%q", namespace, selector.String()),
+		key:  fmt.Sprintf("%q/%q", namespace, text),
+		hint: namespace + "_" + text,
 		matches: func(p podIP, _ map[string]labels.Set) bool {
 			return p.local && p.pod.Namespace == namespace && selector.Matches(labels.Set(p.pod.Labels))
 		},
@@ -180,9 +199,11 @@ func selectPeer(peer networking.NetworkPolicyPeer, namespace, address string) pe
 			return peerMatch{}
 		}
 	}
+	podText := podSelector.String()
 	if peer.NamespaceSelector == nil {
 		return peerMatch{podMatch: podMatch{
-			key: fmt.Sprintf("scope:%q/%q", namespace, podSelector.String()),
+			key:  fmt.Sprintf("scope:%q/%q", namespace, podText),
+			hint: namespace + "_" + podText,
 			matches: func(p podIP, _ map[string]labels.Set) bool {
 				return p.pod.Namespace == namespace && podSelector.Matches(labels.Set(p.pod.Labels))
 			},
@@ -192,8 +213,10 @@ func selectPeer(peer networking.NetworkPolicyPeer, namespace, address string) pe
 	if err != nil {
 		return peerMatch{}
 	}
+	nsText := nsSelector.String()
 	return peerMatch{podMatch: podMatch{
-		key:                 fmt.Sprintf("selectors:%q/%q", nsSelector.String(), podSelector.String()),
+		key:                 fmt.Sprintf("selectors:%q/%q", nsText, podText),
+		hint:                "ns_" + cmp.Or(nsText, "all") + "_pods_" + cmp.Or(podText, "all"),
 		usesNamespaceLabels: true,
 		matches: func(p podIP, ns map[string]labels.Set) bool {
 			nsLabels, found := ns[p.pod.Namespace]
@@ -223,14 +246,14 @@ func selectIPBlock(block *networking.IPBlock, address string) peerMatch {
 		key += "/" + prefix.String()
 		literal += address + " != " + prefix.String() + " "
 	}
-	return peerMatch{podMatch: podMatch{key: key, matches: func(p podIP, _ map[string]labels.Set) bool {
+	return peerMatch{podMatch: podMatch{key: key, hint: "cidr_" + cidr.String(), matches: func(p podIP, _ map[string]labels.Set) bool {
 		return cidr.Contains(p.ip) && !slices.ContainsFunc(except, func(n netip.Prefix) bool { return n.Contains(p.ip) })
 	}}, literal: literal}
 }
 
 func (s policySets) addAllows(p *namespaceRules, dir direction, target podMatch, namespace string, peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort) {
 	if len(peers) == 0 {
-		anyPeer := peerMatch{podMatch: podMatch{key: "any", matches: func(podIP, map[string]labels.Set) bool { return true }}}
+		anyPeer := peerMatch{podMatch: podMatch{key: "any", hint: "any", matches: func(podIP, map[string]labels.Set) bool { return true }}}
 		s.addPeerAllows(p, dir, target, anyPeer, ports)
 		return
 	}

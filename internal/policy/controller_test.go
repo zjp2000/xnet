@@ -133,7 +133,7 @@ func TestInputTracksIPConflictsAndVerifiedEndpoints(t *testing.T) {
 	before := c.index.hostRules(testPool)
 	update(map[eventKey]any{nsKey: nil}, records)
 	script := c.index.hostRules(testPool).script(before)
-	requireInScript(t, script, "delete element inet xnet_policy ingress_dispatch { 172.24.1.2 }")
+	requireInScript(t, script, "delete element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 }")
 	if c.index.pods[ep.IP].pod != nil || c.index.pods[remote].pod != a {
 		t.Fatal("namespace deletion should revoke the local endpoint without removing the remote Pod")
 	}

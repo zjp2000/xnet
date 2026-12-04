@@ -41,9 +41,25 @@ func requireInScript(t *testing.T, script string, parts ...string) {
 func requireOnlySetChanges(t *testing.T, script string) {
 	t.Helper()
 	for line := range strings.Lines(script) {
-		if !(strings.HasPrefix(line, "add element ") || strings.HasPrefix(line, "delete element ")) || strings.Contains(line, "_dispatch") {
+		if !(strings.HasPrefix(line, "add element ") || strings.HasPrefix(line, "delete element ")) || strings.Contains(line, "_by_pod_ip") {
 			t.Fatalf("unexpected change %q in:\n%s", line, script)
 		}
+	}
+}
+
+func TestSelectorSetNamesKeepDistinctKeys(t *testing.T) {
+	sets := make(policySets)
+	program := &namespaceRules{sets: make(map[string]string)}
+	value := strings.Repeat("a", 60)
+	a := localMatch("team-a", labels.SelectorFromSet(labels.Set{"app.kubernetes.io/name": value + ".a"}))
+	b := localMatch("team-a", labels.SelectorFromSet(labels.Set{"app.kubernetes.io/name": value + "_a"}))
+	first := sets.useSet(program, "target", a, "", "")
+	second := sets.useSet(program, "target", b, "", "")
+	const prefix = "target_team-a_app_kubernetes_io_name_"
+	requireInScript(t, first, prefix)
+	requireInScript(t, second, prefix)
+	if first == second || sets.useSet(program, "target", a, "", "") != first || len(first) != len("target_")+48+1+32 {
+		t.Fatalf("expected bounded, stable names that preserve distinct selector keys; got %q and %q", first, second)
 	}
 }
 
@@ -74,8 +90,10 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 	ep := endpoint.Endpoint{Namespace: "main", IP: server.ip, IfName: "eth0"}
 	host, pod := index.hostRules(testPool), index.podRules(testPool, ep, true)
 	initial := host.script(nftState{})
-	requireInScript(t, initial, "ip daddr vmap @ingress_dispatch", "ip saddr vmap @egress_dispatch",
-		"172.24.1.2 : goto incoming_", "172.24.1.3 : return", "tcp dport 80-82 return",
+	requireInScript(t, initial, "ip daddr vmap @ingress_by_pod_ip", "ip saddr vmap @egress_by_pod_ip",
+		"172.24.1.2 : goto incoming_main,", "172.24.1.2 : goto outgoing_main,", "172.24.1.3 : return", "tcp dport 80-82 return",
+		"ip daddr != @isolated_ingress_main return", "ip saddr != @isolated_egress_main return",
+		"ip daddr @target_main_role_server_", "ip saddr @peer_ns_team_blue_pods_role_client_",
 		"ip daddr 192.0.2.0/24 ip daddr != 192.0.2.128/25 return", "{ 172.24.1.3 }")
 	if strings.Contains(initial, "172.24.2.2") || strings.Contains(initial, "{ 172.24.1.4 }") {
 		t.Fatalf("peer set must match both selectors:\n%s", initial)
@@ -124,7 +142,8 @@ func TestNamedPortTuplesAndIsolationUnion(t *testing.T) {
 	index.update(pods, nil, map[string][]*networking.NetworkPolicy{"main": policies})
 	before := index.hostRules(testPool)
 	initial := before.script(nftState{})
-	requireInScript(t, initial, "ip daddr . meta l4proto . th dport @target_port_", "ip daddr . meta l4proto . th dport @peer_port_",
+	requireInScript(t, initial, "ip daddr . meta l4proto . th dport @target_port_main_role_client_tcp_http_",
+		"ip daddr . meta l4proto . th dport @peer_port_main_role_web_tcp_http_",
 		"{ 172.24.1.2 . tcp . 8080 }", "{ 172.24.1.3 . tcp . 8080, 172.24.2.2 . tcp . 9090 }")
 	client.pod = client.pod.DeepCopy()
 	client.pod.Labels["role"] = "other"
@@ -139,16 +158,16 @@ func TestNamedPortTuplesAndIsolationUnion(t *testing.T) {
 
 func TestVerdictMapUpdatesWhenPodIPIsReused(t *testing.T) {
 	pod := policyPod("old", "web", "172.24.1.2", true, 8080)
-	policies := []*networking.NetworkPolicy{{ObjectMeta: metav1.ObjectMeta{Name: "deny", Namespace: "new"}}}
+	policies := []*networking.NetworkPolicy{{ObjectMeta: metav1.ObjectMeta{Name: "deny", Namespace: "new-ns"}}}
 	var index policyIndex
-	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, map[string][]*networking.NetworkPolicy{"new": policies})
+	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, map[string][]*networking.NetworkPolicy{"new-ns": policies})
 	before := index.hostRules(testPool)
 	pod.pod = pod.pod.DeepCopy()
-	pod.pod.Namespace = "new"
+	pod.pod.Namespace = "new-ns"
 	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, nil)
 	script := index.hostRules(testPool).script(before)
-	requireInScript(t, script, "delete element inet xnet_policy ingress_dispatch { 172.24.1.2 }\nadd element inet xnet_policy ingress_dispatch { 172.24.1.2 : goto incoming_")
-	if strings.Contains(script, "egress_dispatch") || strings.Contains(script, "add table") {
+	requireInScript(t, script, "delete element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 }\nadd element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 : goto incoming_new-ns }")
+	if strings.Contains(script, "egress_by_pod_ip") || strings.Contains(script, "add table") {
 		t.Fatalf("must update only the affected map/set:\n%s", script)
 	}
 }
@@ -185,13 +204,13 @@ func TestPolicyChangesOnlyRecompileTheirNamespace(t *testing.T) {
 	after := index.hostRules(testPool)
 	script := after.script(before)
 	requireInScript(t, script, "delete element inet xnet_policy "+index.programs["a"].isolated[ingress]+" { 172.24.1.2 }")
-	if strings.Contains(script, "_dispatch") || strings.Contains(script, objectName("incoming", "b")) ||
+	if strings.Contains(script, "_by_pod_ip") || strings.Contains(script, "incoming_b") ||
 		index.programs["b"] != unaffected || index.sets[peer] != shared || shared.users != 2 {
 		t.Fatalf("policy update touched an unrelated program, map or shared set:\n%s", script)
 	}
 	index.update(nil, nil, map[string][]*networking.NetworkPolicy{"a": nil})
 	script = index.hostRules(testPool).script(after)
-	requireInScript(t, script, "add element inet xnet_policy ingress_dispatch { 172.24.1.2 : return }", "delete chain inet xnet_policy "+objectName("incoming", "a"))
+	requireInScript(t, script, "add element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 : return }", "delete chain inet xnet_policy incoming_a")
 	if strings.Contains(script, peer) || strings.Contains(script, "172.24.1.3") || index.sets[peer] != shared || shared.users != 1 {
 		t.Fatalf("deleting policy must retain shared state and unrelated map entries:\n%s", script)
 	}

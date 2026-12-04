@@ -38,8 +38,17 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	}
 
 	delete(n.Delegate, "xnetPolicyDir")
+	delete(n.Delegate, "xnetPolicyRecord")
+	var ep endpoint.Endpoint
+	var record string
 	if conf.PolicyDir != "" {
+		ep, err = policyEndpoint(args)
+		if err != nil {
+			return err
+		}
+		record = endpoint.RecordName(args.ContainerID, ep)
 		n.Delegate["xnetPolicyDir"] = conf.PolicyDir
+		n.Delegate["xnetPolicyRecord"] = record
 	}
 	// 先写缓存再创建网络，避免在缓存写入失败后留下无法按原配置清理的资源。
 	buf, _ := json.Marshal(n.Delegate)
@@ -59,7 +68,7 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		defer func() {
 			if err != nil {
 				if conf.PolicyDir != "" {
-					if forgetErr := endpoint.Forget(conf.PolicyDir, args.ContainerID); forgetErr != nil {
+					if forgetErr := endpoint.Forget(conf.PolicyDir, args.ContainerID, record); forgetErr != nil {
 						err = errors.Join(err, forgetErr)
 						return
 					}
@@ -76,7 +85,7 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 			return err
 		}
 		if conf.PolicyDir != "" {
-			if err := registerPolicyEndpoint(args, conf.PolicyDir, result); err != nil {
+			if err := registerPolicyEndpoint(conf.PolicyDir, args.ContainerID, ep, result); err != nil {
 				return err
 			}
 		}
@@ -109,20 +118,21 @@ func cmdDel(args *skel.CmdArgs) (err error) {
 
 	var ncToDel struct {
 		types.NetConf
-		PolicyDir string `json:"xnetPolicyDir"`
+		PolicyDir    string `json:"xnetPolicyDir"`
+		PolicyRecord string `json:"xnetPolicyRecord"`
 	}
 	if err = json.Unmarshal(netConfBytes, &ncToDel); err != nil {
 		return fmt.Errorf("failed to parse netconf: %v", err)
 	}
 	if ncToDel.PolicyDir != "" {
-		if err := endpoint.Forget(ncToDel.PolicyDir, args.ContainerID); err != nil {
+		if err := endpoint.Forget(ncToDel.PolicyDir, args.ContainerID, ncToDel.PolicyRecord); err != nil {
 			return err
 		}
 	}
 	return invoke.DelegateDel(context.TODO(), ncToDel.Type, netConfBytes, nil)
 }
 
-func registerPolicyEndpoint(args *skel.CmdArgs, dir string, result types.Result) error {
+func policyEndpoint(args *skel.CmdArgs) (endpoint.Endpoint, error) {
 	meta := struct {
 		types.CommonArgs
 		K8S_POD_NAMESPACE types.UnmarshallableString
@@ -130,8 +140,15 @@ func registerPolicyEndpoint(args *skel.CmdArgs, dir string, result types.Result)
 		K8S_POD_UID       types.UnmarshallableString
 	}{CommonArgs: types.CommonArgs{IgnoreUnknown: true}}
 	if err := types.LoadArgs(args.Args, &meta); err != nil {
-		return fmt.Errorf("read Kubernetes CNI args: %w", err)
+		return endpoint.Endpoint{}, fmt.Errorf("read Kubernetes CNI args: %w", err)
 	}
+	return endpoint.Endpoint{
+		Namespace: string(meta.K8S_POD_NAMESPACE), Name: string(meta.K8S_POD_NAME), UID: string(meta.K8S_POD_UID),
+		NetNS: args.Netns, IfName: args.IfName,
+	}, nil
+}
+
+func registerPolicyEndpoint(dir, containerID string, ep endpoint.Endpoint, result types.Result) error {
 	res, err := current.NewResultFromResult(result)
 	if err != nil {
 		return err
@@ -139,13 +156,10 @@ func registerPolicyEndpoint(args *skel.CmdArgs, dir string, result types.Result)
 	if len(res.IPs) != 1 || res.IPs[0].Address.IP.To4() == nil {
 		return fmt.Errorf("NetworkPolicy requires exactly one IPv4 address")
 	}
-	ip, _ := netip.AddrFromSlice(res.IPs[0].Address.IP.To4())
+	ep.IP, _ = netip.AddrFromSlice(res.IPs[0].Address.IP.To4())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return endpoint.Register(ctx, dir, args.ContainerID, endpoint.Endpoint{
-		Namespace: string(meta.K8S_POD_NAMESPACE), Name: string(meta.K8S_POD_NAME), UID: string(meta.K8S_POD_UID),
-		NetNS: args.Netns, IfName: args.IfName, IP: ip,
-	})
+	return endpoint.Register(ctx, dir, containerID, ep)
 }
 
 func cmdCheck(args *skel.CmdArgs) error {

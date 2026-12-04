@@ -19,7 +19,7 @@ type podIP struct {
 }
 
 type podMatch struct {
-	key                 string
+	key, hint           string
 	usesNamespaceLabels bool
 	matches             func(podIP, map[string]labels.Set) bool
 }
@@ -126,7 +126,7 @@ func (s *policyIndex) updateVerdicts(ips map[netip.Addr]struct{}) {
 			if pod := s.pods[ip]; pod.local {
 				verdict = "return"
 				if program := s.programs[pod.pod.Namespace]; program != nil && program.isolated[dir] != "" {
-					verdict = "goto " + objectName(chainName[dir], pod.pod.Namespace)
+					verdict = "goto " + namespaceObjectName(chainName[dir], pod.pod.Namespace)
 				}
 			}
 			key := ip.String()

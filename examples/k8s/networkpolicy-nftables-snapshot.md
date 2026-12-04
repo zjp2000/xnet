@@ -4,6 +4,8 @@
 
 下方是 **3 个宿主机 + 4 个 Pod netns** 中 `nft -a list table inet xnet_policy` 的完整原始输出：set 成员、verdict map、规则句柄和计数器均未省略。这 7 张同名表位于不同 netns，只用于阅读比对，不能合并后作为一份 `nft -f` 配置加载。`kube-proxy` 和 NAT 的其他表不在本次采集范围内。
 
+> 此实录保留采集时的对象名；当前版本的命名见 [NetworkPolicy 指南](../../docs/network-policy.md#宿主机侧与-pod-侧的链结构)。
+
 ## 拓扑
 
 | 命名空间 | Pod | Pod IP | 节点 |

@@ -15,6 +15,7 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Endpoint is written by the CNI in a root-only directory shared with xnetd.
@@ -69,8 +70,22 @@ func (e Endpoint) OpenNS() (ns.NetNS, error) {
 	return n, nil
 }
 
-func recordPath(dir, containerID string) string {
-	return filepath.Join(dir, fmt.Sprintf("%x", sha256.Sum256([]byte(containerID))))
+const recordIDLen = 32 // hex digits of the SHA-256 used in readable names
+
+func recordHash(containerID string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(containerID)))
+}
+
+// RecordName is the shared basename of the registration and acknowledgement files.
+func RecordName(containerID string, e Endpoint) string {
+	hash := recordHash(containerID)
+	if len(validation.IsDNS1123Label(e.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(e.Name)) != 0 {
+		return hash
+	}
+	id := hash[:recordIDLen]
+	// Leave room for both separators and the longer of the two file suffixes.
+	pod := e.Name[:min(len(e.Name), 255-len(e.Namespace)-len(id)-len("__.ready"))]
+	return e.Namespace + "_" + pod + "_" + id
 }
 
 // Register waits for xnetd to install both the Pod and the host rules for this ADD.
@@ -108,7 +123,7 @@ func Register(ctx context.Context, dir, containerID string, e Endpoint) error {
 	if err := errors.Join(json.NewEncoder(f).Encode(e), f.Close()); err != nil {
 		return err
 	}
-	path := recordPath(dir, containerID)
+	path := filepath.Join(dir, RecordName(containerID, e))
 	if err := os.Rename(f.Name(), path+".json"); err != nil {
 		return err
 	}
@@ -133,8 +148,17 @@ func Register(ctx context.Context, dir, containerID string, e Endpoint) error {
 	}
 }
 
-func Forget(dir, containerID string) error {
-	path := recordPath(dir, containerID)
+func Forget(dir, containerID, name string) error {
+	hash := recordHash(containerID)
+	if name == "" {
+		// Older CNI caches don't store the basename.
+		name = hash
+	}
+	if !filepath.IsLocal(name) || filepath.Base(name) != name ||
+		(name != hash && !strings.HasSuffix(name, "_"+hash[:recordIDLen])) {
+		return fmt.Errorf("invalid NetworkPolicy record name %q", name)
+	}
+	path := filepath.Join(dir, name)
 	var err error
 	for _, suffix := range []string{".json", ".ready"} {
 		if removeErr := os.Remove(path + suffix); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {

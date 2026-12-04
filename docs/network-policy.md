@@ -81,8 +81,8 @@
 | `host_fwd` | `forward` | 目的 IP 在本节点 Pod 地址池 → `jump incoming`（覆盖宿主机实际走三层转发的路径） |
 | `host_out` | `output` | ① 源 IP 在本节点 Pod 地址池且目的非本机地址 → `jump outgoing`（检查源 Pod Egress）<br>② 若源、目的均在本节点 Pod 地址池 → 再 `jump incoming`（检查目标 Pod Ingress） |
 
-- **分派机制**：`incoming` 用 `ip daddr vmap @ingress_dispatch`，`outgoing` 用 `ip saddr vmap @egress_dispatch`。校验通过的 Pod IP 映射到其 Namespace 的对应方向策略链（`goto`）；该 Namespace 没有此方向的策略时直接 `return`。校验未通过的 IP 不进入 map，仍落到分派链末尾的 `counter drop`。
-- **按标签匹配**：策略链查询 named set；隔离 set 表示该方向所有策略选中的本地 Pod IP 并集，放行规则再匹配各自的目标与对端 set。链名和 set 名带稳定哈希，不再按 Pod IP 编号。
+- **分派机制**：`incoming` 用 `ip daddr vmap @ingress_by_pod_ip`，`outgoing` 用 `ip saddr vmap @egress_by_pod_ip`。校验通过的 Pod IP 映射到其 Namespace 的对应方向策略链（`goto`）；该 Namespace 没有此方向的策略时直接 `return`。校验未通过的 IP 不进入 map，仍落到分派链末尾的 `counter drop`。
+- **按标签匹配**：策略链查询 named set。`isolated_ingress_<namespace>` / `isolated_egress_<namespace>` 保存该方向所有策略选中的本地 Pod IP 并集。`target_` 匹配策略选中的 Pod，`peer_` 匹配对端；名称带上 Namespace 或 Namespace 选择器，以及 Pod 选择器。命名端口 set 用 `target_port_` / `peer_port_` 开头，另带协议和端口名。选择器提示可能被截断，末尾的稳定哈希区分提示相同的 set。
 
 #### 2. Pod 侧表（仅针对 XNet 纳管接口，通常为 `eth0`）
 
@@ -115,10 +115,10 @@ CNI ADD ── 写入 .json 端点登记 ───────────┘ (�
    - **未被该方向策略选中**：IP 不在隔离 set，直接 `return`（默认放行）。
    - **已被选中**：先放行 `ct direction reply ct state { established, related }` 回包 → 依次匹配允许规则（命中即 `return`）→ 末尾兜底 `counter drop`。
    - 注意：规则中的 `return` 只是退出 XNet 的策略链，**不是无条件放行整个包**——例如本地 Service 的 Egress 返回后仍会继续检查 Ingress，其他组件的防火墙规则也会照常执行。
-3. **端点登记与清理**：CNI `ADD` 在默认目录 `/run/xnet/subnet.json.policy/`（权限 `0700`；若配置了 `-subnet-file`，路径为 `<subnet-file>.policy`）中按 CNI Container ID 的 SHA-256 前缀写入两个控制文件（**都不是防火墙规则**）：
-   - `<hash>.json`：记录 Pod UID、IP、网卡名、netns 路径及设备号/inode。
-   - `<hash>.ready`：`xnetd` 写回的本次接入就绪确认。
-   - `DEL` 阶段会在归还 IP 之前撤下端点登记。
+3. **端点登记与清理**：默认目录为 `/run/xnet/subnet.json.policy/`（权限 `0700`；若配置了 `-subnet-file`，路径为 `<subnet-file>.policy`）。例如 `demo` Namespace 中的 `web` Pod 会生成两个控制文件（**都不是防火墙规则**）：
+   - `demo_web_<id>.json`：CNI 写入的端点登记，包含 Pod UID、IP、网卡名、netns 路径及设备号/inode。
+   - `demo_web_<id>.ready`：`xnetd` 写回的本次接入就绪确认。
+   - `<id>` 是 CNI Container ID 的 SHA-256 前 32 个十六进制字符，用于区分同名 Pod 的不同 sandbox；过长的 Pod 名会截断。`DEL` 用 ADD 时缓存的文件名撤下登记，再归还 IP；也能清理旧版仅用完整哈希命名的文件。
 4. **增量下发**（[`nft.go`](../internal/policy/nft.go)）：每张表单独提交一个 nftables 事务。标签变化只修改 set / map 元素；策略规则变化只更新涉及的链、set 和 map，未修改的链保留规则句柄与计数。**不同 Pod netns、宿主机及节点之间不是同一个事务**。
 5. **漂移修复**：增量下发前以及每 30 秒巡检时，读回宿主机和 Pod 表并比对指纹（不含包数和字节数）。表被删除、修改或上次下发结果不确定时，会原子重建相关表，重置该表的计数器。无变更的巡检不重新读 Kubernetes 缓存或编译策略。这是事后修复，不能防止外部工具删表后、修复前的隔离空窗。
 
@@ -138,7 +138,7 @@ CNI ADD ── 写入 .json 端点登记 ───────────┘ (�
 - Node A 地址池为 `10.244.1.2-10.244.1.254`，Node B 为 `10.244.2.2-10.244.2.254`；假设节点上没有其他受管 Pod。
 
 > [!NOTE]
-> 下文 nftables 片段均为**不同 netns 中的规则摘录**。为方便阅读，用 `demo` 等可读名称替代实际的链和 set 名哈希，并省略了无关规则；不可直接手工加载。
+> 下文 nftables 片段均为**不同 netns 中的规则摘录**。`incoming_demo` / `outgoing_demo` 中的 `demo` 是实际 Namespace；选择器 set 名末尾的 `HASH` 是稳定哈希的占位符。片段省略了无关规则，不可直接手工加载。
 
 ### 例 1：默认拒绝（Default Deny）
 
@@ -157,7 +157,7 @@ spec:
 
 ```nft
 table inet xnet_policy {
-    set isolated_out_demo {
+    set isolated_egress_demo {
         type ipv4_addr
         elements = { 10.244.1.11, 10.244.1.12 }
     }
@@ -166,7 +166,7 @@ table inet xnet_policy {
         oifname "eth0" ip daddr 10.244.1.2-10.244.1.254 jump outgoing
     }
     chain outgoing {
-        ip saddr != @isolated_out_demo return
+        ip saddr != @isolated_egress_demo return
         ct direction reply ct state { established, related } return
         counter drop
     }
@@ -196,15 +196,15 @@ XNet 将两个 Web Pod 的地址与 `http` 解析出的端口写入同一个三�
 
 ```nft
 table inet xnet_policy {
-    set peer_web_http {
+    set peer_port_demo_role_web_tcp_http_HASH {
         type ipv4_addr . inet_proto . inet_service
         elements = { 10.244.1.12 . tcp . 8080, 10.244.2.8 . tcp . 8080 }
     }
-    map egress_dispatch {
+    map egress_by_pod_ip {
         type ipv4_addr : verdict
         elements = { 10.244.1.11 : goto outgoing_demo, 10.244.1.12 : goto outgoing_demo }
     }
-    map ingress_dispatch {
+    map ingress_by_pod_ip {
         type ipv4_addr : verdict
         elements = { 10.244.1.11 : goto incoming_demo, 10.244.1.12 : goto incoming_demo }
     }
@@ -214,23 +214,23 @@ table inet xnet_policy {
         ip saddr 10.244.1.2-10.244.1.254 ip daddr 10.244.1.2-10.244.1.254 jump incoming
     }
     chain outgoing {
-        ip saddr vmap @egress_dispatch
+        ip saddr vmap @egress_by_pod_ip
         counter drop
     }
     chain outgoing_demo {
-        ip saddr != @isolated_out_demo return
+        ip saddr != @isolated_egress_demo return
         ct direction reply ct state { established, related } return
-        ip saddr @target_client meta l4proto tcp ip daddr . meta l4proto . th dport @peer_web_http return
+        ip saddr @target_demo_role_client_HASH meta l4proto tcp ip daddr . meta l4proto . th dport @peer_port_demo_role_web_tcp_http_HASH return
         counter drop
     }
     chain incoming {
-        ip daddr vmap @ingress_dispatch
+        ip daddr vmap @ingress_by_pod_ip
         counter drop
     }
     chain incoming_demo {
-        ip daddr != @isolated_in_demo return
+        ip daddr != @isolated_ingress_demo return
         ct direction reply ct state { established, related } return
-        ip daddr @target_web ip saddr @peer_client tcp dport 8080 return
+        ip daddr @target_demo_role_web_HASH ip saddr @peer_demo_role_client_HASH tcp dport 8080 return
         counter drop
     }
 }
@@ -283,7 +283,7 @@ spec:
 外部地址不在本节点 Pod 地址池内，走 **Node A 宿主机** `output → host_out → outgoing → outgoing_demo`。`outgoing_demo` 在兜底 `counter drop` 前新增一行：
 
 ```nft
-ip saddr @target_client ip daddr 198.51.100.0/24 ip daddr != 198.51.100.128/25 tcp dport 8443-8445 return
+ip saddr @target_demo_role_client_HASH ip daddr 198.51.100.0/24 ip daddr != 198.51.100.128/25 tcp dport 8443-8445 return
 ```
 
 - `198.51.100.7:8444`（TCP）：**放行**（若配置了出口 SNAT，源地址改写发生在之后的 `POSTROUTING`）。
@@ -361,6 +361,9 @@ kubectl --context="$K8S_CONTEXT" -n kube-system rollout status daemonset/kube-xn
 | **Kubernetes API 断连** | 已有 Pod 继续沿用最后一次成功下发的规则；新策略需待控制面恢复后自动收敛。 |
 | **Agent 退出或重启** | 保留现有策略表，避免重启窗口期撤掉过滤。**切勿同时运行会清空整个 nftables ruleset 的防火墙管理工具。** |
 
+从旧对象名升级时，Agent 会在各 netns 中原子重建策略表，规则计数器会重置。引用旧 map 或 set 名的排障脚本需更新。
+端点登记文件不需要迁移；若要回滚到不识别可读文件名的 CNI 版本，请先用当前 CNI 完成新格式 Pod 的 `DEL`，再替换 CNI 二进制。
+
 ---
 
 ## 规则查看与排障
@@ -387,11 +390,11 @@ kubectl --context="$K8S_CONTEXT" -n "$NS" get pod "$POD" \
 sudo nft -a list table inet xnet_policy
 
 # 按 Pod IP 查分派结果，再查看 goto 对应的链及其引用的 set
-sudo nft list map inet xnet_policy egress_dispatch
-sudo nft list map inet xnet_policy ingress_dispatch
+sudo nft list map inet xnet_policy egress_by_pod_ip
+sudo nft list map inet xnet_policy ingress_by_pod_ip
 ```
 
-- 排查跨节点流量时，**源节点看 `egress_dispatch`**、**目标节点看 `ingress_dispatch`**。IP 对应 `goto` 就继续查对应链和 set；对应 `return` 表示此 Namespace 没有该方向的策略。若 IP 未出现在 map 中，则会命中分派链的兜底 `counter drop`。
+- 排查跨节点流量时，**源节点看 `egress_by_pod_ip`**、**目标节点看 `ingress_by_pod_ip`**。IP 对应 `goto` 就继续查对应链和 set；对应 `return` 表示此 Namespace 没有该方向的策略。若 IP 未出现在 map 中，则会命中分派链的兜底 `counter drop`。
 
 ### 第 3 步：查看 Pod 侧规则（同节点直投）
 

@@ -6,7 +6,7 @@ import (
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 )
 
-var dispatch = [...]string{"ingress_dispatch", "egress_dispatch"}
+var dispatch = [...]string{"ingress_by_pod_ip", "egress_by_pod_ip"}
 var chainName = [...]string{"incoming", "outgoing"}
 
 func newNFTState() nftState {
@@ -53,7 +53,7 @@ func (s *policyIndex) hostRules(pool string) nftState {
 		state.rule(chainName[dir], "counter drop")
 		for namespace, p := range s.programs {
 			if p.isolated[dir] != "" {
-				state.policyChain(objectName(chainName[dir], namespace), dir, p, false)
+				state.policyChain(namespaceObjectName(chainName[dir], namespace), dir, p, false)
 			}
 		}
 	}
