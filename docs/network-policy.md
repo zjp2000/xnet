@@ -110,7 +110,7 @@ xnetd 控制器与规则编译
 CNI ADD ── 写入 .json 端点登记 ───────────┘ (阻塞等待 .ready 确认后才放行 Pod)
 ```
 
-1. **策略编译与成员更新**（[`controller.go`](../internal/policy/controller.go) · [`rules.go`](../internal/policy/rules.go) · [`membership.go`](../internal/policy/membership.go)）：Pod、Namespace、NetworkPolicy 各由一个 controller 监听。NetworkPolicy controller 先将缓存对象与已验证的本地端点整理成输入，再计算策略、渲染并下发；它是唯一写 nftables 的 controller。规则引用按 selector 定义的 named set，Pod 或 Namespace 标签变化只增删受影响的 set 成员。Pod 接入、删除或 IP 变化还可能更新宿主机 verdict map。命名端口用 `IP . 协议 . 端口` 三元组保存地址与实际端口的对应关系。端点登记仍每秒轮询；无变更、无待重试任务时，不读 Kubernetes 缓存或重算策略。
+1. **策略编译与成员更新**（[`informer.go`](../internal/policy/informer.go) · [`rules.go`](../internal/policy/rules.go) · [`membership.go`](../internal/policy/membership.go)）：client-go informer 监听 Pod、Namespace、NetworkPolicy 的增删改。同一个对象的待处理事件合并，单个 worker 更新受影响的状态并下发 nftables，不在每次事件后重新列出所有对象。Pod 变化只重算相关 IP 的 set 成员；Namespace 标签变化只重算该 Namespace 内 Pod 对 `namespaceSelector` 的匹配；NetworkPolicy 变化只重新编译它所在 Namespace 的策略。只有本地端点的资格或策略分派目标发生变化时，才更新相应的宿主机 verdict map 条目。命名端口用 `IP . 协议 . 端口` 三元组保存。CNI 端点登记仍每秒轮询，下发失败会重试。
 2. **链内匹配逻辑**（[`render.go`](../internal/policy/render.go)）：
    - **未被该方向策略选中**：IP 不在隔离 set，直接 `return`（默认放行）。
    - **已被选中**：先放行 `ct direction reply ct state { established, related }` 回包 → 依次匹配允许规则（命中即 `return`）→ 末尾兜底 `counter drop`。

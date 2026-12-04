@@ -12,19 +12,14 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/config"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/zjp2000/xnet/internal/agent"
 	"github.com/zjp2000/xnet/internal/kube"
 	"github.com/zjp2000/xnet/internal/policy"
+	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func main() {
@@ -37,7 +32,6 @@ func main() {
 	}
 
 	defer klog.Flush()
-	ctrl.SetLogger(klog.Background())
 	klog.InfoS("Starting XNet agent", "version", "v0.1")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
@@ -102,7 +96,7 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 	if opts.Config.PolicyDir == "" {
 		err = nodes.Run(ctx, kubeClient, nil)
 	} else {
-		err = runWithPolicy(ctx, restConfig, kubeClient, nodes, nodeName, fail)
+		err = runWithPolicy(ctx, kubeClient, nodes, nodeName, fail)
 	}
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
 		return cause
@@ -110,28 +104,16 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 	return err
 }
 
-func runWithPolicy(ctx context.Context, restConfig *rest.Config, kubeClient kubernetes.Interface, nodes *agent.NodeController, nodeName string, fail context.CancelCauseFunc) error {
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Cache:                   cache.Options{ReaderFailOnMissingInformer: true},
-		Metrics:                 server.Options{BindAddress: "0"},
-		Controller:              config.Controller{SkipNameValidation: new(true)}, // Names need not be reserved globally without metrics.
-		GracefulShutdownTimeout: new(-time.Second),                                // Finish controller writes before host cleanup.
-	})
-	if err != nil {
-		return err
-	}
-	startPolicy, err := policy.SetupWithManager(mgr, nodeName, nodes.MarkPolicyReady, fail)
-	if err != nil {
-		return err
-	}
+func runWithPolicy(ctx context.Context, kubeClient kubernetes.Interface, nodes *agent.NodeController, nodeName string, fail context.CancelCauseFunc) error {
+	activate := make(chan subnet.Config, 1)
 	nodesDone := make(chan struct{})
 	go func() {
 		defer close(nodesDone)
-		if err := nodes.Run(ctx, kubeClient, startPolicy); err != nil {
+		if err := nodes.Run(ctx, kubeClient, func(conf subnet.Config) { activate <- conf }); err != nil {
 			fail(err)
 		}
 	}()
-	err = mgr.Start(ctx)
+	err := policy.Run(ctx, kubeClient, nodeName, activate, nodes.MarkPolicyReady)
 	fail(err)
 	<-nodesDone
 	return err

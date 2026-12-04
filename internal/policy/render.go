@@ -46,7 +46,7 @@ func (s *policyIndex) hostRules(pool string) nftState {
 		}
 	}
 	for _, dir := range []direction{ingress, egress} {
-		state.sets[dispatch[dir]] = nftSet{kind: "map", typ: "ipv4_addr : verdict", elements: &elements{entries: make(map[string]string)}}
+		state.sets[dispatch[dir]] = nftSet{kind: "map", typ: "ipv4_addr : verdict", elements: s.verdicts[dir]}
 		state.chain(chainName[dir], "")
 		state.rule(chainName[dir], "%s vmap @%s", targetAddr[dir], dispatch[dir])
 		// Unregistered or rejected Pod IPs must not inherit another Pod's policy.
@@ -55,20 +55,6 @@ func (s *policyIndex) hostRules(pool string) nftState {
 			if p.isolated[dir] != "" {
 				state.policyChain(objectName(chainName[dir], namespace), dir, p, false)
 			}
-		}
-	}
-	for ip, pod := range s.pods {
-		if !pod.local {
-			continue
-		}
-		namespace := pod.pod.Namespace
-		p := s.programs[namespace]
-		for _, dir := range []direction{ingress, egress} {
-			verdict := "return"
-			if p != nil && p.isolated[dir] != "" {
-				verdict = "goto " + objectName(chainName[dir], namespace)
-			}
-			state.sets[dispatch[dir]].elements.entries[ip.String()] = verdict
 		}
 	}
 	state.chain("host_in", "input")

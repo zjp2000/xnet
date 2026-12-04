@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
@@ -13,53 +12,22 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	core "k8s.io/api/core/v1"
-	"k8s.io/client-go/rest"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/config"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
+	networking "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-type countingManager struct {
-	ctrl.Manager
-	added int
-}
-
-func (m *countingManager) Add(r manager.Runnable) error {
-	m.added++
-	return m.Manager.Add(r)
-}
-
-func TestSetupRegistersOnePolicyController(t *testing.T) {
-	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1"}, ctrl.Options{
-		Controller: config.Controller{SkipNameValidation: new(true)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	counting := &countingManager{Manager: mgr}
-	if _, err := SetupWithManager(counting, "node", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if counting.added != 1 {
-		t.Fatalf("registered %d policy controllers, want 1", counting.added)
-	}
-}
-
-func TestPolicyControllerDoesNotSignalReadyOnStartupFailure(t *testing.T) {
-	ctx, fail := context.WithCancelCause(t.Context())
-	defer fail(nil)
-	c := policyController{fail: fail, onReady: func() { t.Error("policy must not signal readiness") }}
-	if result, err := c.Reconcile(ctx, ctrl.Request{}); err != nil || result != (ctrl.Result{}) || ctx.Err() != nil {
-		t.Fatalf("before activation: result=%v error=%v ctx=%v", result, err, ctx.Err())
-	}
-	c.config.Store(&subnet.Config{PodCIDR: "not a CIDR"})
-	result, err := c.Reconcile(ctx, ctrl.Request{})
-	if cause := context.Cause(ctx); err != nil || result != (ctrl.Result{}) || cause == nil || !strings.Contains(cause.Error(), "initialize NetworkPolicy") {
-		t.Fatalf("after failure: result=%v error=%v cause=%v", result, err, cause)
+func TestPolicyDoesNotSignalReadyOnStartupFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	config := make(chan subnet.Config, 1)
+	config <- subnet.Config{PodCIDR: "not a CIDR"}
+	err := Run(ctx, fake.NewSimpleClientset(), "node", config, func() { t.Error("policy must not signal readiness") })
+	if err == nil || !strings.Contains(err.Error(), "initialize NetworkPolicy") {
+		t.Fatalf("expected initialization failure, got %v", err)
 	}
 }
 
@@ -91,50 +59,98 @@ func TestPodPolicyChanged(t *testing.T) {
 	}
 }
 
-type listCounter struct {
-	client.Reader
-	lists int
-	err   error
+func TestRulesetKeepsEventsOnReadFailureAndRetriesWrites(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "nft"), []byte(`#!/bin/sh
+case "$1" in
+    -s) echo 'stateless table';;
+    -f) [ "$FAIL_NFT" = 0 ];;
+    *) exit 2;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	c := ruleset{dir: t.TempDir(), pool: testPool, nextAudit: time.Now().Add(policyAuditInterval)}
+	pending := &pendingChanges{wake: make(chan struct{}, 1)}
+	record := filepath.Join(c.dir, "bad.json")
+	if err := os.WriteFile(record, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pending.record(eventKey{namespaceEvent, "lab"}, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "lab"}})
+	if err := c.reconcile(t.Context(), pending); err == nil || pending.empty() {
+		t.Fatalf("read failure must keep event pending: %v", err)
+	}
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAIL_NFT", "1")
+	if err := c.reconcile(t.Context(), pending); err == nil || !c.dirty || !pending.empty() || c.index.namespaces["lab"] == nil {
+		t.Fatalf("write failure must preserve the updated desired state for retry: %v", err)
+	}
+	t.Setenv("FAIL_NFT", "0")
+	if err := c.reconcile(t.Context(), pending); err != nil || c.dirty || c.host.state.chains == nil {
+		t.Fatalf("expected retry without another event: %v", err)
+	}
 }
 
-func (r *listCounter) List(context.Context, client.ObjectList, ...client.ListOption) error {
-	r.lists++
-	return r.err
-}
-
-func TestRulesetSkipsIdlePollAndRetries(t *testing.T) {
-	reader := &listCounter{}
-	pool := "10.0.0.2-10.0.0.5"
-	c := ruleset{client: reader, dir: t.TempDir(), pool: pool, host: appliedTable{state: (&policyIndex{}).hostRules(pool)},
-		nextAudit: time.Now().Add(policyAuditInterval), first: netip.MustParseAddr("10.0.0.2"), last: netip.MustParseAddr("10.0.0.5")}
-	reconcile := func(revision uint64, wantLists int) {
+func TestInputTracksIPConflictsAndVerifiedEndpoints(t *testing.T) {
+	c := ruleset{
+		node: "local", cluster: netip.MustParsePrefix("172.24.0.0/16"), local: netip.MustParsePrefix("172.24.1.0/24"),
+		pods: make(map[string]*core.Pod), remote: make(map[netip.Addr]map[string]*core.Pod),
+		policies: make(map[string]map[string]*networking.NetworkPolicy), rejected: make(map[string]bool),
+	}
+	update := func(events map[eventKey]any, records map[string]endpoint.Endpoint) {
 		t.Helper()
-		reader.lists = 0
-		if err := c.reconcile(t.Context(), revision); !errors.Is(err, reader.err) || reader.lists != wantLists {
-			t.Fatalf("reconcile(%d): err=%v, lists=%d; want err=%v, lists=%d", revision, err, reader.lists, reader.err, wantLists)
-		}
+		c.updateInput(events, records)
+		c.records = records
 	}
-	reconcile(0, 3) // startup
-	reconcile(0, 0)
-	reconcile(1, 3) // API change
-
-	// The registry is unchanged, but the previously live netns is gone.
-	path := filepath.Join(c.dir, "record")
-	ep := endpoint.Endpoint{Namespace: "ns", Name: "pod", UID: "uid", NetNS: filepath.Join(c.dir, "missing"),
-		IfName: "eth0", IP: c.first, Ticket: "ticket"}
-	data, err := json.Marshal(ep)
-	if err != nil {
-		t.Fatal(err)
+	pod := func(name, node, ip string) *core.Pod {
+		p := policyPod("lab", "web", ip, node == "local", 80).pod
+		p.Name, p.UID, p.Spec.NodeName, p.Status.PodIP = name, "uid", node, ip
+		p.Spec.Containers[0].SecurityContext = &core.SecurityContext{Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}}}
+		return p
 	}
-	if err := os.WriteFile(path+".json", data, 0600); err != nil {
-		t.Fatal(err)
+	local := pod("local", "local", "172.24.1.2")
+	a, b := pod("a", "other", "172.24.2.2"), pod("b", "other", "172.24.2.2")
+	ep := endpoint.Endpoint{Namespace: "lab", Name: "local", UID: "uid", IP: netip.MustParseAddr(local.Status.PodIP)}
+	remote := netip.MustParseAddr(a.Status.PodIP)
+	localKey, bKey, nsKey := eventKey{podEvent, "lab/local"}, eventKey{podEvent, "lab/b"}, eventKey{namespaceEvent, "lab"}
+	update(map[eventKey]any{nsKey: &core.Namespace{}, localKey: local, {podEvent, "lab/a"}: a, bKey: b}, nil)
+	if len(c.index.pods) != 0 {
+		t.Fatal("Pod Add must not approve local IP without an endpoint or a conflicting remote IP")
 	}
-	c.records[path] = ep
-	reader.err = errors.New("list failed")
-	reconcile(1, 1)
-	reader.err = nil
-	reconcile(1, 3) // retry even without another event
-	reconcile(1, 0)
+	records := map[string]endpoint.Endpoint{"endpoint": ep}
+	update(map[eventKey]any{bKey: nil}, records)
+	if !c.index.pods[ep.IP].local || c.index.pods[remote].pod != a {
+		t.Fatal("expected the live endpoint and surviving remote Pod to become eligible")
+	}
+	update(nil, map[string]endpoint.Endpoint{"endpoint": ep, "duplicate": ep})
+	if c.index.pods[ep.IP].pod != nil {
+		t.Fatal("conflicting local endpoints must not be approved")
+	}
+	update(nil, records)
+	before := c.index.hostRules(testPool)
+	update(map[eventKey]any{nsKey: nil}, records)
+	script := c.index.hostRules(testPool).script(before)
+	requireInScript(t, script, "delete element inet xnet_policy ingress_dispatch { 172.24.1.2 }")
+	if c.index.pods[ep.IP].pod != nil || c.index.pods[remote].pod != a {
+		t.Fatal("namespace deletion should revoke the local endpoint without removing the remote Pod")
+	}
+	update(map[eventKey]any{nsKey: &core.Namespace{}}, records)
+	if !c.index.pods[ep.IP].local {
+		t.Fatal("namespace add should re-evaluate the registered local endpoint")
+	}
+	update(nil, nil)
+	if c.index.pods[ep.IP].pod != nil {
+		t.Fatal("endpoint removal must revoke the IP without a Kubernetes event")
+	}
+	moved := a.DeepCopy()
+	moved.Status.PodIP = "172.24.3.2"
+	update(map[eventKey]any{{podEvent, "lab/a"}: moved}, nil)
+	if c.index.pods[remote].pod != nil || c.index.pods[netip.MustParseAddr(moved.Status.PodIP)].pod != moved {
+		t.Fatal("Pod IP update must remove the old IP and add the new IP")
+	}
 }
 
 type testNetNS struct {
@@ -165,7 +181,8 @@ esac
 	pod := policyPod("lab", "web", "10.0.0.2", true, 80)
 	path := filepath.Join(t.TempDir(), "endpoint")
 	records := map[string]endpoint.Endpoint{path: {Namespace: "lab", IP: pod.ip, IfName: "eth0", Ticket: "ticket"}}
-	c := ruleset{pool: "10.0.0.2-10.0.0.5", index: policyIndex{pods: map[netip.Addr]podIP{pod.ip: pod}}, applied: make(map[string]appliedTable)}
+	c := ruleset{pool: "10.0.0.2-10.0.0.5", applied: make(map[string]appliedTable)}
+	c.index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, nil)
 	live := map[string]ns.NetNS{path: testNetNS{err: errors.New("pod write failed")}}
 	wantNoAck := func() {
 		t.Helper()

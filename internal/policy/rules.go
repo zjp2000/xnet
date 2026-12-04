@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,15 +32,24 @@ type namespaceRules struct {
 	sets     map[string]string // name -> nft type
 }
 
+func (p *namespaceRules) directions() [2]string {
+	if p == nil {
+		return [2]string{}
+	}
+	return p.isolated
+}
+
+type policySets map[string]*policySet
+
 func objectName(prefix, key string) string {
 	hash := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("%s_%x", prefix, hash[:16])
 }
 
-func (s *policyIndex) useSet(p *namespaceRules, prefix string, match podMatch, proto core.Protocol, port string) string {
+func (s policySets) useSet(p *namespaceRules, prefix string, match podMatch, proto core.Protocol, port string) string {
 	name := objectName(prefix, fmt.Sprintf("%q/%q/%q", match.key, proto, port))
-	if _, ok := s.sets[name]; !ok {
-		s.sets[name] = &policySet{match: match, proto: proto, port: port}
+	if _, ok := s[name]; !ok {
+		s[name] = &policySet{match: match, proto: proto, port: port}
 	}
 	kind := "ipv4_addr"
 	if port != "" {
@@ -51,33 +59,52 @@ func (s *policyIndex) useSet(p *namespaceRules, prefix string, match podMatch, p
 	return name
 }
 
-func (s *policyIndex) compilePoliciesIfChanged(policies []*networking.NetworkPolicy) {
-	slices.SortFunc(policies, func(a, b *networking.NetworkPolicy) int {
-		if n := cmp.Compare(a.Namespace, b.Namespace); n != 0 {
-			return n
+func (s *policyIndex) replacePolicies(namespace string, policies []*networking.NetworkPolicy) {
+	old := s.programs[namespace]
+	var used map[string]string
+	if len(policies) == 0 {
+		delete(s.programs, namespace)
+	} else {
+		slices.SortFunc(policies, func(a, b *networking.NetworkPolicy) int { return cmp.Compare(a.Name, b.Name) })
+		definitions := make(policySets)
+		program := definitions.compileNamespace(namespace, policies)
+		used = program.sets
+		for name := range used {
+			// Unlike selector set names, isolation set names don't encode their selector union.
+			isolation := slices.Contains(program.isolated[:], name)
+			set := s.sets[name]
+			if isolation || set == nil {
+				fresh := definitions[name]
+				if set != nil {
+					fresh.users = set.users
+				}
+				candidates := s.pods
+				if isolation {
+					candidates = s.byNamespace[namespace]
+				}
+				fresh.seed(candidates, s.namespaces)
+				s.sets[name], set = fresh, fresh
+			}
+			if old == nil || old.sets[name] == "" {
+				set.users++
+			}
 		}
-		return cmp.Compare(a.Name, b.Name)
-	})
-	if slices.EqualFunc(policies, s.policies, func(a, b *networking.NetworkPolicy) bool {
-		return a.Namespace == b.Namespace && a.Name == b.Name && reflect.DeepEqual(a.Spec, b.Spec)
-	}) {
-		return
+		s.programs[namespace] = program
 	}
-
-	// New set definitions need a fresh membership calculation, even for unchanged Pods.
-	*s = policyIndex{policies: policies, programs: make(map[string]*namespaceRules), sets: make(map[string]*policySet)}
-	for len(policies) != 0 {
-		namespace := policies[0].Namespace
-		end := 1
-		for end < len(policies) && policies[end].Namespace == namespace {
-			end++
+	if old != nil {
+		for name := range old.sets {
+			if used[name] == "" {
+				if set := s.sets[name]; set.users == 1 {
+					delete(s.sets, name)
+				} else {
+					set.users--
+				}
+			}
 		}
-		s.programs[namespace] = s.compileNamespace(namespace, policies[:end])
-		policies = policies[end:]
 	}
 }
 
-func (s *policyIndex) compileNamespace(namespace string, policies []*networking.NetworkPolicy) *namespaceRules {
+func (s policySets) compileNamespace(namespace string, policies []*networking.NetworkPolicy) *namespaceRules {
 	program := &namespaceRules{sets: make(map[string]string)}
 	var targets [2][]podMatch
 	for _, policy := range policies {
@@ -201,7 +228,7 @@ func selectIPBlock(block *networking.IPBlock, address string) peerMatch {
 	}}, literal: literal}
 }
 
-func (s *policyIndex) addAllows(p *namespaceRules, dir direction, target podMatch, namespace string, peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort) {
+func (s policySets) addAllows(p *namespaceRules, dir direction, target podMatch, namespace string, peers []networking.NetworkPolicyPeer, ports []networking.NetworkPolicyPort) {
 	if len(peers) == 0 {
 		anyPeer := peerMatch{podMatch: podMatch{key: "any", matches: func(podIP, map[string]labels.Set) bool { return true }}}
 		s.addPeerAllows(p, dir, target, anyPeer, ports)
@@ -215,7 +242,7 @@ func (s *policyIndex) addAllows(p *namespaceRules, dir direction, target podMatc
 	}
 }
 
-func (s *policyIndex) addPeerAllows(p *namespaceRules, dir direction, target podMatch, peer peerMatch, ports []networking.NetworkPolicyPort) {
+func (s policySets) addPeerAllows(p *namespaceRules, dir direction, target podMatch, peer peerMatch, ports []networking.NetworkPolicyPort) {
 	targetExpr := func() string {
 		return targetAddr[dir] + " @" + s.useSet(p, "target", target, "", "") + " "
 	}

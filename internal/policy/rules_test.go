@@ -69,7 +69,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 		}}}}},
 	}}}
 	var index policyIndex
-	index.update(policies, pods, namespaces)
+	index.update(pods, namespaces, map[string][]*networking.NetworkPolicy{"main": policies})
 	program := index.programs["main"]
 	ep := endpoint.Endpoint{Namespace: "main", IP: server.ip, IfName: "eth0"}
 	host, pod := index.hostRules(testPool), index.podRules(testPool, ep, true)
@@ -83,8 +83,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 
 	server.pod = server.pod.DeepCopy()
 	server.pod.Labels["role"] = "server"
-	pods = map[netip.Addr]podIP{server.ip: server, client.ip: client, wrongRole.ip: wrongRole, remote.ip: remote}
-	index.update(policies, pods, namespaces)
+	index.update(map[netip.Addr]podIP{server.ip: server}, nil, nil)
 	nextHost, nextPod := index.hostRules(testPool), index.podRules(testPool, ep, true)
 	for _, script := range []string{nextHost.script(host), nextPod.script(pod)} {
 		requireOnlySetChanges(t, script)
@@ -94,7 +93,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 		t.Fatal("label update must not recompile policies")
 	}
 
-	index.update(policies, pods, map[string]labels.Set{"main": {}, "blue": {"team": "other"}, "green": {"team": "blue"}})
+	index.update(nil, map[string]labels.Set{"blue": {"team": "other"}, "green": {"team": "blue"}}, nil)
 	for _, tc := range []struct {
 		script string
 		remote bool
@@ -122,14 +121,14 @@ func TestNamedPortTuplesAndIsolationUnion(t *testing.T) {
 		}},
 	}
 	var index policyIndex
-	index.update(policies, pods, nil)
+	index.update(pods, nil, map[string][]*networking.NetworkPolicy{"main": policies})
 	before := index.hostRules(testPool)
 	initial := before.script(nftState{})
 	requireInScript(t, initial, "ip daddr . meta l4proto . th dport @target_port_", "ip daddr . meta l4proto . th dport @peer_port_",
 		"{ 172.24.1.2 . tcp . 8080 }", "{ 172.24.1.3 . tcp . 8080, 172.24.2.2 . tcp . 9090 }")
 	client.pod = client.pod.DeepCopy()
 	client.pod.Labels["role"] = "other"
-	index.update(policies, map[netip.Addr]podIP{client.ip: client, localWeb.ip: localWeb, remoteWeb.ip: remoteWeb}, nil)
+	index.update(map[netip.Addr]podIP{client.ip: client}, nil, nil)
 	script := index.hostRules(testPool).script(before)
 	requireOnlySetChanges(t, script)
 	requireInScript(t, script, "delete element inet xnet_policy target_port_", index.programs["main"].isolated[ingress]+" { 172.24.1.2 }")
@@ -142,15 +141,63 @@ func TestVerdictMapUpdatesWhenPodIPIsReused(t *testing.T) {
 	pod := policyPod("old", "web", "172.24.1.2", true, 8080)
 	policies := []*networking.NetworkPolicy{{ObjectMeta: metav1.ObjectMeta{Name: "deny", Namespace: "new"}}}
 	var index policyIndex
-	index.update(policies, map[netip.Addr]podIP{pod.ip: pod}, nil)
+	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, map[string][]*networking.NetworkPolicy{"new": policies})
 	before := index.hostRules(testPool)
 	pod.pod = pod.pod.DeepCopy()
 	pod.pod.Namespace = "new"
-	index.update(policies, map[netip.Addr]podIP{pod.ip: pod}, nil)
+	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, nil)
 	script := index.hostRules(testPool).script(before)
 	requireInScript(t, script, "delete element inet xnet_policy ingress_dispatch { 172.24.1.2 }\nadd element inet xnet_policy ingress_dispatch { 172.24.1.2 : goto incoming_")
 	if strings.Contains(script, "egress_dispatch") || strings.Contains(script, "add table") {
 		t.Fatalf("must update only the affected map/set:\n%s", script)
+	}
+}
+
+func TestPolicyChangesOnlyRecompileTheirNamespace(t *testing.T) {
+	a := policyPod("a", "web", "172.24.1.2", true, 80)
+	b := policyPod("b", "web", "172.24.1.3", true, 80)
+	policy := func(namespace string) *networking.NetworkPolicy {
+		return &networking.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "allow"},
+			Spec: networking.NetworkPolicySpec{Ingress: []networking.NetworkPolicyIngressRule{{
+				From: []networking.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}},
+			}}}}
+	}
+	forA, forB := policy("a"), policy("b")
+	var index policyIndex
+	index.update(map[netip.Addr]podIP{a.ip: a, b.ip: b}, map[string]labels.Set{"a": {}, "b": {}},
+		map[string][]*networking.NetworkPolicy{"a": {forA}, "b": {forB}})
+	unaffected := index.programs["b"]
+	var peer string
+	for name := range unaffected.sets {
+		if strings.HasPrefix(name, "peer_") {
+			peer = name
+		}
+	}
+	shared := index.sets[peer]
+	if shared == nil || shared.users != 2 {
+		t.Fatal("expected a peer set shared across both namespaces")
+	}
+
+	before := index.hostRules(testPool)
+	forA = forA.DeepCopy()
+	forA.Spec.PodSelector = *roleSelector("other")
+	index.update(nil, nil, map[string][]*networking.NetworkPolicy{"a": {forA}})
+	after := index.hostRules(testPool)
+	script := after.script(before)
+	requireInScript(t, script, "delete element inet xnet_policy "+index.programs["a"].isolated[ingress]+" { 172.24.1.2 }")
+	if strings.Contains(script, "_dispatch") || strings.Contains(script, objectName("incoming", "b")) ||
+		index.programs["b"] != unaffected || index.sets[peer] != shared || shared.users != 2 {
+		t.Fatalf("policy update touched an unrelated program, map or shared set:\n%s", script)
+	}
+	index.update(nil, nil, map[string][]*networking.NetworkPolicy{"a": nil})
+	script = index.hostRules(testPool).script(after)
+	requireInScript(t, script, "add element inet xnet_policy ingress_dispatch { 172.24.1.2 : return }", "delete chain inet xnet_policy "+objectName("incoming", "a"))
+	if strings.Contains(script, peer) || strings.Contains(script, "172.24.1.3") || index.sets[peer] != shared || shared.users != 1 {
+		t.Fatalf("deleting policy must retain shared state and unrelated map entries:\n%s", script)
+	}
+	index.update(nil, nil, map[string][]*networking.NetworkPolicy{"b": nil})
+	if index.sets[peer] != nil || len(index.programs) != 0 {
+		t.Fatal("deleting the final policy must remove the unused sets and programs")
 	}
 }
 
@@ -165,7 +212,7 @@ func TestInvalidTargetSelectorDiscardsAllows(t *testing.T) {
 		}},
 	}
 	var index policyIndex
-	index.update(policies, map[netip.Addr]podIP{pod.ip: pod}, nil)
+	index.update(map[netip.Addr]podIP{pod.ip: pod}, nil, map[string][]*networking.NetworkPolicy{"main": policies})
 	program := index.programs["main"]
 	for _, dir := range []direction{ingress, egress} {
 		set := index.sets[program.isolated[dir]]

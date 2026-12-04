@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -166,7 +166,7 @@ func (a *appliedTable) sync(ctx context.Context, n ns.NetNS, next nftState, audi
 				if n != nil {
 					netns = n.Path()
 				}
-				ctrl.LoggerFrom(ctx).Info("Rebuilding NetworkPolicy table after failed verification", "netns", netns, "error", err)
+				klog.FromContext(ctx).Info("Rebuilding NetworkPolicy table after failed verification", "netns", netns, "error", err)
 				script = next.script(nftState{})
 			}
 		}
