@@ -87,7 +87,7 @@
 
 1. **Node Controller 监听全集群 Node**（[`internal/agent/node_controller.go`](../internal/agent/node_controller.go)）
    - 从 `kubeadm-config` 获取集群 PodCIDR 与 ServiceCIDR，按 `NODE_NAME`（或主机名）识别本节点。
-   - List/Watch 集群**所有 Node**，基于全量快照计算远端路由：
+   - 使用 Node Informer List/Watch 集群**所有 Node**。启动时从初始快照对账，之后按 Add/Update/Delete 事件只更新对应节点的路由：
      - 远端节点缺少 `spec.podCIDR` 或 IPv4 InternalIP 时自动跳过；有多个 IPv4 InternalIP 时仅取第一个。
      - 启动时若本节点尚未分配 PodCIDR，先撤下旧 `subnet.json` 并等待分配。
    - 若通过命令行显式传入 `-pod-cidr` / `-node-cidr` / `-service-cidr`，则跳过 Kubernetes Watch（不自动下发远端路由，多节点实验时需手工配置）。
@@ -114,7 +114,7 @@
      - 增量同步：保留仍匹配的路由，删除失效的 `proto 200` 路由，补充新增路由。
      - **绝不覆盖**：若发现其他组件已安装了同前缀或更具体的路由，Agent 会直接报错退出。
 4. **发布与更新收敛**
-   - 本机数据面和远端路由就绪后，才原子发布 `/run/xnet/subnet.json`（样例清单首次发布后安装 CNI 文件）。启用 NetworkPolicy 时，还会等待同一 Manager 内的策略控制器完成首轮 nftables 下发。
+   - 本机数据面和远端路由就绪后，才原子发布 `/run/xnet/subnet.json`（样例清单首次发布后安装 CNI 文件）。启用 NetworkPolicy 时，还会等待策略控制器完成首轮 nftables 下发。
    - 仅远端节点信息变动时，只增量同步路由，不重建 `xnet`。
    - 运行中本节点 PodCIDR 变更或丢失时，Agent 会报错退出，不在线重建。退出时清理配置文件、已安装的 CNI 文件、`xnet`、XNet NAT 链及全部 `proto 200` 路由。
 

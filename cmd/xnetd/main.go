@@ -14,20 +14,17 @@ import (
 	"syscall"
 	"time"
 
-	core "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/zjp2000/xnet/internal/agent"
 	"github.com/zjp2000/xnet/internal/kube"
 	"github.com/zjp2000/xnet/internal/policy"
-	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func main() {
@@ -77,6 +74,11 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 	if err != nil {
 		return err
 	}
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	restConfig.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return nodeAuthTransport{next, fail}
+	})
 	kubeClient, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
@@ -95,20 +97,22 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 		}
 	}
 
-	ctx, fail := context.WithCancelCause(ctx)
-	defer fail(nil)
-	restConfig.Wrap(func(next http.RoundTripper) http.RoundTripper {
-		return nodeAuthTransport{next, fail}
-	})
-
-	cacheOpts := cache.Options{ReaderFailOnMissingInformer: true}
-	if !opts.Config.IPvlanL3() {
-		cacheOpts.ByObject = map[client.Object]cache.ByObject{
-			&core.Node{}: {Field: fields.OneTermEqualSelector("metadata.name", nodeName)},
-		}
+	network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile)
+	nodes := agent.NewNodeController(nodeName, network)
+	if opts.Config.PolicyDir == "" {
+		err = nodes.Run(ctx, kubeClient, nil)
+	} else {
+		err = runWithPolicy(ctx, restConfig, kubeClient, nodes, nodeName, fail)
 	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
+}
+
+func runWithPolicy(ctx context.Context, restConfig *rest.Config, kubeClient kubernetes.Interface, nodes *agent.NodeController, nodeName string, fail context.CancelCauseFunc) error {
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Cache:                   cacheOpts,
+		Cache:                   cache.Options{ReaderFailOnMissingInformer: true},
 		Metrics:                 server.Options{BindAddress: "0"},
 		Controller:              config.Controller{SkipNameValidation: new(true)}, // Names need not be reserved globally without metrics.
 		GracefulShutdownTimeout: new(-time.Second),                                // Finish controller writes before host cleanup.
@@ -116,24 +120,20 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 	if err != nil {
 		return err
 	}
-
-	network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile)
-	nodes := agent.NewNodeController(nodeName, network, fail)
-	var startPolicy func(subnet.Config)
-	if opts.Config.PolicyDir != "" {
-		startPolicy, err = policy.SetupWithManager(mgr, nodeName, nodes.MarkPolicyReady, fail)
-		if err != nil {
-			return err
-		}
-	}
-	if err := nodes.SetupWithManager(mgr, startPolicy); err != nil {
+	startPolicy, err := policy.SetupWithManager(mgr, nodeName, nodes.MarkPolicyReady, fail)
+	if err != nil {
 		return err
 	}
-
+	nodesDone := make(chan struct{})
+	go func() {
+		defer close(nodesDone)
+		if err := nodes.Run(ctx, kubeClient, startPolicy); err != nil {
+			fail(err)
+		}
+	}()
 	err = mgr.Start(ctx)
-	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
-		return cause
-	}
+	fail(err)
+	<-nodesDone
 	return err
 }
 

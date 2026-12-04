@@ -58,18 +58,21 @@ func hostGWRoutes(conf subnet.Config, linkIndex int, peers []HostGWPeer) ([]netl
 	return routes, nil
 }
 
-func planHostGWRoutes(current, desired []netlink.Route) (add, remove []netlink.Route, err error) {
+// scope limits which XNet routes may be changed; nil means full reconciliation.
+func planHostGWRoutes(current, desired []netlink.Route, scope func(netlink.Route) bool) (add, remove []netlink.Route, err error) {
 	pending := make(map[string]netlink.Route, len(desired))
 	for _, route := range desired {
 		pending[route.Dst.String()] = route
 	}
 	for _, route := range current {
-		if route.Protocol != hostGWProtocol {
+		owned := route.Protocol == hostGWProtocol
+		if !owned || (scope != nil && !scope(route)) {
 			if route.Dst != nil {
 				for _, want := range desired {
 					bits, _ := route.Dst.Mask.Size()
 					wantBits, _ := want.Dst.Mask.Size()
-					if bits >= wantBits && want.Dst.Contains(route.Dst.IP) {
+					if (bits >= wantBits && want.Dst.Contains(route.Dst.IP)) ||
+						(owned && route.Dst.Contains(want.Dst.IP)) {
 						return nil, nil, fmt.Errorf("host-gw route %s conflicts with existing route %s (protocol %d)", want.Dst, route.Dst, route.Protocol)
 					}
 				}
@@ -91,29 +94,54 @@ func planHostGWRoutes(current, desired []netlink.Route) (add, remove []netlink.R
 	return add, remove, nil
 }
 
-func SyncHostGWRoutes(conf subnet.Config, peers []HostGWPeer) error {
+func desiredHostGWRoutes(conf subnet.Config, peers []HostGWPeer) ([]netlink.Route, error) {
 	master, err := netlink.LinkByName(conf.Master.Master)
 	if err != nil {
-		return fmt.Errorf("find host-gw master %q: %w", conf.Master.Master, err)
+		return nil, fmt.Errorf("find host-gw master %q: %w", conf.Master.Master, err)
 	}
-	// RouteAdd validates that each next hop is directly reachable through this interface.
-	desired, err := hostGWRoutes(conf, master.Attrs().Index, peers)
+	return hostGWRoutes(conf, master.Attrs().Index, peers)
+}
+
+func SyncHostGWRoutes(conf subnet.Config, peers []HostGWPeer) error {
+	desired, err := desiredHostGWRoutes(conf, peers)
 	if err != nil {
 		return err
 	}
-	return syncHostGWRoutes(desired)
+	return syncHostGWRoutes(desired, nil)
+}
+
+// UpdateHostGWRoute applies one peer's change. An empty peer means no route.
+func UpdateHostGWRoute(conf subnet.Config, previous, next HostGWPeer) error {
+	var previousDst *net.IPNet
+	var desired []netlink.Route
+	var err error
+	if previous.CIDR != "" {
+		previousDst, err = subnet.ParseIPv4CIDR("previous remote nodeCIDR", previous.CIDR)
+		if err != nil {
+			return err
+		}
+	}
+	if next.CIDR != "" {
+		desired, err = desiredHostGWRoutes(conf, []HostGWPeer{next})
+		if err != nil {
+			return err
+		}
+	}
+	return syncHostGWRoutes(desired, func(route netlink.Route) bool {
+		return previousDst != nil && route.Dst.String() == previousDst.String()
+	})
 }
 
 func CleanHostGWRoutes() error {
-	return syncHostGWRoutes(nil)
+	return syncHostGWRoutes(nil, nil)
 }
 
-func syncHostGWRoutes(desired []netlink.Route) error {
+func syncHostGWRoutes(desired []netlink.Route, scope func(netlink.Route) bool) error {
 	current, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return fmt.Errorf("list main routing table: %w", err)
 	}
-	add, remove, err := planHostGWRoutes(current, desired)
+	add, remove, err := planHostGWRoutes(current, desired, scope)
 	if err != nil {
 		return err
 	}
@@ -126,7 +154,7 @@ func syncHostGWRoutes(desired []netlink.Route) error {
 		return err
 	}
 	for _, route := range add {
-		// Never replace a route inserted by another network component since the list operation.
+		// RouteAdd checks next-hop reachability without replacing a route inserted since the list.
 		if err := netlink.RouteAdd(&route); err != nil {
 			return fmt.Errorf("add host-gw route %s: %w", route, err)
 		}
