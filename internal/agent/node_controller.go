@@ -12,8 +12,6 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -22,7 +20,7 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// NodeController watches the local Node and, for ipvlan l3s, maintains peer routes.
+// NodeController watches all Nodes and maintains peer routes.
 type NodeController struct {
 	local             string
 	network           *NodeNetwork
@@ -51,7 +49,6 @@ type nodeChange struct {
 // Run processes changes serially, and stops the informer before returning for host cleanup.
 func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, startPolicy func(subnet.Config)) error {
 	n := c.network
-	watchPeers := n.conf.IPvlanL3()
 	var policyReady <-chan struct{}
 	if startPolicy != nil {
 		policyReady = c.policyReady
@@ -60,11 +57,7 @@ func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, sta
 			return err
 		}
 	}
-	informer := coreinformers.NewFilteredNodeInformer(kube, 0, nil, func(opts *metav1.ListOptions) {
-		if !watchPeers {
-			opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.local).String()
-		}
-	})
+	informer := coreinformers.NewNodeInformer(kube, 0, nil)
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer func() {
@@ -86,7 +79,7 @@ func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, sta
 		UpdateFunc: func(oldObj, newObj any) {
 			old, node := oldObj.(*core.Node), newObj.(*core.Node)
 			if old.UID != node.UID || old.Spec.PodCIDR != node.Spec.PodCIDR ||
-				(watchPeers && node.Name != c.local && !slices.Equal(old.Status.Addresses, node.Status.Addresses)) {
+				(node.Name != c.local && !slices.Equal(old.Status.Addresses, node.Status.Addresses)) {
 				send(node.Name, node)
 			}
 		},
@@ -125,7 +118,7 @@ func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, sta
 			policyReady = nil
 		case change := <-changes:
 			if change.name != c.local {
-				if watchPeers && ctx.Err() == nil {
+				if ctx.Err() == nil {
 					if err := c.syncPeer(peers, change); err != nil {
 						return err
 					}
@@ -166,18 +159,13 @@ func (c *NodeController) syncLocal(ctx context.Context, local *core.Node, peers 
 		}
 	} else {
 		if cidr == "" {
-			if n.conf.IPvlanL3() {
-				return removeFile(n.subnetFile)
-			}
-			return nil
+			return removeFile(n.subnetFile)
 		}
 		if err := c.initialize(cidr); err != nil {
 			return err
 		}
-		if n.conf.IPvlanL3() {
-			if err := c.syncHostGWRoutes(n.conf, slices.Collect(maps.Values(peers))); err != nil {
-				return err
-			}
+		if err := c.syncHostGWRoutes(n.conf, slices.Collect(maps.Values(peers))); err != nil {
+			return err
 		}
 		if startPolicy != nil {
 			startPolicy(n.conf)

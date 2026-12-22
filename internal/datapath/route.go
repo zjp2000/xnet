@@ -95,9 +95,9 @@ func planHostGWRoutes(current, desired []netlink.Route, scope func(netlink.Route
 }
 
 func desiredHostGWRoutes(conf subnet.Config, peers []HostGWPeer) ([]netlink.Route, error) {
-	master, err := netlink.LinkByName(conf.Master.Master)
+	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
-		return nil, fmt.Errorf("find host-gw master %q: %w", conf.Master.Master, err)
+		return nil, fmt.Errorf("find host-gw master %q: %w", conf.MasterInterface, err)
 	}
 	return hostGWRoutes(conf, master.Attrs().Index, peers)
 }

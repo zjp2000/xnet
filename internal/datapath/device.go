@@ -17,28 +17,6 @@ import (
 
 const deviceName = "xnet"
 
-func mapMacvlanMode(mode string) netlink.MacvlanMode {
-	switch {
-	case mode == "passthru":
-		return netlink.MACVLAN_MODE_PASSTHRU
-	case mode == "private":
-		return netlink.MACVLAN_MODE_PRIVATE
-	case mode == "vepa":
-		return netlink.MACVLAN_MODE_VEPA
-	}
-	return netlink.MACVLAN_MODE_BRIDGE // bridge
-}
-
-func mapIPVlanMode(mode string) netlink.IPVlanMode {
-	switch {
-	case mode == "l3":
-		return netlink.IPVLAN_MODE_L3
-	case mode == "l3s":
-		return netlink.IPVLAN_MODE_L3S
-	}
-	return netlink.IPVLAN_MODE_L2 // l2
-}
-
 func cleanDevice() error {
 	link, err := netlink.LinkByName(deviceName)
 	var notFound netlink.LinkNotFoundError
@@ -48,14 +26,9 @@ func cleanDevice() error {
 	if err != nil {
 		return fmt.Errorf("find %s device: %w", deviceName, err)
 	}
-	switch link.Type() {
-	case "ipvlan":
-		if err := cleanTC(link); err != nil {
-			return err
-		}
-	case "macvlan":
-	default:
-		return fmt.Errorf("refusing to delete %s device of type %s", deviceName, link.Type())
+	ipvlan, ok := link.(*netlink.IPVlan)
+	if !ok || ipvlan.Mode != netlink.IPVLAN_MODE_L3S {
+		return fmt.Errorf("refusing to delete %s device of type %s: expected IPvLAN L3S; clean up the old environment first", deviceName, link.Type())
 	}
 	if err := netlink.LinkDel(link); err != nil {
 		return fmt.Errorf("delete %s device: %w", deviceName, err)
@@ -63,29 +36,19 @@ func cleanDevice() error {
 	return nil
 }
 
-func addDevice(master netlink.Link, conf subnet.Config) error {
+func addDevice(master netlink.Link) error {
 	attrs := netlink.NewLinkAttrs()
 	attrs.Name = deviceName
 	attrs.ParentIndex = master.Attrs().Index
-	if conf.Master.Type == "macvlan" {
-		link := &netlink.Macvlan{LinkAttrs: attrs, Mode: mapMacvlanMode(conf.Master.Mode)}
-		if err := netlink.LinkAdd(link); err != nil {
-			return err
-		}
-		return netlink.SetPromiscOn(link)
-	}
-	return netlink.LinkAdd(&netlink.IPVlan{LinkAttrs: attrs, Mode: mapIPVlanMode(conf.Master.Mode)})
+	return netlink.LinkAdd(&netlink.IPVlan{LinkAttrs: attrs, Mode: netlink.IPVLAN_MODE_L3S})
 }
 
 // UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和 snat 转发规则。
 // 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
-func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err error) {
-	if conf.Master.Type != "macvlan" && conf.Master.Type != "ipvlan" {
-		return fmt.Errorf("unsupported device type %q", conf.Master.Type)
-	}
-	master, err := netlink.LinkByName(conf.Master.Master)
+func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (err error) {
+	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
-		return fmt.Errorf("find master device %q: %w", conf.Master.Master, err)
+		return fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
 	}
 	ipt, err := iptables.New()
 	if err != nil {
@@ -104,7 +67,7 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err err
 		}
 	}()
 
-	if err := addDevice(master, conf); err != nil {
+	if err := addDevice(master); err != nil {
 		return fmt.Errorf("create %s device: %w", deviceName, err)
 	}
 	link, err := netlink.LinkByName(deviceName)
@@ -116,11 +79,6 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr, serviceNet *net.IPNet) (err err
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fmt.Errorf("bring %s up: %w", deviceName, err)
-	}
-	if conf.IPvlanL2() {
-		if err := updateTC(master, link, serviceNet); err != nil {
-			return fmt.Errorf("configure ipvlan tc: %w", err)
-		}
 	}
 	if err := updateIptables(ipt, conf); err != nil {
 		return fmt.Errorf("configure XNet iptables rules: %w", err)

@@ -48,8 +48,7 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("XNET_FILES_TO_COPY_ON_BOOT", src+":"+dst)
-	n := NewNodeNetwork(subnet.Config{PodCIDR: "172.24.0.0/21"}, filepath.Join(dir, "subnet.json"))
-	n.conf.Master.Type, n.conf.Master.Mode = "ipvlan", "l3s"
+	n := NewNodeNetwork(subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", MasterInterface: "eth0"}, filepath.Join(dir, "subnet.json"))
 	c := NewNodeController(local.Name, n)
 	c.initialize = func(cidr string) error {
 		n.conf.NodeCIDR, n.configured = cidr, true

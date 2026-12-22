@@ -1,13 +1,13 @@
 GO ?= go
 export IMAGE_REPO ?= 192.168.20.1/xnet
 IMAGE ?= $(IMAGE_REPO):$(or $(shell git rev-parse --short HEAD 2>/dev/null),$(error 无法获取 Git 提交号，请用 IMAGE 指定完整镜像名))
-K8S_MANIFEST ?= examples/k8s/xnet-ipvlan.yaml
+K8S_MANIFEST ?= examples/k8s/xnet.yaml
 K8S_CONTEXT ?=
 
 docker-build = docker build -f script/image-builder/Dockerfile -t "$(1)" $(or $(2),.)
 
 .DEFAULT_GOAL := build
-.PHONY: build fmt check-fmt test test-xnetd vet check-scripts check-helm check smoke image push release k8s-deploy k8s-uninstall clean help
+.PHONY: build fmt check-fmt test test-xnetd test-netns test-policy-hooks test-network-policy vet check-scripts check-helm check smoke image push release k8s-deploy k8s-uninstall clean help
 
 build:
 	GO="$(GO)" ./build.sh
@@ -23,6 +23,16 @@ check-fmt:
 
 test:
 	"$(GO)" test ./...
+
+test-netns test-policy-hooks test-network-policy: build
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		./script/test/netns-smoke.sh $(NETNS_ARGS); \
+	else \
+		sudo env CNI_PATH="$${CNI_PATH:-/opt/cni/bin}" ./script/test/netns-smoke.sh $(NETNS_ARGS); \
+	fi
+
+test-policy-hooks: NETNS_ARGS := --policy-hooks
+test-network-policy: NETNS_ARGS := --network-policy
 
 test-xnetd: build
 	@if [ "$$(id -u)" -eq 0 ]; then \
@@ -106,6 +116,9 @@ help:
 		'make check-fmt        检查 Go 格式，不修改源码' \
 		'make test             运行 Go 测试' \
 		'make test-xnetd       在独立 netns 验证 Agent 启停（仅测试 VM，需要 root）' \
+		'make test-netns        双节点 CNI、Host-GW 和 NAT 测试（需要 root）' \
+		'make test-policy-hooks 验证 nftables 挂点（需要 root）' \
+		'make test-network-policy  NetworkPolicy 集成测试（需要 root）' \
 		'make vet              运行 Go 静态检查' \
 		'make check-scripts    检查 Shell 与 JSON 配置语法（需要 jq）' \
 		'make check-helm       检查 Helm Chart 并对照原有清单（需要 Helm、kubectl，无需集群）' \
@@ -115,7 +128,7 @@ help:
 		'make push             推送已构建的镜像（与构建时使用相同的 IMAGE）' \
 		'make release VERSION=vX.Y.Z  从已有 Git 标签构建并推送镜像，再推送标签到 origin' \
 		'make k8s-deploy       构建、推送并部署镜像，必须指定 K8S_CONTEXT' \
-		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
+		'                      默认 examples/k8s/xnet.yaml，可用 K8S_MANIFEST 覆盖清单' \
 		'make k8s-uninstall    按清单卸载 XNet，必须指定 K8S_CONTEXT' \
-		'                      默认 ipvlan，可用 K8S_MANIFEST 覆盖清单' \
+		'                      默认 examples/k8s/xnet.yaml，可用 K8S_MANIFEST 覆盖清单' \
 		'make clean            仅删除本地二进制'

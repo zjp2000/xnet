@@ -10,54 +10,45 @@ import (
 	"testing"
 )
 
-func TestReadConfAcceptsLegacyJSON(t *testing.T) {
-	got, err := ReadConf("testdata/legacy-subnet.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.PodCIDR != "172.24.0.0/21" || got.ServiceCIDR != "172.23.0.0/24" ||
-		got.NodeCIDR != "172.24.7.0/24" || got.Master.Type != "ipvlan" ||
-		got.Master.Master != "eth0" || got.Master.Mode != "l2" ||
-		got.DefaultNeighMac != "00:11:11:22:22:33" {
-		t.Fatalf("unexpected subnet configuration: %+v", got)
+func TestReadConfRejectsLegacyJSON(t *testing.T) {
+	if _, err := ReadConf("testdata/legacy-subnet.json"); err == nil || !strings.Contains(err.Error(), "masterInterface") {
+		t.Fatalf("ReadConf error = %v, want masterInterface error", err)
 	}
 }
 
-func TestReadConfChecksMode(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "subnet.json")
+func TestReadConfChecksNetwork(t *testing.T) {
 	for _, tt := range []struct {
-		kind, mode, want string
+		name, pod, node, service, master, want string
 	}{
-		{"macvlan", "", "bridge"},
-		{"ipvlan", "", "l2"},
-		{"ipvlan", "l3", ""},
+		{"missing pod", "", "172.24.1.0/24", "10.96.0.0/12", "eth0", "podCIDR"},
+		{"missing node", "172.24.0.0/16", "", "10.96.0.0/12", "eth0", "nodeCIDR"},
+		{"missing service", "172.24.0.0/16", "172.24.1.0/24", "", "eth0", "serviceCIDR"},
+		{"missing master", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", "", "masterInterface"},
+		{"bad service", "172.24.0.0/16", "172.24.1.0/24", "bad", "eth0", "serviceCIDR"},
+		{"IPv6 service", "172.24.0.0/16", "172.24.1.0/24", "fd00::/64", "eth0", "serviceCIDR"},
+		{"outside pod", "172.24.0.0/16", "172.25.1.0/24", "10.96.0.0/12", "eth0", "outside podCIDR"},
+		{"no pod addresses", "172.24.0.0/16", "172.24.1.0/31", "10.96.0.0/12", "eth0", "no addresses left"},
 	} {
-		t.Run(tt.kind+"/"+tt.mode, func(t *testing.T) {
-			conf := Config{PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.7.0/24"}
-			conf.Master.Type, conf.Master.Master, conf.Master.Mode = tt.kind, "eth0", tt.mode
+		t.Run(tt.name, func(t *testing.T) {
+			conf := Config{PodCIDR: tt.pod, NodeCIDR: tt.node, ServiceCIDR: tt.service, MasterInterface: tt.master}
+			path := filepath.Join(t.TempDir(), "subnet.json")
 			if err := WriteConf(path, conf); err != nil {
 				t.Fatal(err)
 			}
-			got, err := ReadConf(path)
-			if tt.want == "" {
-				if err == nil || !strings.Contains(err.Error(), "mode") {
-					t.Fatalf("ReadConf() error = %v, want mode error", err)
-				}
-			} else if err != nil || got.Master.Mode != tt.want {
-				t.Fatalf("ReadConf() = %+v, %v; want mode %q", got, err, tt.want)
+			if _, err := ReadConf(path); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ReadConf error = %v, want %q", err, tt.want)
 			}
 		})
 	}
 }
 
-func TestWriteConfPreservesLegacyJSON(t *testing.T) {
+func TestWriteConfPublishesAtomicJSON(t *testing.T) {
 	conf := Config{
 		PodCIDR:         "172.24.0.0/21",
 		ServiceCIDR:     "172.23.0.0/24",
 		NodeCIDR:        "172.24.7.0/24",
-		DefaultNeighMac: "00:11:11:22:22:33",
+		MasterInterface: "eth0",
 	}
-	conf.Master.Type, conf.Master.Master, conf.Master.Mode = "ipvlan", "eth0", "l2"
 	path := filepath.Join(t.TempDir(), "xnet", "subnet.json")
 	if err := WriteConf(path, conf); err != nil {
 		t.Fatal(err)
@@ -66,12 +57,16 @@ func TestWriteConfPreservesLegacyJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile("testdata/legacy-subnet.json")
+	want, err := os.ReadFile("testdata/subnet.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, bytes.TrimSpace(want)) {
 		t.Fatalf("subnet JSON = %s; want %s", got, want)
+	}
+
+	if read, err := ReadConf(path); err != nil || *read != conf {
+		t.Fatalf("ReadConf = %+v, %v; want %+v", read, err, conf)
 	}
 
 	old, err := os.Open(path)
@@ -80,6 +75,7 @@ func TestWriteConfPreservesLegacyJSON(t *testing.T) {
 	}
 	defer old.Close()
 	conf.NodeCIDR = "172.24.6.0/24"
+	conf.PolicyDir = "/run/xnet/subnet.json.policy"
 	if err := WriteConf(path, conf); err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +94,8 @@ func TestWriteConfPreservesLegacyJSON(t *testing.T) {
 	if err := json.Unmarshal(data, &replacement); err != nil {
 		t.Fatal(err)
 	}
-	if replacement.NodeCIDR != conf.NodeCIDR {
-		t.Fatalf("new reader saw nodeCIDR %s, want %s", replacement.NodeCIDR, conf.NodeCIDR)
+	if read, err := ReadConf(path); err != nil || *read != conf || replacement != conf {
+		t.Fatalf("new reader saw %+v, %v; want %+v", read, err, conf)
 	}
 	fi, err := os.Stat(path)
 	if err != nil {

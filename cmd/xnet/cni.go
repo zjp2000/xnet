@@ -32,8 +32,7 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		return err
 	}
 
-	neighs, err := genDelegateInfo(n, conf)
-	if err != nil {
+	if err := genDelegateInfo(n, conf); err != nil {
 		return fmt.Errorf("failed to generate delegate info: %w", err)
 	}
 
@@ -63,35 +62,30 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		return err
 	}
 
-	if conf.IPvlanL3() {
-		// 委托 ADD 已成功，后续配置失败时回收接口和 IPAM；DEL 失败则保留缓存供重试。
-		defer func() {
-			if err != nil {
-				if conf.PolicyDir != "" {
-					if forgetErr := endpoint.Forget(conf.PolicyDir, args.ContainerID, record); forgetErr != nil {
-						err = errors.Join(err, forgetErr)
-						return
-					}
-				}
-				delErr := invoke.DelegateDel(context.TODO(), n.Delegate["type"].(string), buf, nil)
-				if delErr == nil {
-					delErr = os.Remove(path)
-				}
-				err = errors.Join(err, delErr)
-			}
-		}()
-		result, err = configureIPvlanL3(args, result)
+	// 委托 ADD 已成功，后续配置失败时回收接口和 IPAM；DEL 失败则保留缓存供重试。
+	defer func() {
 		if err != nil {
+			if conf.PolicyDir != "" {
+				if forgetErr := endpoint.Forget(conf.PolicyDir, args.ContainerID, record); forgetErr != nil {
+					err = errors.Join(err, forgetErr)
+					return
+				}
+			}
+			delErr := invoke.DelegateDel(context.TODO(), n.Delegate["type"].(string), buf, nil)
+			if delErr == nil {
+				delErr = os.Remove(path)
+			}
+			err = errors.Join(err, delErr)
+		}
+	}()
+	result, err = configurePodDefaultRoute(args, result)
+	if err != nil {
+		return err
+	}
+	if conf.PolicyDir != "" {
+		if err := registerPolicyEndpoint(conf.PolicyDir, args.ContainerID, ep, result); err != nil {
 			return err
 		}
-		if conf.PolicyDir != "" {
-			if err := registerPolicyEndpoint(conf.PolicyDir, args.ContainerID, ep, result); err != nil {
-				return err
-			}
-		}
-	} else {
-		// shortcut: 邻居表写入失败不影响 ADD 返回成功；完善回滚后再向运行时报告错误。
-		updateNeigh(neighs, args)
 	}
 	return types.PrintResult(result, n.CNIVersion)
 }

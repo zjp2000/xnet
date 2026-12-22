@@ -18,39 +18,22 @@ const (
 
 // 添加 snat 规则
 func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
-	if conf.IPvlanL3() {
-		// L3 流量从宿主机 OUTPUT 进入 Netfilter，不需要 L2 的 TC/PREROUTING 接管。
-		if err := removeNATChain(ipt, "PREROUTING", xnetPreChain); err != nil {
-			return err
-		}
-	} else {
-		// 先于 Service DNAT 匹配 ClusterIP，供 kube-proxy 给相应的流量做 SNAT。
-		if err := syncNATChain(ipt, xnetPreChain, []string{"-s", conf.NodeCIDR, "-d", conf.ServiceCIDR, "-i", deviceName, "-j", "KUBE-MARK-MASQ"}); err != nil {
-			return err
-		}
-		if err := ipt.InsertUnique("nat", "PREROUTING", 1, "-j", xnetPreChain); err != nil {
-			return err
-		}
-	}
-
-	macvlanBridge := conf.Master.Type == "macvlan" && (conf.Master.Mode == "" || conf.Master.Mode == "bridge")
-	l3s := conf.IPvlanL3() && conf.Master.Mode == "l3s"
-	if !macvlanBridge && !conf.IPvlanL2() && !l3s {
-		return removeNATChain(ipt, "POSTROUTING", xnetPostChain)
+	// Remove only the obsolete XNet-owned chain left by older versions.
+	if err := removeNATChain(ipt, "PREROUTING", xnetPreChain); err != nil {
+		return err
 	}
 	// shortcut: 只在 CNI 父接口做 SNAT；实际出口不同时需要另行配置出口规则。
 	// Service 到这里可能已被 DNAT，须按连接的原始目的地址排除。
 	// 对 pod 访问集群外部的网络做 snat ，这个外部网络指的是 非 podCIDR 和 serviceCIDR
 	rules := [][]string{{
-		"-s", conf.NodeCIDR, "-o", conf.Master.Master, "!", "-d", conf.PodCIDR,
+		"-s", conf.NodeCIDR, "-o", conf.MasterInterface, "!", "-d", conf.PodCIDR,
 		"-m", "addrtype", "!", "--src-type", "LOCAL",
 		"-m", "conntrack", "!", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE",
-	}}
-	if l3s {
+	}, {
 		// 本地 Service Endpoint 的回包必须先进入宿主机，否则 IPvLAN 子设备间直接投递会绕过反向 NAT。
-		rules = append(rules, []string{"-s", conf.NodeCIDR, "-d", conf.NodeCIDR, "-o", deviceName,
-			"-m", "conntrack", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE"})
-	}
+		"-s", conf.NodeCIDR, "-d", conf.NodeCIDR, "-o", deviceName,
+		"-m", "conntrack", "--ctorigdst", conf.ServiceCIDR, "-j", "MASQUERADE",
+	}}
 	if err := syncNATChain(ipt, xnetPostChain, rules...); err != nil {
 		return err
 	}

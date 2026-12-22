@@ -26,12 +26,9 @@ func parseOptions(args []string) (agent.Options, error) {
 	flags.StringVar(&conf.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
 	flags.StringVar(&conf.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
 	flags.StringVar(&opts.RequestedNodeCIDR, "node-cidr", "", "node CIDR")
-	flags.BoolVar(&opts.NetworkPolicy, "network-policy", false, "enable experimental IPv4 nftables NetworkPolicy (ipvlan l3s and Kubernetes only)")
+	flags.BoolVar(&opts.NetworkPolicy, "network-policy", false, "enable experimental IPv4 nftables NetworkPolicy (Kubernetes only)")
 
-	flags.StringVar(&conf.Master.Type, "stick-cni-type", "macvlan", "Stick to CNI Plugin, support macvlan/ipvlan, default is macvlan")
-	flags.StringVar(&conf.Master.Master, "stick-cni-master", "", "Stick to CNI Plugin, master netcard")
-	flags.StringVar(&conf.Master.Mode, "stick-cni-mode", "bridge", "CNI mode: bridge for macvlan, l2 or l3s for ipvlan")
-	flags.StringVar(&conf.DefaultNeighMac, "ipvlan-neigh-mac", "", "default neigh mac address for ipvlan")
+	flags.StringVar(&conf.MasterInterface, "master-interface", "", "parent network interface (defaults to the default route interface)")
 
 	if err := flags.Parse(args); err != nil {
 		return agent.Options{}, err

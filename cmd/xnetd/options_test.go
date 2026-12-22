@@ -10,11 +10,11 @@ import (
 )
 
 func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
-	opts, err := parseOptions([]string{"-stick-cni-master=eth0", "--subnet-file=/tmp/custom.json"})
+	opts, err := parseOptions([]string{"-master-interface=eth0", "--subnet-file=/tmp/custom.json"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.Config.Master.Master != "eth0" || opts.SubnetFile != "/tmp/custom.json" {
+	if opts.Config.MasterInterface != "eth0" || opts.SubnetFile != "/tmp/custom.json" {
 		t.Fatalf("explicit flags not parsed: %+v", opts)
 	}
 
@@ -22,9 +22,16 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.Master.Master != "" ||
-		defaults.Config.Master.Type != "macvlan" || defaults.Config.Master.Mode != "bridge" {
+	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.MasterInterface != "" || defaults.NetworkPolicy {
 		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+}
+
+func TestParseOptionsRejectsLegacyFlags(t *testing.T) {
+	for _, arg := range []string{"-stick-cni-master=eth0", "-stick-cni-type=ipvlan", "-stick-cni-mode=l3s", "-ipvlan-neigh-mac=00:11:22:33:44:55"} {
+		if _, err := parseOptions([]string{arg}); err == nil {
+			t.Errorf("accepted removed flag %q", arg)
+		}
 	}
 }
 

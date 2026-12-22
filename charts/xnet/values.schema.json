@@ -2,10 +2,9 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "mode", "masterInterface", "networkPolicy"],
+  "required": ["image", "masterInterface", "networkPolicy"],
   "properties": {
     "image": { "type": "string", "pattern": "^\\S+$", "description": "Full XNet container image reference" },
-    "mode": { "enum": ["ipvlan-l2", "ipvlan-l3s", "macvlan-bridge"] },
     "masterInterface": { "type": "string", "minLength": 1 },
     "networkPolicy": {
       "type": "object",
@@ -15,15 +14,5 @@
         "enabled": { "type": "boolean" }
       }
     }
-  },
-  "if": {
-    "properties": {
-      "networkPolicy": {
-        "properties": { "enabled": { "const": true } }
-      }
-    }
-  },
-  "then": {
-    "properties": { "mode": { "const": "ipvlan-l3s" } }
   }
 }

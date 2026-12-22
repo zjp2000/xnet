@@ -1,26 +1,41 @@
 package agent
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
 
-func TestValidateSupportedModes(t *testing.T) {
+	"github.com/zjp2000/xnet/internal/subnet"
+)
+
+func TestValidateAndDefault(t *testing.T) {
 	for _, tt := range []struct {
-		kind, mode string
-		supported  bool
+		name, pod, node, service string
+		policy, valid            bool
 	}{
-		{"macvlan", "bridge", true},
-		{"macvlan", "vepa", false},
-		{"macvlan", "passthru", false},
-		{"macvlan", "private", false},
-		{"ipvlan", "l2", true},
-		{"ipvlan", "l3s", true},
-		{"ipvlan", "l3", false},
-		{"ipvlan", "bridge", false},
+		{"kubernetes", "", "", "", false, true},
+		{"kubernetes policy", "", "", "", true, true},
+		{"standalone", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", false, true},
+		{"standalone policy", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", true, false},
+		{"missing node CIDR", "172.24.0.0/16", "", "10.96.0.0/12", false, false},
+		{"missing service CIDR", "172.24.0.0/16", "172.24.1.0/24", "", false, false},
 	} {
-		t.Run(tt.kind+"/"+tt.mode, func(t *testing.T) {
-			var opts Options
-			opts.Config.Master.Type, opts.Config.Master.Mode, opts.Config.Master.Master = tt.kind, tt.mode, "eth0"
-			if err := opts.ValidateAndDefault(); (err == nil) != tt.supported {
-				t.Fatalf("ValidateAndDefault() = %v, want supported = %v", err, tt.supported)
+		t.Run(tt.name, func(t *testing.T) {
+			opts := Options{
+				Config:            subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service, MasterInterface: "eth0"},
+				SubnetFile:        filepath.Join(t.TempDir(), "subnet.json"),
+				RequestedNodeCIDR: tt.node, NetworkPolicy: tt.policy,
+			}
+			if err := opts.ValidateAndDefault(); (err == nil) != tt.valid {
+				t.Fatalf("ValidateAndDefault() = %v, want valid = %v", err, tt.valid)
+			}
+			if tt.valid {
+				wantDir := ""
+				if tt.policy {
+					wantDir = opts.SubnetFile + ".policy"
+				}
+				if opts.Config.MasterInterface != "eth0" || opts.Config.PolicyDir != wantDir {
+					t.Fatalf("unexpected config: %+v", opts.Config)
+				}
 			}
 		})
 	}

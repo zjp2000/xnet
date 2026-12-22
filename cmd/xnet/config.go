@@ -25,7 +25,6 @@ const defaultDataDir = "/var/lib/cni/xnet"
 type NetConf struct {
 	types.NetConf
 
-	IPAM       map[string]interface{} `json:"ipam,omitempty"`
 	Delegate   map[string]interface{} `json:"delegate"`
 	SubnetFile string                 `json:"subnetFile"`
 	DataDir    string                 `json:"dataDir"`

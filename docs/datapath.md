@@ -1,24 +1,23 @@
 # 数据面详解：IPvLAN L3S
 
-> **一句话定位**：节点路由型数据面——Pod 只把**本节点 PodCIDR** 当作直连网段，其余流量统一走无网关默认路由；跨节点通过宿主机 `host-gw` 路由直连转发，**彻底告别虚拟网关、静态邻居和 TC 重定向**。
+> **一句话定位**：节点路由型数据面——Pod 只把**本节点 PodCIDR** 当作直连网段，其余流量统一走无网关默认路由；跨节点通过宿主机 `host-gw` 路由直连转发，无需虚拟网关、静态邻居或 TC 重定向。
 
 | 配置项 | 值 |
 | --- | --- |
-| **部署清单** | [`examples/k8s/xnet-ipvlan-l3s.yaml`](../examples/k8s/xnet-ipvlan-l3s.yaml) |
-| **关键启动参数** | `-stick-cni-type=ipvlan -stick-cni-mode=l3s` |
+| **部署清单** | [`examples/k8s/xnet.yaml`](../examples/k8s/xnet.yaml) |
+| **父接口参数** | `-master-interface=eth0`（省略时自动发现） |
 | **跨节点要求** | 所有节点的**首个 IPv4 InternalIP** 必须在父接口 `$PARENT` 上直接可达，且各节点 PodCIDR 互不重叠 |
 | **内核要求** | 开启 `CONFIG_IPVLAN_L3S` 及相应 conntrack / NAT 支持 |
-| **与其他模式对比** | [macvlan bridge](macvlan-bridge.md)（二层独立 MAC） · [IPvLAN L2](ipvlan-l2.md)（二层虚拟网关 + TC） |
 
 > [!NOTE]
 > **为什么是 `l3s` 而不是普通 `l3`？**
-> 对发往 Pod 的入站包，普通 IPvLAN L3 在进入 IP 层前就切换到 Pod 子接口，绕过宿主机的入站 Netfilter。**L3S** 则让宿主机的 conntrack 同时看到出站包和入站回包，从而支持出口 SNAT 和 kube-proxy 的 Service NAT。普通 `l3` 仅保留在内部代码中，不可作为当前部署选项。
+> 对发往 Pod 的入站包，普通 IPvLAN L3 在进入 IP 层前就切换到 Pod 子接口，绕过宿主机的入站 Netfilter。**L3S** 则让宿主机的 conntrack 同时看到出站包和入站回包，从而支持出口 SNAT 和 kube-proxy 的 Service NAT。因此 XNet 固定使用 L3S，不提供普通 L3 或其他模式的实现。
 
 ---
 
 ## 1. 网络拓扑与地址规划
 
-与两种 L2 模式不同，IPvLAN L3S 下 **Pod 和宿主机 `xnet` 都使用本节点 PodCIDR 的掩码（如 `/24`）**，而非集群掩码（`/21`）。
+**Pod 和宿主机 `xnet` 都使用本节点 PodCIDR 的掩码（如 `/24`）**，而非集群掩码（`/21`）。所有 IPvLAN 子接口均与父接口共享 MAC，通过 IPv4 目的地址区分流量。
 
 ### 双节点示例拓扑
 
@@ -31,7 +30,7 @@
 | **宿主机 `xnet` 地址** | `172.24.0.1/24` | `172.24.1.1/24` |
 | **Pod 分配范围** | `172.24.0.2 – 172.24.0.254` | `172.24.1.2 – 172.24.1.254` |
 
-> [`NetworkInfo`](../internal/subnet/address.go) 在每个节点网段中保留网络地址（`.0`）、首个可用地址（`.1` 分配给宿主机 `xnet`）以及广播地址（`.255`）。
+> [`NetworkInfo`](../internal/subnet/address.go) 在每个节点网段中保留网络地址（`.0`）、首个可用地址（`.1` 分配给宿主机 `xnet`）以及广播地址（`.255`）。`/30` 仅分配一个 Pod 地址，`/31`、`/32` 被拒绝。
 
 ```text
           Node A (192.0.2.101)                              Node B (192.0.2.102)
@@ -60,7 +59,7 @@
 | **本地 Pod / 宿主机 `xnet`** | 同父接口的 IPvLAN 子接口间按目的 IP 直接交付；宿主机通过 `xnet` 直连路由访问本地 Pod | Pod 不会发 ARP 寻找虚拟网关或远端 Pod |
 | **远端 Pod** | Pod 走 `default dev eth0` → 源宿主机命中 `host-gw` 路由 → 经 `$PARENT` 交给对端节点 IP → 对端宿主机交付给本地 Pod | 跨节点保留原始 Pod 源 IP；宿主机在底层仅解析对端节点 IP 的 MAC |
 | **集群外部地址** | 交给宿主机按真实路由选出口；若经 `$PARENT` 出站且命中 SNAT 规则，则伪装为节点出口地址 | 若实际出口不是 `$PARENT`，需另配出口 SNAT 或上游回程路由 |
-| **ClusterIP (Service)** | Pod 流量进入宿主机 `OUTPUT` 路径，由 `kube-proxy` 做 Service DNAT，再按 Endpoint IP 选路 | XNet 不在此模式跳入 `KUBE-MARK-MASQ`，也不实现 Service DNAT；若 DNAT 到**本节点 Pod**，触发下述“本地回流 SNAT” |
+| **ClusterIP (Service)** | Pod 流量进入宿主机 `OUTPUT` 路径，由 `kube-proxy` 做 Service DNAT，再按 Endpoint IP 选路 | XNet 不创建 `XNET-PREROUTING` 或跳入 `KUBE-MARK-MASQ`，也不实现 Service DNAT；若 DNAT 到**本节点 Pod**，触发下述“本地回流 SNAT” |
 
 ### IPv4 收发包的 Netfilter 路径
 
@@ -93,7 +92,7 @@
    - 若通过命令行显式传入 `-pod-cidr` / `-node-cidr` / `-service-cidr`，则跳过 Kubernetes Watch（不自动下发远端路由，多节点实验时需手工配置）。
 2. **创建 `xnet` 接口**（[`internal/datapath/device.go`](../internal/datapath/device.go)）
    - 开启 IPv4 转发，在 `$PARENT` 下创建 `IPVLAN_MODE_L3S` 子接口 `xnet`，配置节点掩码地址（如 `172.24.0.1/24`）并置 `UP`，内核自动安装本节点 PodCIDR 直连路由。
-   - **不修改** `$PARENT` 的 IP 或默认路由，**不安装** TC，并主动清理 L2 遗留的 `XNET-PREROUTING`。
+   - **不修改** `$PARENT` 的 IP 或默认路由，**不安装** TC，并精确清理旧版 XNet 自有的 `XNET-PREROUTING`。若同名设备不是 IPvLAN L3S，则拒绝删除并要求先清理旧环境。
 3. **协调 `host-gw` 路由**（[`internal/datapath/route.go`](../internal/datapath/route.go)）
    - 为每个有效远端节点在宿主机 IPv4 `main` 路由表写入一条路由（使用协议号 `200` 标识 XNet 所有权，**不是** fwmark，也不增设策略路由表或 `ip rule`）：
      ```go
@@ -121,7 +120,7 @@
 ### 3.2 `xnet` CNI：委托配 IP + 安装无网关默认路由
 
 1. **委托配 IP（不下发路由）**：[`genDelegateInfo`](../cmd/xnet/delegate.go) 调用标准 `ipvlan`（`mode: l3s`）和 `host-local`。IPAM 的 `subnet` 为本节点 PodCIDR，`gateway` 字段虽填入本节点 `xnet` IP，但 XNet **不让 IPAM 下发任何路由**，该 IP 并非实际下一跳。
-2. **安装无网关默认路由**：委托 `ADD` 成功后，[`configureIPvlanL3`](../cmd/xnet/route.go) 进入 Pod netns，按 `args.IfName` 添加 `scope link` 默认路由（不指定 `Gw`），并同步修正返回给运行时的 CNI 结果（清空 IPAM `Gateway`）：
+2. **安装无网关默认路由**：委托 `ADD` 成功后，[`configurePodDefaultRoute`](../cmd/xnet/route.go) 进入 Pod netns，按 `args.IfName` 添加 `scope link` 默认路由（不指定 `Gw`），并同步修正返回给运行时的 CNI 结果（清空 IPAM `Gateway`）：
    ```go
    dst := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
    err = ns.WithNetNSPath(args.Netns, func(_ ns.NetNS) error {
@@ -139,8 +138,8 @@
    res.Routes = append(res.Routes, &types.Route{Dst: dst, Scope: &scope})
    ```
 3. **回滚、`DEL` 与 `CHECK`**：
-   - [`cmdAdd`](../cmd/xnet/cni.go) 在委托调用前先持久化配置缓存；若后续默认路由安装或结果输出失败，会自动调用委托 `DEL` 回滚接口与 IPAM（回滚失败则保留缓存供重试）。
-   - 正常 `DEL` 按缓存清理，不依赖当前 `subnet.json`；当前 `CHECK` 不检查接口、路由或 IPAM 状态。
+   - [`cmdAdd`](../cmd/xnet/cni.go) 在委托调用前先持久化配置缓存；若后续默认路由安装、策略登记/等待或结果输出失败，先清理策略登记，再调用委托 `DEL` 回滚接口与 IPAM（登记清理或回滚失败则保留缓存供重试）。
+   - 正常 `DEL` 按缓存中的原始插件类型和配置清理，不依赖当前 `subnet.json` 或 Agent；当前 `CHECK` 不检查接口、路由或 IPAM 状态。
 
 ### 3.3 两条 SNAT 规则（外网出口 + 本地 Service 回流）
 
@@ -188,7 +187,8 @@
 以 Node A 上的 Pod（`172.24.0.2/24`）为例：
 
 ```bash
-# 确认掩码为本节点 /24（而非集群 /21）
+# 确认设备模式及掩码为本节点 /24（而非集群 /21）
+ip -d link show eth0
 ip -4 addr show dev eth0
 
 # 确认默认路由无 via，且不依赖静态网关邻居
@@ -219,6 +219,6 @@ iptables -t nat -S
 ## 5. 验证状态与注意事项
 
 - **已通过的双节点隔离测试**：[双节点 IPvLAN L3S 测试脚本](development.md#双节点-ipvlan-l3s-测试脚本)已覆盖真实 `xnetd` + `xnet` CNI `ADD`/`DEL`、同/跨节点 Pod 互通、外网 SNAT、模拟 `OUTPUT` DNAT 到本地/远端后端，以及路由冲突时的 `ADD` 回滚。
-- **真实集群冒烟**：已验证[策略模式下的 Pod 直连及 kube-proxy ClusterIP](network-policy.md#验证与停用)。
+- **历史真实集群冒烟**：重构前曾验证[策略启用时的 Pod 直连及 kube-proxy ClusterIP](network-policy.md#验证与停用)；本次重构尚未做真实集群 E2E。
 - **尚未验收的范围**：NodePort、HostPort、非 Pod Endpoint 及节点重启。
-- **模式切换警告**：同一父接口**不能**混用 IPvLAN L2 与 L3S，也不可直接滚动切换；从旧版普通 `l3` 迁移或在 L2/L3S 间切换前，务必先清理已有 Pod 和宿主机旧数据面。
+- **旧版本迁移**：不可直接滚动升级旧数据面，请按[迁移指南](development.md#旧版本迁移)先清理已有 Pod 和宿主机旧资源。

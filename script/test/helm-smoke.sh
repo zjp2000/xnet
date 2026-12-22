@@ -27,18 +27,15 @@ check_manifest() {
     compare "$@"
 }
 
-check_manifest xnet-ipvlan.yaml --set-string image=192.168.20.1/xnet:dev \
-    --set mode=ipvlan-l2,networkPolicy.enabled=false
-check_manifest xnet-macvlan.yaml --set-string image=192.168.20.1/xnet:dev \
-    --set mode=macvlan-bridge,networkPolicy.enabled=false
-check_manifest xnet-ipvlan-l3s.yaml --set-string image=192.168.20.1/library/xnet:v0.1.0 \
+check_manifest xnet.yaml --set-string image=192.168.20.1/library/xnet:v0.1.0 \
     --set networkPolicy.enabled=false
 
-kubectl kustomize "$manifests/l3s-network-policy" --load-restrictor=LoadRestrictionsNone > "$tmp/expected.yaml"
+kubectl kustomize "$manifests/network-policy" > "$tmp/expected.yaml"
 compare --set-string image=192.168.20.1/library/xnet:v0.1.0
+compare --set-string image=192.168.20.1/library/xnet:v0.1.0 --set networkPolicy.enabled=true
 
 render --set-string image=example.com/xnet:test,masterInterface=ens192 > "$tmp/manifest.yaml"
-grep -qF -- '-stick-cni-master=ens192' "$tmp/manifest.yaml"
+grep -qF -- '-master-interface=ens192' "$tmp/manifest.yaml"
 
 reject() {
     if render "$@" > "$tmp/invalid.log" 2>&1; then
@@ -49,6 +46,8 @@ reject() {
 }
 
 reject
-reject --set-string image=example.com/xnet:test,mode=ipvlan-l3
-reject --set-string image=example.com/xnet:test,mode=ipvlan-l2
+reject --set-string image=example.com/xnet:test,mode=ipvlan-l3s
+reject --set-string image=example.com/xnet:test,masterInterface=
+reject --set-string image=example.com/xnet:test,networkPolicy.enabled=invalid
+reject --set-string image=example.com/xnet:test,unknown=value
 printf 'Helm rendering matches the deployment manifests.\n'

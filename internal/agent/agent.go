@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 
@@ -42,10 +43,8 @@ func (n *NodeNetwork) RunStandalone(ctx context.Context, nodeCIDR string) error 
 	if err := n.initialize(nodeCIDR); err != nil {
 		return err
 	}
-	if n.conf.IPvlanL3() {
-		if err := datapath.SyncHostGWRoutes(n.conf, nil); err != nil {
-			return err
-		}
+	if err := datapath.SyncHostGWRoutes(n.conf, nil); err != nil {
+		return err
 	}
 	if err := n.publish(); err != nil {
 		return err
@@ -57,26 +56,27 @@ func (n *NodeNetwork) RunStandalone(ctx context.Context, nodeCIDR string) error 
 // initialize 配置
 func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	n.conf.NodeCIDR = nodeCIDR
-	_, _, nodeAddr, _, _, err := subnet.NetworkInfo(&n.conf)
+	_, _, nodeAddr, err := subnet.NetworkInfo(&n.conf)
 	if err != nil {
 		return err
 	}
-	serviceNet, err := subnet.ParseIPv4CIDR("serviceCIDR", n.conf.ServiceCIDR)
-	if err != nil {
+	if _, err := subnet.ParseIPv4CIDR("serviceCIDR", n.conf.ServiceCIDR); err != nil {
 		return err
 	}
 	// Withdraw old configuration before touching the datapath so new ADDs cannot use it.
 	if err := removeFile(n.subnetFile); err != nil {
 		return err
 	}
-	if n.conf.IPvlanL3() {
-		n.routesManaged = true
-		// Old host-gw routes might conflict with the new local connected route.
-		if err := datapath.CleanHostGWRoutes(); err != nil {
-			return err
-		}
+	// Check the parent before removing existing routes.
+	if _, err := netlink.LinkByName(n.conf.MasterInterface); err != nil {
+		return fmt.Errorf("find master device %q: %w", n.conf.MasterInterface, err)
 	}
-	if err := datapath.UpdateXNetDev(n.conf, nodeAddr, serviceNet); err != nil {
+	n.routesManaged = true
+	// Old host-gw routes might conflict with the new local connected route.
+	if err := datapath.CleanHostGWRoutes(); err != nil {
+		return err
+	}
+	if err := datapath.UpdateXNetDev(n.conf, nodeAddr); err != nil {
 		return err
 	}
 	n.configured = true
@@ -99,7 +99,7 @@ func (n *NodeNetwork) publish() error {
 	klog.InfoS("Published subnet configuration",
 		"subnetFile", n.subnetFile, "podCIDR", conf.PodCIDR,
 		"serviceCIDR", conf.ServiceCIDR, "nodeCIDR", conf.NodeCIDR,
-		"cniType", conf.Master.Type, "master", conf.Master.Master, "mode", conf.Master.Mode)
+		"masterInterface", conf.MasterInterface)
 	return nil
 }
 

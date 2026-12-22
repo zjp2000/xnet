@@ -2,7 +2,6 @@ package agent
 
 import (
 	"fmt"
-	"net"
 	"path/filepath"
 
 	"k8s.io/client-go/util/homedir"
@@ -40,23 +39,13 @@ func (opts *Options) ValidateAndDefault() error {
 		}
 		conf.PolicyDir = path + ".policy"
 	}
-	if err := conf.ValidateMode(); err != nil {
-		return err
-	}
-
-	if conf.Master.Master == "" {
+	if conf.MasterInterface == "" {
 		master, err := datapath.GetDefaultGatewayInterface()
 		if err != nil {
-			return fmt.Errorf("must specify master interface, use 'stick-cni-master'")
+			return fmt.Errorf("must specify master interface, use 'master-interface'")
 		}
-		conf.Master.Master = master
+		conf.MasterInterface = master
 		klog.InfoS("Using default gateway interface as CNI master", "master", master)
-	}
-
-	if conf.DefaultNeighMac != "" {
-		if _, err := net.ParseMAC(conf.DefaultNeighMac); err != nil {
-			return fmt.Errorf("parse MAC address failed, check 'ipvlan-neigh-mac'")
-		}
 	}
 	return nil
 }

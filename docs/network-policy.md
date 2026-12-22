@@ -5,9 +5,9 @@
 | 项目 | 说明 |
 | --- | --- |
 | **默认状态** | **Helm 默认开启**；普通 YAML 清单关闭，可用专用 Kustomize 覆盖清单启用 |
-| **适用数据面** | 仅支持 XNet 的 **IPv4 [IPvLAN L3S](ipvlan-l3s.md)** |
+| **数据面** | XNet 的 **IPv4 [IPvLAN L3S](datapath.md)** |
 | **底层实现** | 独立原生 nftables 表 `inet xnet_policy`（动态写入内核，不落盘 `/etc/nftables.conf`） |
-| **部署入口** | [Helm Chart](../charts/xnet/) 或 [Kustomize 覆盖清单](../examples/k8s/l3s-network-policy/kustomization.yaml) |
+| **部署入口** | [Helm Chart](../charts/xnet/) 或 [Kustomize 覆盖清单](../examples/k8s/network-policy/kustomization.yaml) |
 | **额外权限** | `xnetd` 需额外授予 `SYS_ADMIN` 及只读 RBAC；业务 Pod 须满足严格安全约束 |
 
 > [!WARNING]
@@ -57,7 +57,7 @@
 
 ### 四类流量的实际检查路径
 
-下表只列执行 NetworkPolicy 的检查点，不是报文经过的所有挂点。跨节点包也会经过源 Pod 的 `OUTPUT`，但 Egress 策略由源宿主机检查；目标节点的 `PREROUTING` 也在收包路径上，但 XNet 不在该挂点安装策略链。完整路径见 [IPv4 收发包的 Netfilter 路径](ipvlan-l3s.md#ipv4-收发包的-netfilter-路径)。
+下表只列执行 NetworkPolicy 的检查点，不是报文经过的所有挂点。跨节点包也会经过源 Pod 的 `OUTPUT`，但 Egress 策略由源宿主机检查；目标节点的 `PREROUTING` 也在收包路径上，但 XNet 不在该挂点安装策略链。完整路径见 [IPv4 收发包的 Netfilter 路径](datapath.md#ipv4-收发包的-netfilter-路径)。
 
 | 流量类型 | 实际经过的检查点 | 关键说明 |
 | --- | --- | --- |
@@ -298,7 +298,7 @@ ip saddr @target_demo_role_client_HASH ip daddr 198.51.100.0/24 ip daddr != 198.
 
 > [!CAUTION]
 > **禁止对存量 Pod 直接滚动开启！**
-> 所有 XNet 节点必须保持同一模式。未重新走过 CNI `ADD` 的存量 Pod **没有 Pod 侧规则**，同节点直投将不受隔离。启用前请先暂停调度、停止或迁出所有旧 XNet Pod，确认已完成 CNI `DEL`，再启用策略模式并重建 Pod。
+> 未重新走过 CNI `ADD` 的存量 Pod **没有 Pod 侧规则**，同节点直投将不受隔离。启用前请先暂停调度、停止或迁出所有旧 XNet Pod，确认已完成 CNI `DEL`，再启用策略并重建 Pod。
 
 - **内核与组件**：节点需支持 IPvLAN L3S、conntrack 和 nftables。
 - **容器运行时（CRI）**：
@@ -307,7 +307,7 @@ ip saddr @target_demo_role_client_HASH ip daddr 198.51.100.0/24 ip daddr != 198.
 
 ### Agent 权限模型
 
-与普通 IPvLAN L3S 模式相比，启用策略后 `xnetd` 新增的权限边界如下：
+与不启用策略的基础部署相比，启用策略后 `xnetd` 新增的权限边界如下：
 
 | 权限维度 | 策略模式配置 | 说明 |
 | --- | --- | --- |
@@ -332,23 +332,24 @@ ip saddr @target_demo_role_client_HASH ip daddr 198.51.100.0/24 ip daddr != 198.
 
 ### 部署到测试集群
 
-基于当前版本构建并推送镜像（旧版 `v0.1.0` 镜像不支持 NetworkPolicy）。任选一种安装方式。
+基于当前版本构建并推送镜像（旧镜像与新参数不兼容）。按[旧版本迁移说明](development.md#旧版本迁移)清理旧环境后，任选一种安装方式。
 
 #### Helm
 
-Chart 默认使用 `mode: ipvlan-l3s` 且开启策略。满足上述条件后，参照 [Helm 部署指南](development.md#使用-helm-部署到测试集群) 配置镜像和父接口即可安装。如需关闭，设置 `networkPolicy.enabled: false`，已有策略部署须先按[安全停用步骤](#安全停用步骤)清理。
+Chart 默认开启策略。满足上述条件后，参照 [Helm 部署指南](development.md#使用-helm-部署到测试集群) 配置镜像和父接口即可安装。如需关闭，设置 `networkPolicy.enabled: false`，已有策略部署须先按[安全停用步骤](#安全停用步骤)清理。
 
 Chart 的策略挂载与 Kustomize 一致，使用 `/run/netns`；若 CRI 使用不同路径，部署前须按[启用条件](#启用条件与安全要求)调整挂载。
 
 #### Kustomize
 
-1. 按测试环境修改基础清单 [`examples/k8s/xnet-ipvlan-l3s.yaml`](../examples/k8s/xnet-ipvlan-l3s.yaml) 中的镜像地址和父接口名称。
-2. 使用 Kustomize 策略覆盖清单渲染并部署（`--load-restrictor=LoadRestrictionsNone` 仅用于引用仓库内上一级目录的基础清单）：
+1. 按测试环境修改基础清单 [`examples/k8s/xnet.yaml`](../examples/k8s/xnet.yaml) 中的镜像地址和父接口名称。
+2. 使用 Kustomize 策略覆盖清单渲染并部署：
 
 ```bash
 K8S_CONTEXT=xnet-test
-kubectl kustomize examples/k8s/l3s-network-policy --load-restrictor=LoadRestrictionsNone > /tmp/xnet-l3s-policy.yaml
-kubectl --context="$K8S_CONTEXT" apply -f /tmp/xnet-l3s-policy.yaml
+kubectl kustomize examples/k8s/network-policy/ > /tmp/xnet-policy.yaml
+kubectl --context="$K8S_CONTEXT" apply -f /tmp/xnet-policy.yaml
+# 也可直接使用：kubectl --context="$K8S_CONTEXT" apply -k examples/k8s/network-policy/
 kubectl --context="$K8S_CONTEXT" -n kube-system rollout status daemonset/kube-xnet-ds
 ```
 
@@ -444,11 +445,11 @@ fi
 无需完整集群，可在测试机上运行双节点隔离冒烟测试（使用真实双节点 IPvLAN L3S + nftables，配合模拟 API Watch 和 Service DNAT，覆盖首包隔离、策略动态增删、回包放行、不安全 Pod 的 `ADD` 回滚，Pod / Namespace 标签变化只增删 set 元素、策略修改保留无关链，以及无 API 事件时修复宿主机和 Pod 的规则漂移）：
 
 ```bash
-make build
-sudo ./script/test/ipvlan-l3-smoke.sh l3s --network-policy
+make test-network-policy
 
 # 若标准 CNI 插件不在 /opt/cni/bin：
-# sudo env CNI_PATH=/path/to/plugins ./script/test/ipvlan-l3-smoke.sh l3s --network-policy
+# CNI_PATH=/path/to/plugins make test-network-policy
+# 已编译时也可直接运行：sudo ./script/test/netns-smoke.sh --network-policy
 ```
 
 ### 真实集群验证记录（verdict map / named set 重构前）

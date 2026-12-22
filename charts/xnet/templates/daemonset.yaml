@@ -1,4 +1,3 @@
-{{- $mode := splitList "-" .Values.mode }}
 {{- $policy := .Values.networkPolicy.enabled }}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -40,9 +39,7 @@ spec:
         command:
         - /bin/xnetd
         args:
-        - {{ printf "-stick-cni-master=%s" .Values.masterInterface | quote }}
-        - {{ printf "-stick-cni-type=%s" (first $mode) | quote }}
-        - {{ printf "-stick-cni-mode=%s" (last $mode) | quote }}
+        - {{ printf "-master-interface=%s" .Values.masterInterface | quote }}
         {{- if $policy }}
         - -network-policy
         {{- end }}

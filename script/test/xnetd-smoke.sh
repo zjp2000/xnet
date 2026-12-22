@@ -6,7 +6,7 @@ unset XNET_FILES_TO_COPY_ON_BOOT
 fail() { printf 'xnetd 测试失败：%s\n' "$*" >&2; exit 1; }
 
 (( EUID == 0 )) || fail '需要 root，请在 Linux 测试虚拟机运行 make test-xnetd'
-for tool in ip iptables tc jq; do
+for tool in ip iptables tc jq timeout; do
     command -v "$tool" >/dev/null || fail "缺少命令 $tool"
 done
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -42,16 +42,21 @@ created=1
 ip -n "$ns" link add lab-parent type veth peer name lab-peer
 ip -n "$ns" link set lab-parent up
 ip -n "$ns" link set lab-peer up
+ip -n "$ns" addr add 192.0.2.101/24 dev lab-parent
+ip -n "$ns" route add default via 192.0.2.1
+# Seed an obsolete XNet chain; the unrelated target chain must survive.
 ns_exec iptables -t nat -N KUBE-MARK-MASQ
+ns_exec iptables -t nat -N XNET-PREROUTING
+ns_exec iptables -t nat -A XNET-PREROUTING -j KUBE-MARK-MASQ
+ns_exec iptables -t nat -A PREROUTING -j XNET-PREROUTING
+
+agent_args=(-master-interface=lab-parent -pod-cidr=172.24.0.0/21 -node-cidr=172.24.0.0/24
+    -service-cidr=172.23.0.0/24 -subnet-file="$subnet")
 
 run_case() {
-    local kind=$1 mode=$2 i rc=0 rules filters prefix=21
-    if [[ $kind == ipvlan && $mode != l2 ]]; then prefix=24; fi
-    printf '测试 %s %s\n' "$kind" "$mode"
-    ip netns exec "$ns" "$agent" \
-        -stick-cni-master=lab-parent -stick-cni-type="$kind" -stick-cni-mode="$mode" \
-        -pod-cidr=172.24.0.0/21 -node-cidr=172.24.0.0/24 -service-cidr=172.23.0.0/24 \
-        -subnet-file="$subnet" >"$log" 2>&1 &
+    local i rc=0 rules
+    printf '测试 IPvLAN L3S\n'
+    ip netns exec "$ns" "$agent" "${agent_args[@]}" "$@" >"$log" 2>&1 &
     pid=$!
     for ((i=0; i<100; i++)); do
         kill -0 "$pid" 2>/dev/null || fail 'Agent 在发布子网前退出'
@@ -59,38 +64,23 @@ run_case() {
         sleep 0.1
     done
     [[ -s $subnet ]] || fail '等待 subnet.json 超时'
-    jq -e --arg kind "$kind" --arg mode "$mode" '
-        .podCIDR == "172.24.0.0/21" and .nodeCIDR == "172.24.0.0/24" and
-        .serviceCIDR == "172.23.0.0/24" and
-        .Master == {Type: $kind, Master: "lab-parent", Mode: $mode}
+    jq -e '
+        . == {podCIDR: "172.24.0.0/21", nodeCIDR: "172.24.0.0/24",
+              serviceCIDR: "172.23.0.0/24", masterInterface: "lab-parent"}
     ' "$subnet" >/dev/null || fail 'subnet.json 与启动参数不一致'
-    ip -n "$ns" -j -d -4 addr show dev xnet | jq -e --arg kind "$kind" --arg mode "$mode" --argjson prefix "$prefix" '
-        .[0] | .linkinfo.info_kind == $kind and .linkinfo.info_data.mode == $mode and
-        any(.addr_info[]; .local == "172.24.0.1" and .prefixlen == $prefix)
+    ip -n "$ns" -j -d -4 addr show dev xnet | jq -e '
+        .[0] | .linkinfo.info_kind == "ipvlan" and .linkinfo.info_data.mode == "l3s" and
+        any(.addr_info[]; .local == "172.24.0.1" and .prefixlen == 24)
     ' >/dev/null || fail 'xnet 的设备类型、模式或地址不符'
-    if [[ $prefix == 21 ]]; then
-        ns_exec iptables -t nat -C PREROUTING -j XNET-PREROUTING
-        ns_exec iptables -t nat -C XNET-PREROUTING -s 172.24.0.0/24 -d 172.23.0.0/24 -i xnet -j KUBE-MARK-MASQ
-    elif ns_exec iptables -t nat -S XNET-PREROUTING >/dev/null 2>&1; then
-        fail 'L3S 不应安装 L2 的 Service 接管规则'
+    if ns_exec iptables -t nat -S XNET-PREROUTING >/dev/null 2>&1; then
+        fail 'L3S 不应安装旧 Service 接管规则'
     fi
     ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
     ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -o lab-parent ! -d 172.24.0.0/21 \
         -m addrtype ! --src-type LOCAL -m conntrack ! --ctorigdst 172.23.0.0/24 -j MASQUERADE
-    if [[ $kind/$mode == ipvlan/l3s ]]; then
-        ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -d 172.24.0.0/24 -o xnet \
-            -m conntrack --ctorigdst 172.23.0.0/24 -j MASQUERADE
-    fi
-    if [[ $kind/$mode == ipvlan/l2 ]]; then
-        filters=$(ns_exec tc filter show dev lab-parent egress pref 40000)
-        grep -Fq 'match ac170000/ffffff00 at 16' <<< "$filters" &&
-            grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到 Service 的 tc 重定向规则'
-        filters=$(ns_exec tc filter show dev lab-parent egress pref 40001)
-        grep -Fq 'dst_mac 02:00:00:00:00:fe' <<< "$filters" &&
-            grep -Fq 'Ingress Redirect to device xnet' <<< "$filters" || fail '未找到默认网关的 tc 重定向规则'
-    elif [[ $kind == ipvlan ]]; then
-        [[ -z $(ns_exec tc filter show dev lab-parent egress) ]] || fail 'L3S 不应安装 TC 重定向'
-    fi
+    ns_exec iptables -t nat -C XNET-POSTROUTING -s 172.24.0.0/24 -d 172.24.0.0/24 -o xnet \
+        -m conntrack --ctorigdst 172.23.0.0/24 -j MASQUERADE
+    [[ -z $(ns_exec tc filter show dev lab-parent egress) ]] || fail '不应安装 TC 重定向'
 
     kill -TERM "$pid"
     for ((i=0; i<100; i++)); do
@@ -106,15 +96,38 @@ run_case() {
     rules=$(ns_exec iptables -t nat -S)
     if grep -Eq 'XNET-(PRE|POST)ROUTING' <<< "$rules"; then fail '退出后残留 XNet 链或跳转'; fi
     ns_exec iptables -t nat -S KUBE-MARK-MASQ >/dev/null
-    if [[ $kind == ipvlan ]]; then
-        filters=$(ns_exec tc filter show dev lab-parent egress)
-        [[ -z $filters ]] || fail '退出后残留 tc 过滤器'
-    fi
-    printf '通过：%s %s 启动与退出清理\n' "$kind" "$mode"
+    [[ -z $(ns_exec tc filter show dev lab-parent egress) ]] || fail '退出后残留 tc 过滤器'
+    [[ -z $(ip -n "$ns" route show proto 200) ]] || fail '退出后残留 Host-GW 路由'
+    printf '通过：IPvLAN L3S 启动与退出清理\n'
 }
 
-run_case macvlan bridge
-run_case ipvlan l2
-printf '复用父接口，验证 ipvlan L2 再次启动\n'
-run_case ipvlan l2
-run_case ipvlan l3s
+run_case
+printf '复用父接口，验证自动发现接口及再次启动\n'
+run_case -master-interface=
+
+reject() {
+    local want=$1
+    shift
+    if ns_exec timeout 10 "$agent" "${agent_args[@]}" "$@" >"$log" 2>&1; then
+        fail "接受了非法配置：$*"
+    fi
+    grep -Fq "$want" "$log" || fail "未报告预期错误：$want"
+    [[ ! -e $subnet ]] || fail '失败后残留 subnet.json'
+}
+
+reject 'nodeCIDR must be an IPv4 CIDR' -node-cidr=bad
+reject 'no addresses left' -node-cidr=172.24.0.0/31
+reject 'serviceCIDR must be an IPv4 CIDR' -service-cidr=fd00::/64
+reject 'find master device' -master-interface=missing-parent
+
+# A foreign link and an old-mode link must survive a failed initialization.
+ip -n "$ns" link add xnet type veth peer name foreign-peer
+reject 'refusing to delete xnet device'
+ip -n "$ns" link show dev xnet >/dev/null
+ip -n "$ns" link show dev foreign-peer >/dev/null
+ip -n "$ns" link del xnet
+ip -n "$ns" link add link lab-parent name xnet type ipvlan mode l2
+reject 'refusing to delete xnet device'
+ip -n "$ns" -j -d link show dev xnet | jq -e '.[0].linkinfo.info_data.mode == "l2"' >/dev/null
+ip -n "$ns" link del xnet
+printf '通过：非法配置与同名设备保护\n'

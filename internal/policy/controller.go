@@ -41,7 +41,7 @@ type ruleset struct {
 
 func newRuleset(node string, conf subnet.Config) (*ruleset, error) {
 	// 计算本节点实际可分配的 PodIP 范围
-	first, last, _, _, _, err := subnet.NetworkInfo(&conf)
+	first, last, _, err := subnet.NetworkInfo(&conf)
 	if err != nil {
 		return nil, err
 	}

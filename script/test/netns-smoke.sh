@@ -5,14 +5,14 @@ export LC_ALL=C
 unset XNET_FILES_TO_COPY_ON_BOOT
 export CNI_PATH=${CNI_PATH:-/opt/cni/bin}
 fail() { printf 'ipvlan L3S 测试失败：%s\n' "$*" >&2; exit 1; }
-[[ ${1:-l3s} == l3s && $# -le 2 ]] || fail '用法：ipvlan-l3-smoke.sh [l3s [--policy-hooks|--network-policy]]'
-case ${2:-} in
+[[ $# -le 1 ]] || fail '用法：netns-smoke.sh [--policy-hooks|--network-policy]'
+case ${1:-} in
     '') ;;
     --policy-hooks|--network-policy) command -v nft >/dev/null || fail '缺少命令 nft' ;;
-    *) fail '用法：ipvlan-l3-smoke.sh [l3s [--policy-hooks|--network-policy]]' ;;
+    *) fail '用法：netns-smoke.sh [--policy-hooks|--network-policy]' ;;
 esac
 (( EUID == 0 )) || fail '请在 Linux 测试虚拟机中以 root 运行'
-for tool in ip iptables jq ping python3; do
+for tool in ip iptables tc jq ping python3; do
     command -v "$tool" >/dev/null || fail "缺少命令 $tool"
 done
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -40,7 +40,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 pod_namespaces=("$pa" "$pa2" "$pb")
-if [[ ${2:-} == --network-policy ]]; then pod_namespaces+=("$late"); fi
+if [[ ${1:-} == --network-policy ]]; then pod_namespaces+=("$late"); fi
 for ns in "$a" "$b" "$ext" "${pod_namespaces[@]}"; do
     ip netns add "$ns"
     namespaces+=("$ns")
@@ -182,10 +182,10 @@ for ((i=0; i<100; i++)); do
 done
 (( i < 100 )) || fail '等待 Node API 超时'
 policy_args=()
-if [[ ${2:-} == --network-policy ]]; then policy_args=(-network-policy); fi
+if [[ ${1:-} == --network-policy ]]; then policy_args=(-network-policy); fi
 for node in a b; do
     ip netns exec "${!node}" env NODE_NAME="$node" "$repo/bin/xnetd" \
-        -stick-cni-master=lab-parent -stick-cni-type=ipvlan -stick-cni-mode=l3s "${policy_args[@]}" \
+        -master-interface=lab-parent "${policy_args[@]}" \
         -kubeconfig-file="$work/kubeconfig" -subnet-file="$work/$node.json" >"$work/$node.log" 2>&1 &
     agents+=("$!")
 done
@@ -194,6 +194,18 @@ for ((i=0; i<100; i++)); do
     sleep 0.1
 done
 (( i < 100 )) || fail '等待 xnetd 发布配置超时'
+for node in a b; do
+    jq -e '.masterInterface == "lab-parent" and .podCIDR == "172.24.0.0/21" and
+        .serviceCIDR == "172.23.0.0/24" and (has("Master") | not)' "$work/$node.json" >/dev/null
+    ip -n "${!node}" -j -d link show dev xnet | jq -e '
+        .[0].linkinfo | .info_kind == "ipvlan" and .info_data.mode == "l3s"' >/dev/null
+    for direction in ingress egress; do
+        [[ -z $(ip netns exec "${!node}" tc filter show dev lab-parent "$direction") ]] || fail '不应安装 TC 重定向'
+    done
+    if ip netns exec "${!node}" iptables -t nat -S XNET-PREROUTING >/dev/null 2>&1; then
+        fail '不应创建旧 PREROUTING 链'
+    fi
+done
 ip -n "$a" route show proto 200 | grep -Fq '172.24.1.0/24 via 192.0.2.102 dev lab-parent'
 ip -n "$b" route show proto 200 | grep -Fq '172.24.0.0/24 via 192.0.2.101 dev lab-parent'
 
@@ -210,8 +222,13 @@ add_pod() {
     result=$(cni ADD "$node" "$pod") || fail "ADD $pod：$result"
     jq -e --arg addr "$address/24" '
         .ips[0].address == $addr and (.ips[0].gateway == null) and
-        any(.routes[]; .dst == "0.0.0.0/0" and .gw == null)' <<<"$result" >/dev/null
-    ip -n "$pod" -j route show default | jq -e 'length == 1 and .[0].dev == "eth0" and .[0].gateway == null' >/dev/null
+        any(.routes[]; .dst == "0.0.0.0/0" and .gw == null and .scope == 253)' <<<"$result" >/dev/null
+    ip -n "$pod" -j -d -4 addr show dev eth0 | jq -e --arg addr "$address" '
+        .[0] | .linkinfo.info_kind == "ipvlan" and .linkinfo.info_data.mode == "l3s" and
+        any(.addr_info[]; .local == $addr and .prefixlen == 24)' >/dev/null
+    ip -n "$pod" -j route show default | jq -e '
+        length == 1 and .[0].dev == "eth0" and .[0].gateway == null and .[0].scope == "link"' >/dev/null
+    [[ -z $(ip -n "$pod" -4 neigh show dev eth0 nud permanent) ]] || fail '不应创建永久邻居项'
 }
 add_pod a "$pa" 172.24.0.2
 add_pod a "$pa2" 172.24.0.3
@@ -229,7 +246,7 @@ ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p icmp -j DNAT --to
 check_ping "$pa" 172.23.0.10
 check_ping "$pa" 172.23.0.11
 
-if [[ -n ${2:-} ]]; then
+if [[ -n ${1:-} ]]; then
     # Use fresh TCP connections; a positive check distinguishes policy drops
     # from a broken listener or route.
     for pod in "$pa2" "$pb"; do
@@ -268,7 +285,7 @@ PY
     }
 fi
 
-if [[ ${2:-} == --network-policy ]]; then
+if [[ ${1:-} == --network-policy ]]; then
     update_policies() {
         jq -c --arg rv "$1" '{rv:$rv,items: map({apiVersion:"networking.k8s.io/v1",kind:"NetworkPolicy",
             metadata:{name:.name, namespace:"lab", resourceVersion:$rv}, spec:.spec})}' > "$work/policies.new"
@@ -379,7 +396,7 @@ JSON
     printf '通过：NetworkPolicy 默认拒绝、允许规则叠加、连接回包、链和成员增量更新、漂移修复和删除恢复\n'
 fi
 
-if [[ ${2:-} == --policy-hooks ]]; then
+if [[ ${1:-} == --policy-hooks ]]; then
     add_probe() {
         local ns=$1 hook=$2 match=$3
         ip netns exec "$ns" nft -f - <<NFT
@@ -427,10 +444,11 @@ fi
 cni DEL a "$pa"
 cni DEL a "$pa2"
 cni DEL b "$pb"
+cni DEL a "$pa" # Repeated DEL must succeed without a cache.
 for pod in "$pa" "$pa2" "$pb"; do
     if ip -n "$pod" link show dev eth0 >/dev/null 2>&1; then fail 'DEL 后残留 Pod eth0'; fi
 done
-if [[ ${2:-} == --network-policy ]]; then
+if [[ ${1:-} == --network-policy ]]; then
     if cni ADD a "$pa" "$pa-unsafe" >"$work/capabilities.log" 2>&1; then
         fail '未 drop ALL 的 Pod 不应通过 ADD'
     fi
@@ -442,13 +460,23 @@ fi
 # Force the L3 post-ADD default-route step to fail; the delegate must be rolled back.
 ip -n "$pa" route add default dev lo
 if cni ADD a "$pa" >"$work/rollback.log" 2>&1; then fail '默认路由冲突时 ADD 应失败'; fi
-grep -Fq 'configure ipvlan L3 default route' "$work/rollback.log"
+grep -Fq 'configure Pod default route' "$work/rollback.log"
 if ip -n "$pa" link show dev eth0 >/dev/null 2>&1 || [[ -e $work/cache/$pa ]]; then fail 'ADD 回滚后残留接口或缓存'; fi
 if compgen -G "/var/lib/cni/networks/$name/172.24.*" >/dev/null; then fail 'ADD/DEL 后残留 IPAM 地址'; fi
 for pid in "${agents[@]}"; do kill -TERM "$pid"; wait "$pid"; done
 agents=()
-if [[ ${2:-} == --network-policy ]]; then
-    for node in "$a" "$b"; do ip netns exec "$node" nft list table inet xnet_policy >/dev/null; done
+if [[ ${1:-} == --network-policy ]]; then
+    # Keep host tables on stop (fail closed), but DEL must have removed all endpoint records.
+    for node in a b; do
+        ip netns exec "${!node}" nft list table inet xnet_policy >/dev/null
+        [[ -z $(find "$work/$node.json.policy" -maxdepth 1 -type f -print) ]] || fail 'DEL 后残留 Endpoint 记录'
+    done
 fi
 [[ -z $(ip -n "$a" route show proto 200) && -z $(ip -n "$b" route show proto 200) ]] || fail 'Agent 退出后残留 host-gw 路由'
+for node in a b; do
+    [[ ! -e $work/$node.json ]] || fail 'Agent 退出后残留 subnet.json'
+    if ip -n "${!node}" link show dev xnet >/dev/null 2>&1; then fail 'Agent 退出后残留 xnet 接口'; fi
+    rules=$(ip netns exec "${!node}" iptables -t nat -S)
+    if grep -Eq 'XNET-(PRE|POST)ROUTING' <<< "$rules"; then fail 'Agent 退出后残留 XNet NAT 规则'; fi
+done
 printf '通过：IPvLAN L3S CNI、host-gw、外部访问、回滚和清理\n'

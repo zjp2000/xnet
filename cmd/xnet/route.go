@@ -11,7 +11,7 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-func configureIPvlanL3(args *skel.CmdArgs, result types.Result) (types.Result, error) {
+func configurePodDefaultRoute(args *skel.CmdArgs, result types.Result) (types.Result, error) {
 	res, err := current.NewResultFromResult(result)
 	if err != nil {
 		return nil, err
@@ -25,7 +25,7 @@ func configureIPvlanL3(args *skel.CmdArgs, result types.Result) (types.Result, e
 		return netlink.RouteAdd(&netlink.Route{Dst: &dst, LinkIndex: link.Attrs().Index, Scope: netlink.SCOPE_LINK})
 	})
 	if err != nil {
-		return nil, fmt.Errorf("configure ipvlan L3 default route: %w", err)
+		return nil, fmt.Errorf("configure Pod default route: %w", err)
 	}
 	for _, ipc := range res.IPs {
 		ipc.Gateway = nil

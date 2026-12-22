@@ -99,14 +99,12 @@ spec:
       serviceAccountName: xnet
       containers:
       - name: kube-xnet
-        image: 192.168.20.1/xnet:dev
+        image: 192.168.20.1/library/xnet:v0.1.0
         imagePullPolicy: IfNotPresent
         command:
         - /bin/xnetd
         args:
-        - -stick-cni-master=eth0
-        - -stick-cni-type=ipvlan
-        - -stick-cni-mode=l2
+        - -master-interface=eth0
         resources:
           requests:
             cpu: "100m"

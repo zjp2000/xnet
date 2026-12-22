@@ -21,25 +21,13 @@ func ReadConf(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse netconf: %v", err)
 	}
 
-	if conf.PodCIDR == "" || conf.NodeCIDR == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no PodCIDR/NodeCIDR found")
+	if conf.MasterInterface == "" {
+		return nil, fmt.Errorf("invalid xnet subnet file: masterInterface is required")
 	}
-	if conf.Master.Type == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no 'type' field found")
+	if _, _, _, err := NetworkInfo(conf); err != nil {
+		return nil, fmt.Errorf("invalid xnet subnet file: %w", err)
 	}
-	if conf.Master.Master == "" {
-		return nil, fmt.Errorf("invalid xnet subnet file, no 'master' field found")
-	}
-	// Preserve the delegate defaults for subnet files without an explicit mode.
-	if conf.Master.Mode == "" {
-		switch conf.Master.Type {
-		case "macvlan":
-			conf.Master.Mode = "bridge"
-		case "ipvlan":
-			conf.Master.Mode = "l2"
-		}
-	}
-	if err := conf.ValidateMode(); err != nil {
+	if _, err := ParseIPv4CIDR("serviceCIDR", conf.ServiceCIDR); err != nil {
 		return nil, fmt.Errorf("invalid xnet subnet file: %w", err)
 	}
 	return conf, nil

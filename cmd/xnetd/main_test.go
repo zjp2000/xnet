@@ -40,7 +40,7 @@ func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 				Config:     subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service},
 				SubnetFile: path, RequestedNodeCIDR: "172.24.7.0/24",
 			}
-			opts.Config.Master.Type, opts.Config.Master.Mode, opts.Config.Master.Master = "macvlan", "bridge", strings.Repeat("x", 256)
+			opts.Config.MasterInterface = strings.Repeat("x", 256)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			if err := run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -85,7 +85,7 @@ func TestRunNodeListWatch(t *testing.T) {
 					fmt.Fprint(w, `{"kind":"ConfigMap","apiVersion":"v1","data":{"ClusterConfiguration":"networking: {podSubnet: 172.24.0.0/21, serviceSubnet: 172.23.0.0/24}"}}`)
 				case "/api/v1/nodes":
 					q := r.URL.Query()
-					if got := q.Get("fieldSelector"); got != "metadata.name=local" {
+					if got := q.Get("fieldSelector"); got != "" {
 						t.Errorf("Node fieldSelector = %q", got)
 					}
 					switch {
@@ -133,7 +133,7 @@ current-context: test
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			opts := agent.Options{Kubeconfig: config, SubnetFile: filepath.Join(dir, "subnet.json")}
-			opts.Config.Master.Type, opts.Config.Master.Mode, opts.Config.Master.Master = "macvlan", "bridge", "eth0"
+			opts.Config.MasterInterface = "eth0"
 			err := run(ctx, opts)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("run error = %v, want %q", err, tc.want)
