@@ -15,6 +15,5 @@ jobs:
         with:
           version: v3.17.4
       - run: sudo apt-get update && sudo apt-get install -y jq shellcheck python3-yaml
-      - run: make check
-      - run: make test-race
-      - run: make check-helm
+      - name: Check
+        run: make check RACE=1

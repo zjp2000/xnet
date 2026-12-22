@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+interrupt() {
+    local rc=$1
+    trap '' INT TERM HUP
+    if [[ -n $command_pid ]]; then
+        kill -TERM "$command_pid" 2>/dev/null || true
+        wait "$command_pid" || true
+        command_pid=''
+    fi
+    exit "$rc"
+}
+
 remove_container() {
     local id=$1 remaining
     if timeout -k 5s 90s docker rm -fv "$id"; then return 0; fi

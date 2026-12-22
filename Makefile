@@ -4,23 +4,11 @@ GO_BUILD_FLAGS ?= -trimpath -mod=readonly
 IMAGE_REPO ?= xnet
 IMAGE_TAG ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 export IMAGE ?= $(IMAGE_REPO):$(IMAGE_TAG)
-export K8S_CONTEXT ?=
-export HELM_RELEASE ?= xnet
-export NAMESPACE ?= kube-system
-export MASTER_INTERFACE ?= eth0
-export NETWORK_POLICY ?= true
-export HELM_TIMEOUT ?= 5m
-export KIND ?= kind
-export KIND_NODE_IMAGE ?=
-export KEEP_CLUSTER ?= 0
-export SUITE ?= all
-export E2E_SERVER_IMAGE ?= docker.io/library/busybox:1.37.0
-export E2E_CLIENT_IMAGE ?= docker.io/curlimages/curl:8.12.1
-export CNI_PATH ?= /opt/cni/bin
+RACE ?= 0
 
 .DEFAULT_GOAL := build
 .PHONY: build clean clean-artifacts fmt vet help check-fmt check-scripts check-helm test test-race smoke check \
-        test-agent test-datapath test-hooks test-policy test-integration test-e2e image push deploy uninstall
+        test-integration test-e2e image push deploy uninstall
 
 build: ## 构建 xnet 和 xnetd（BIN_DIR、GO_BUILD_FLAGS 可覆盖）
 	mkdir -p "$(BIN_DIR)"
@@ -39,13 +27,14 @@ fmt: ## 格式化 Go 源码
 vet: ## Go 静态检查
 	"$(GO)" vet ./...
 
-check-fmt: ## 检查 Go 源码格式
+check-fmt:
 	@files=$$(gofmt -l cmd internal) && { [ -z "$$files" ] || { printf '请先运行 make fmt：\n%s\n' "$$files" >&2; exit 1; }; }
 
-check-scripts: ## 检查 Shell、Python 和测试配置（需要 ShellCheck、PyYAML、jq）
+check-scripts:
 	bash hack/verify-scripts.sh
+	bash hack/test-artifact-lifecycle.sh
 
-check-helm: ## 验证 Chart（需要 Helm、PyYAML，不访问集群）
+check-helm:
 	bash hack/verify-helm.sh
 
 test: ## Go 单元测试
@@ -54,31 +43,24 @@ test: ## Go 单元测试
 test-race: ## Go 单元测试和竞态检测
 	"$(GO)" test -race ./...
 
-smoke: build ## 构建并检查 CNI VERSION（需要 jq）
+smoke: build
 	@out=$$(CNI_COMMAND=VERSION "$(BIN_DIR)/xnet") && printf '%s\n' "$$out" | jq -e \
 		'.supportedVersions == ["0.1.0","0.2.0","0.3.0","0.3.1","0.4.0","1.0.0"]'
 
-check: check-fmt check-scripts test vet smoke ## 非特权检查，不修改网络或访问集群
+ifeq ($(RACE),0)
+CHECK_TEST := test
+else ifeq ($(RACE),1)
+CHECK_TEST := test-race
+else ifneq ($(filter check,$(MAKECMDGOALS)),)
+$(error RACE 必须为 0 或 1)
+endif
 
-integration = run=; if [ "$$(id -u)" -ne 0 ]; then run=sudo; fi; \
-	$$run env CNI_PATH="$$CNI_PATH" XNET_BIN_DIR="$(abspath $(BIN_DIR))" "$(CURDIR)/test/integration/$(1).sh"
+check: check-fmt check-scripts check-helm vet $(CHECK_TEST) smoke ## 非特权综合检查（RACE=1 启用竞态检测）
 
-test-agent: build ## Agent 测试（Root；创建独立 Linux netns）
-	@$(call integration,agent)
+test-integration: build ## 顺序执行 Linux netns 测试（可指定 SUITE）
+	XNET_BIN_DIR="$(abspath $(BIN_DIR))" bash test/integration/run.sh
 
-test-datapath: build ## CNI、路由、NAT 测试（Root；创建独立 Linux netns）
-	@$(call integration,datapath)
-
-test-hooks: build ## Netfilter 挂点测试（Root；创建独立 Linux netns）
-	@$(call integration,hooks)
-
-test-policy: build ## NetworkPolicy 测试（Root；创建独立 Linux netns）
-	@$(call integration,policy)
-
-test-integration: build ## 顺序执行四组集成测试（Root；创建独立 Linux netns）
-	@set -e; for suite in agent datapath hooks policy; do $(call integration,$$suite); done
-
-test-e2e: ## 创建独立 kind 集群并执行 XNet E2E 测试
+test-e2e: ## 创建独立 kind 集群并执行 E2E 测试（可指定 SUITE）
 	bash test/e2e/run.sh
 
 image: ## 构建 Docker 镜像（可指定 IMAGE）

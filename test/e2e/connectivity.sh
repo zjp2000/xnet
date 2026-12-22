@@ -21,6 +21,25 @@ check_pod_cidr() {
     (( (addr >> (32-bits)) == (network >> (32-bits)) )) || fail "$pod 的 IP $ip 不属于 $node 的 $cidr"
 }
 
+start_echo() {
+    local ip existing
+    existing=$(docker ps -aq --filter "name=^/$echo_name\$")
+    [[ -z $existing ]] || fail "回显容器已存在：$echo_name"
+    echo_attempted=1
+    # BusyBox httpd supplies REMOTE_ADDR to CGI; normalize IPv4-mapped IPv6.
+    # shellcheck disable=SC2016
+    docker run -d --name "$echo_name" --label "xnet.io/test-run=$run_id" --cidfile "$work/echo.cid" \
+        --network kind --user 65532:65532 --cap-drop ALL "$E2E_SERVER_IMAGE" sh -ec '
+        mkdir -p /tmp/www/cgi-bin
+        printf "%s\n" "#!/bin/sh" "$1" >/tmp/www/cgi-bin/ip
+        chmod +x /tmp/www/cgi-bin/ip
+        exec httpd -f -p 8080 -h /tmp/www' -- \
+        'addr=${REMOTE_ADDR#\[}; addr=${addr%\]}; printf "Content-Type: text/plain\r\n\r\n%s\n" "${addr#::ffff:}"'
+    ip=$(docker inspect "$(<"$work/echo.cid")" --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}')
+    ipv4_number "$ip" >/dev/null || fail '无法获取 SNAT 回显容器 IPv4'
+    echo_url=http://$ip:8080/cgi-bin/ip
+}
+
 connectivity() {
     local pods=(server-a client-a server-b client-b) pod i host_port xnet_ip result
     for i in "${!pods[@]}"; do check_pod_cidr "${pods[i]}" "${workers[i/2]}"; done

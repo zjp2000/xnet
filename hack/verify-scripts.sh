@@ -2,11 +2,12 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-for script in hack/*.sh test/integration/*.sh test/integration/lib/*.sh test/e2e/*.sh; do
+scripts=(hack/*.sh test/integration/*.sh)
+for script in "${scripts[@]}" test/integration/lib/*.sh test/e2e/*.sh test/e2e/lib/*.sh; do
     bash -n "$script"
 done
-# All maintained shell files use Bash; ShellCheck follows the sourced libraries.
-shellcheck -x -a -P SCRIPTDIR hack/*.sh test/integration/*.sh test/e2e/run.sh
+# Check suites and libraries in the context of their entry points.
+shellcheck -x -a -P SCRIPTDIR "${scripts[@]}" test/e2e/run.sh
 
 for config in charts/xnet/values.schema.json internal/subnet/testdata/*.json; do
     jq -es 'length == 1 and (.[0] | type == "object")' "$config" >/dev/null

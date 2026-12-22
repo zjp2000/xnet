@@ -1,39 +1,67 @@
 # 开发与测试指南
 
-## 环境与构建
+## 开发环境
 
-使用 Linux、`go.mod` 声明的 Go 版本（或兼容版本）、GNU Make、Bash。非特权检查需要 jq、ShellCheck、Python 3 及 PyYAML；Chart 检查另需 Helm 3（CI 使用 3.17.4）。编译和测试不需要 Docker 或当前 kubeconfig，镜像任务才使用 Docker。
+使用 `go.mod` 声明的 Go 版本（或兼容版本）、GNU Make、Bash。构建和 Go 单元测试只需 Go 及模块依赖，不需要 Docker 或 kubeconfig；网络测试的额外依赖见对应章节。
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `GO` | `go` | Go 命令 |
+| `BIN_DIR` | `bin` | 本地二进制输出目录 |
+| `GO_BUILD_FLAGS` | `-trimpath -mod=readonly` | Go 构建参数 |
+| `RACE` | `0` | `make check` 执行普通测试（`0`）或 Race（`1`） |
+| `SUITE` | `all` | Integration 或 E2E 的套件 |
+| `CNI_PATH` | `/opt/cni/bin` | Integration 委托插件搜索路径（可用 `:` 分隔） |
+| `XNET_BIN_DIR` | 仓库下的 `bin/` | 直接运行 Integration 脚本时指定二进制目录；Make 自动传入 `BIN_DIR` 的绝对路径 |
+| `KIND` | `kind` | E2E 使用的 kind 命令 |
+| `KIND_NODE_IMAGE` | `kindest/node:v1.35.8` | kind 节点镜像 |
+| `KEEP_CLUSTER` | `0` | E2E 是否保留测试集群（`0` 或 `1`） |
+| `E2E_SERVER_IMAGE` | `docker.io/library/busybox:1.37.0` | E2E 服务端镜像，需提供 BusyBox httpd/CGI、wget 和 nslookup |
+| `E2E_CLIENT_IMAGE` | `docker.io/curlimages/curl:8.12.1` | E2E HTTP 客户端镜像 |
+
+## 构建与清理
 
 ```bash
-make clean
-make build                       # 默认目标；生成 bin/xnet 和 bin/xnetd
-make check                       # 格式、脚本、Unit、vet、CNI VERSION
-make test-race                    # 独立，不纳入 make check
-make check-helm                  # 离线 Helm lint、结构校验和 schema 负向用例
 make help
+make build                   # 默认目标；生成 bin/xnet 和 bin/xnetd
+make build BIN_DIR=bin/custom
+make clean BIN_DIR=bin/custom
+make clean                   # 只删 bin/xnet 和 bin/xnetd
 ```
 
-用 `make fmt` 格式化 Go 源码。可覆盖 `GO`、`BIN_DIR`、`GO_BUILD_FLAGS`；`clean` 只删除目标二进制。`make smoke` 检查 CNI VERSION 的 `supportedVersions`，不创建网络。CI 只跑非特权的 Check、Race 和 Helm，不部署集群或发布镜像。
+## 非特权检查
 
-| 测试类型 | 运行环境 | 验证目标 |
-| --- | --- | --- |
-| Unit | 普通环境，`go test ./...` | 参数、CIDR、路由规划、配置/缓存、策略编译与更新等 Go 逻辑 |
-| Integration | Linux Root + 独立 netns | 真实内核 IPvLAN、CNI 与防火墙；可控的模拟 API 与 Service DNAT |
-| E2E | Linux + Docker + kind（独立集群） | 真实 kubelet、CRI、Kubernetes API、kube-proxy 与 XNet 集成 |
+```bash
+make fmt                     # 用 gofmt 格式化 Go 源码
+make vet
+make check
+make check RACE=1
+```
+
+`make check` 额外需要 gofmt、ShellCheck、jq、Python 3 与 PyYAML、Helm 3。它检查 Go 格式、Shell/Python/JSON/YAML、产物生命周期和离线 Helm 渲染与 Schema，执行 `go vet`、一轮 Go 测试，并构建二进制检查 CNI `VERSION` 响应。它不安装依赖、不提权、不创建 netns，也不调用 Docker、kind 或访问 Kubernetes。`RACE=1` 用 Race 替代普通测试，不执行两轮。
+
+## Go 单元测试
+
+```bash
+make test
+make test-race
+```
+
+单测覆盖参数、CIDR、路由规划、配置/缓存、策略编译与更新等 Go 逻辑。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
 
 ## Integration：独立网络命名空间
 
 专用 Linux VM 需已加载或可加载 IPvLAN L3S、conntrack、NAT、nftables，具有创建 netns 和 veth/bridge 的权限。依赖 `ip`、`tc`、`ping`、`iptables`、`nft`、`jq`、`timeout`、Python 3，以及标准 `ipvlan`、`host-local` 二进制。默认从 `/opt/cni/bin` 查找插件。
 
 ```bash
-make test-agent
-make test-datapath
-make test-hooks
-make test-policy
-make -j test-integration CNI_PATH=/path/to/cni-plugins
+make test-integration
+make test-integration SUITE=agent
+make test-integration SUITE=datapath
+make test-integration SUITE=hooks
+make test-integration SUITE=policy
 ```
 
-四组按顺序运行，即使开启 Make 并行。Make 用当前用户构建，仅脚本创建网络时使用 sudo；不把完整用户环境交给 sudo。已构建时也可以直接 `sudo env CNI_PATH=/path/to/cni-plugins ./test/integration/policy.sh`，自定义构建路径时额外设置 `XNET_BIN_DIR`。
+默认按 `agent → datapath → hooks → policy` 串行运行；`make -j` 不改变顺序。Make 用当前用户构建；仅各套件以 root 运行，普通用户由入口调用 sudo，只显式透传 `CNI_PATH` 和 `XNET_BIN_DIR`。已构建时可直接执行 `SUITE=policy ./test/integration/run.sh`。
 
 ```mermaid
 flowchart LR
@@ -52,7 +80,7 @@ flowchart LR
 
 API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
 
-## Kubernetes E2E
+## kind E2E
 
 在 Linux 上准备可由当前用户访问的 Docker daemon、kind、kubectl、Helm 3、jq、curl、Python 3、GNU Make 和常用 coreutils（含 `timeout`、`sha256sum`）及 tar。需要镜像源和缺失 CNI 插件下载地址可访问、足够的 CPU、内存和磁盘空间；`artifacts/e2e/` 需可写。宿主机内核需支持 IPvLAN L3S、netns、nftables、conntrack 和 iptables NAT，脚本在 kind 节点内做功能探测，不主动修改宿主机 sysctl、防火墙或加载模块。
 
@@ -77,7 +105,7 @@ make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 | `policy` | 真实 NetworkPolicy API、两方向隔离、跨 Namespace/选择器/端口、ClusterIP、规则的更新/删除、Init Container/主容器启动阶段与身份更换 |
 | `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入 |
 
-默认 `SUITE=all`，最后执行 lifecycle。测试使用独立集群、临时 kubeconfig、唯一名称及镜像标签，不切换用户当前 Context。测试镜像可用 `E2E_SERVER_IMAGE`、`E2E_CLIENT_IMAGE` 覆盖（默认 BusyBox `1.37.0`、curl `8.12.1`；服务端需要 BusyBox httpd/CGI、wget、nslookup）。SNAT 从 Pod 请求位于 kind Docker bridge 的临时 HTTP CGI 回显容器，校验实际 TCP 对端为对应 Worker 的 eth0 IPv4；不访问公网，也不发布宿主机端口。
+默认按 `connectivity → service → policy → lifecycle` 串行运行，只创建一次集群。独立 kubeconfig、唯一集群名称和镜像标签与普通部署无关，不使用 `K8S_CONTEXT` 或 `IMAGE`。SNAT 测试从 Pod 请求 kind Docker bridge 上的临时 HTTP CGI 回显容器，校验实际 TCP 对端是对应 Worker 的 eth0 IPv4，不访问公网、不发布宿主机端口。
 
 E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前日志）、测试节点网络和 Pod netns 信息。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
 
@@ -90,20 +118,22 @@ E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent �
 - **Integration**：成功不创建诊断目录。测试失败或收到 SIGINT、SIGTERM、SIGHUP 时，先采集诊断再清理资源；仅资源清理失败时，保存清理错误及仍能获取的信息。诊断位于 `artifacts/integration/<timestamp>-<run-id>/<suite>/`。通过 sudo 启动时，本次诊断交给发起 sudo 的用户；直接以 root 运行时不推断其他用户。
 - **Kind E2E**：实时日志写入 `artifacts/e2e/<timestamp>-<run-id>/run.log`。成功时只删除本次运行目录；测试失败、收到上述信号或清理失败时，保留可用日志和失败摘要。测试本身失败时在销毁集群前采集诊断。日志写入失败也会使测试返回失败。`KEEP_CLUSTER=1` 只保留测试环境，不改变产物策略。
 
-`make clean` 只清理编译产物。`make clean-artifacts` 删除仓库下的整个 `artifacts/`，包括所有历史诊断，不清理测试资源、不自动提权。**不要在任何测试仍在运行时执行 `make clean-artifacts`。**
+显式执行 `make clean-artifacts` 会删除仓库下的整个 `artifacts/`，包括所有历史诊断，不清理测试资源、不自动提权。它与 `make clean` 独立。**不要在任何测试仍在运行时执行 `make clean-artifacts`。**
 
-无需特权即可运行 `bash hack/test-artifact-lifecycle.sh`，验证成功、失败及清理错误的产物保留逻辑。SIGKILL、系统崩溃或断电可能导致退出清理未执行，留下测试产物或测试资源，需要手动检查。
+`make check` 包含生命周期模拟检查，也可单独运行 `bash hack/test-artifact-lifecycle.sh`。SIGKILL、系统崩溃或断电可能使退出清理无法执行，需要手动检查。
 
-## 镜像、部署与配置参数
+## CI
 
-```bash
-make image IMAGE=registry.example.com/xnet:dev
-make push  IMAGE=registry.example.com/xnet:dev
-make deploy K8S_CONTEXT=xnet-test IMAGE=registry.example.com/xnet:dev MASTER_INTERFACE=ens192
-make uninstall K8S_CONTEXT=xnet-test    # 先按安全停用步骤处理 Pod 并确认 DEL
-```
+GitHub Actions 在 Ubuntu 24.04 上安装固定版本的 Helm 及 jq、ShellCheck、PyYAML，从 `go.mod` 获取 Go 版本。push 和 pull request 只运行 `make check RACE=1`；不执行 Integration 或 E2E，不推送镜像、不部署。
 
-构建、推送、安装各自独立。构建默认 `IMAGE_REPO=xnet`、`IMAGE_TAG` 为 Git 短提交号（无 Git 时为 `dev`）；推送与部署均需显式给出 `IMAGE`。构建使用多阶段 Dockerfile；最终镜像仅包含二进制和运行时需要的依赖、证书。请选用可被所有节点拉取的独立镜像标签。
+## 常见问题
+
+- **Integration 失败**：检查输出的产物目录和测试日志，确认 root 权限、内核能力及 `CNI_PATH`。若清理失败，核对并终止残留测试进程，再用 `sudo ip netns del <测试 netns>` 删除对应命名空间；只清理输出中确认属于本次运行的临时目录和 `/var/lib/cni/networks/` 下的测试目录。
+- **E2E 失败**：从输出路径下的 `summary.txt` 查看失败阶段及退出码，再查看 `run.log`、节点网络和 Agent 日志。若环境已保留或资源清理失败，按输出的本次资源名检查，勿清理无关集群、镜像和容器。
+
+## 镜像与部署参数
+
+构建和部署命令见 [README 快速部署](../README.md#快速部署)。默认 `IMAGE_REPO=xnet`、`IMAGE_TAG` 为 Git 短提交号（无 Git 时为 `dev`），只可用于构建；推送与部署均需显式给出 `IMAGE`。卸载用 `make uninstall K8S_CONTEXT=xnet-test`，请先按[安全停用步骤](network-policy.md#安全停用步骤)处理 Pod 并确认 DEL。
 
 | 部署变量 | 默认值 / 说明 |
 | --- | --- |

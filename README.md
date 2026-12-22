@@ -43,60 +43,30 @@ flowchart LR
 
 ```bash
 make image IMAGE=registry.example.com/xnet:dev
-make push  IMAGE=registry.example.com/xnet:dev
-
-helm install xnet ./charts/xnet \
-  --kube-context xnet-test \
-  --namespace kube-system \
-  --set-string image=registry.example.com/xnet:dev \
-  --set-string masterInterface=ens192 \
-  --wait --timeout 5m
+make push IMAGE=registry.example.com/xnet:dev
+make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INTERFACE=ens192
 ```
 
-新安装只使用基础数据面时，附加 `--set networkPolicy.enabled=false`。也可以用 Makefile 执行安装或升级；它会检查目标 Context 和现有 Release 的策略状态，不构建或推送镜像：
+推送和部署必须显式指定 `IMAGE`；部署和卸载必须显式指定 `K8S_CONTEXT`。新安装只使用基础数据面时，部署可传 `NETWORK_POLICY=false`。部署不会构建或推送镜像，也不允许原地切换现有 Release 的策略模式。
 
-```bash
-make deploy K8S_CONTEXT=xnet-test IMAGE=registry.example.com/xnet:dev MASTER_INTERFACE=ens192
-```
-
-**不要在已有 Pod 上滚动切换策略模式。** 需要切换或卸载时，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。
-
-## 功能验证
-
-```bash
-kubectl --context=xnet-test -n kube-system rollout status ds/kube-xnet-ds --timeout=5m
-kubectl --context=xnet-test -n kube-system logs ds/kube-xnet-ds -c kube-xnet --tail=50
-```
+**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。
 
 ## 开发与测试
 
 ```bash
-make check              # 非特权基础检查
-make check-helm
-make test-race
-make test-integration   # Linux、Root、netns
-make test-e2e           # 自动创建、测试并销毁独立 kind 集群
+make build
+make check
+make test-integration
+make test-e2e
 ```
 
-| 层级 | 命令 | 环境 |
+| 层级 | 测试内容 | 环境 |
 | --- | --- | --- |
-| Unit | `make test` / `make test-race` | Go |
-| Integration | `make test-integration` | Linux、Root、标准 CNI 插件 |
-| E2E | `make test-e2e` | Linux、Docker、kind、kubectl、Helm、jq、curl、Python 3 |
+| Unit | Go 单元测试 | Go |
+| Integration | Linux 网络数据面 | Linux、root、标准 CNI 插件 |
+| E2E | Kubernetes 集群网络行为 | Linux、Docker、kind、kubectl、Helm |
 
-E2E 禁用 kind 默认 CNI，创建一个 control-plane 和两个 Worker，构建当前源码镜像并通过 Helm 部署 XNet（启用 NetworkPolicy）。默认执行 Pod 连通性、SNAT、Service、NetworkPolicy 和 Agent 重启恢复测试。
-
-```bash
-make test-e2e SUITE=connectivity
-make test-e2e SUITE=service
-make test-e2e SUITE=policy
-make test-e2e SUITE=lifecycle
-make test-e2e KEEP_CLUSTER=1   # 保留集群和独立 kubeconfig 排查
-```
-
-测试成功后自动清理本次测试产物。测试失败、中断或资源清理失败时，诊断信息保存在 `artifacts/` 下。可在测试结束后通过 `make clean-artifacts` 清理历史测试产物。
-
-`make check` 不修改网络或访问集群。详细依赖、已验证环境及清理方式见[开发与测试指南](docs/development.md)。
+详细依赖、测试套件、配置和故障排查见[开发与测试指南](docs/development.md)。
 
 ## 已知限制
 

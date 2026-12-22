@@ -2,6 +2,7 @@
 set -euo pipefail
 
 validate_options() {
+    suite=${SUITE-all}
     case $suite in all|connectivity|service|policy|lifecycle) ;; *) fail "未知套件：$suite" ;; esac
     case $keep in 0|1) ;; *) fail 'KEEP_CLUSTER 必须为 0 或 1' ;; esac
     (( $# == 0 )) || fail '请通过 SUITE、KEEP_CLUSTER 等环境变量设置选项'
@@ -19,6 +20,21 @@ check_dependencies() {
     docker version --format 'Docker {{.Server.Version}}'
     helm version --short
     uname -r
+}
+
+setup_cluster() {
+    test_labels=$(labels)
+    build_xnet_image
+    prepare_test_images
+    create_cluster
+    wait_for_apiserver
+    prepare_nodes
+    load_images
+    deploy_xnet
+    wait_for_xnet
+    wait_for_nodes
+    wait_for_coredns
+    verify_cluster
 }
 
 build_xnet_image() {
@@ -272,23 +288,4 @@ refresh_endpoints() {
     server_b=$(pod_ip "$test_ns" server-b)
     a_url=http://$server_a:8081/id
     b_url=http://$server_b:8081/id
-}
-
-start_echo() {
-    local ip existing
-    existing=$(docker ps -aq --filter "name=^/$echo_name\$")
-    [[ -z $existing ]] || fail "回显容器已存在：$echo_name"
-    echo_attempted=1
-    # BusyBox httpd supplies REMOTE_ADDR to CGI; normalize IPv4-mapped IPv6.
-    # shellcheck disable=SC2016
-    docker run -d --name "$echo_name" --label "xnet.io/test-run=$run_id" --cidfile "$work/echo.cid" \
-        --network kind --user 65532:65532 --cap-drop ALL "$E2E_SERVER_IMAGE" sh -ec '
-        mkdir -p /tmp/www/cgi-bin
-        printf "%s\n" "#!/bin/sh" "$1" >/tmp/www/cgi-bin/ip
-        chmod +x /tmp/www/cgi-bin/ip
-        exec httpd -f -p 8080 -h /tmp/www' -- \
-        'addr=${REMOTE_ADDR#\[}; addr=${addr%\]}; printf "Content-Type: text/plain\r\n\r\n%s\n" "${addr#::ffff:}"'
-    ip=$(docker inspect "$(<"$work/echo.cid")" --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}')
-    ipv4_number "$ip" >/dev/null || fail '无法获取 SNAT 回显容器 IPv4'
-    echo_url=http://$ip:8080/cgi-bin/ip
 }

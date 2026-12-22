@@ -14,16 +14,20 @@ verify_e2e() {
     set +e
     (
         # shellcheck source=/dev/null
-        source ./test/e2e/cleanup.sh
+        source ./test/e2e/lib/cleanup.sh
         repo=$base artifacts=$dir run_id=current cluster_name=mock suite=all phase=testing work=$base/work
         artifacts_id=$(stat -c '%d:%i' -- "$artifacts")
         cluster_attempted=1 nodes_recorded=1 echo_attempted=0 image_attempted=0 keep=0
         owned_ids=(node-id)
         mkdir -- "$work"
+        if [[ $scenario == keep ]]; then
+            keep=1 kind=kind KUBECONFIG=$work/kubeconfig e2e_image=xnet:e2e-mock
+            touch "$KUBECONFIG"
+        fi
         collect() { touch "$artifacts/collected"; }
         remove_container() {
             if [[ $scenario == test || $scenario == both ]]; then [[ -f $artifacts/collected ]] || return 1; fi
-            [[ $cleanup_exit == 0 ]]
+            [[ $scenario != keep && $cleanup_exit == 0 ]]
         }
         rm() {
             if [[ $scenario == remove && $PWD == "${artifacts%/*}" ]]; then return 1; fi
@@ -39,6 +43,12 @@ verify_e2e() {
     rc=$?
     set -e
     [[ $rc == "$expected" && -f ${dir%/*}/stamp-history/run.log ]]
+    if [[ $scenario == keep ]]; then
+        [[ -f $base/work/kubeconfig ]]
+        grep -Fxq "[E2E] Kubeconfig: $base/work/kubeconfig" "$out"
+    else
+        [[ ! -e $base/work ]]
+    fi
     if (( rc == 0 )); then
         [[ ! -e $dir ]]
         grep -q '^\[PASS\]' "$out"
@@ -83,7 +93,24 @@ verify_integration() {
     fi
 }
 
+verify_e2e_init() {
+    local base=$lab/e2e-init out=$lab/e2e-init.log
+    mkdir -p -- "$base/test" "$base/tmp"
+    cp -R -- test/e2e "$base/test/"
+    ln -s -- "$base/tmp" "$base/artifacts"
+
+    # Invalid options must fail before even checking the artifact path.
+    if SUITE=../bad KEEP_CLUSTER=0 bash "$base/test/e2e/run.sh" >"$out" 2>&1; then return 1; fi
+    grep -Fq '未知套件：../bad' "$out"
+    # Once initialization creates a work directory, an error must clean it up.
+    if TMPDIR=$base/tmp SUITE=all KEEP_CLUSTER=0 bash "$base/test/e2e/run.sh" >"$out" 2>&1; then return 1; fi
+    grep -Fq '无法创建诊断目录' "$out"
+    [[ -L $base/artifacts && -z $(ls -A -- "$base/tmp") ]]
+}
+
+verify_e2e_init
 verify_e2e success 0
+verify_e2e keep 0
 verify_e2e test 23
 verify_e2e cleanup 1 1
 verify_e2e both 23 1

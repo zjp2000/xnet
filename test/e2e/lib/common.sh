@@ -15,17 +15,6 @@ run_timed() {
     return "$rc"
 }
 
-interrupt() {
-    local rc=$1
-    trap '' INT TERM HUP
-    if [[ -n $command_pid ]]; then
-        kill -TERM "$command_pid" 2>/dev/null || true
-        wait "$command_pid" || true
-        command_pid=''
-    fi
-    exit "$rc"
-}
-
 k() {
     local limit=110 request_limit=15
     # Streaming exec/logs also need a wall-clock timeout; polling shares its deadline.
