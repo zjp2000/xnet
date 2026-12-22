@@ -1,0 +1,19 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-external-ip-block
+spec:
+  podSelector:
+    matchLabels:
+      role: client
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - ipBlock:
+        cidr: 192.0.2.0/24
+        except:
+        - 192.0.2.128/25
+    ports:
+    - protocol: TCP
+      port: 443

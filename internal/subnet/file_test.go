@@ -10,16 +10,12 @@ import (
 	"testing"
 )
 
-func TestReadConfRejectsLegacyJSON(t *testing.T) {
-	if _, err := ReadConf("testdata/legacy-subnet.json"); err == nil || !strings.Contains(err.Error(), "masterInterface") {
-		t.Fatalf("ReadConf error = %v, want masterInterface error", err)
-	}
-}
-
 func TestReadConfChecksNetwork(t *testing.T) {
 	for _, tt := range []struct {
 		name, pod, node, service, master, want string
 	}{
+		{"bad pod", "bad", "172.24.1.0/24", "10.96.0.0/12", "eth0", "podCIDR"},
+		{"bad node", "172.24.0.0/16", "bad", "10.96.0.0/12", "eth0", "nodeCIDR"},
 		{"missing pod", "", "172.24.1.0/24", "10.96.0.0/12", "eth0", "podCIDR"},
 		{"missing node", "172.24.0.0/16", "", "10.96.0.0/12", "eth0", "nodeCIDR"},
 		{"missing service", "172.24.0.0/16", "172.24.1.0/24", "", "eth0", "serviceCIDR"},

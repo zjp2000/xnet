@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package main
 
 import "github.com/zjp2000/xnet/internal/subnet"

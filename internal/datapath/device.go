@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package datapath
 
 import (
@@ -28,7 +26,7 @@ func cleanDevice() error {
 	}
 	ipvlan, ok := link.(*netlink.IPVlan)
 	if !ok || ipvlan.Mode != netlink.IPVLAN_MODE_L3S {
-		return fmt.Errorf("refusing to delete %s device of type %s: expected IPvLAN L3S; clean up the old environment first", deviceName, link.Type())
+		return fmt.Errorf("refusing to delete %s device of type %s: expected IPvLAN L3S", deviceName, link.Type())
 	}
 	if err := netlink.LinkDel(link); err != nil {
 		return fmt.Errorf("delete %s device: %w", deviceName, err)

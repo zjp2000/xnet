@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package main
 
 import (
@@ -26,12 +24,21 @@ func parseOptions(args []string) (agent.Options, error) {
 	flags.StringVar(&conf.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
 	flags.StringVar(&conf.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
 	flags.StringVar(&opts.RequestedNodeCIDR, "node-cidr", "", "node CIDR")
-	flags.BoolVar(&opts.NetworkPolicy, "network-policy", false, "enable experimental IPv4 nftables NetworkPolicy (Kubernetes only)")
+	flags.BoolVar(&opts.NetworkPolicy, "network-policy", true, "experimental IPv4 nftables NetworkPolicy (default on in Kubernetes, off in Standalone)")
 
 	flags.StringVar(&conf.MasterInterface, "master-interface", "", "parent network interface (defaults to the default route interface)")
 
 	if err := flags.Parse(args); err != nil {
 		return agent.Options{}, err
+	}
+	policyExplicit := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "network-policy" {
+			policyExplicit = true
+		}
+	})
+	if opts.Standalone() && !policyExplicit {
+		opts.NetworkPolicy = false
 	}
 	return opts, nil
 }

@@ -1,2 +1,9 @@
 .git
 bin/
+artifacts/
+.github/
+docs/
+examples/
+hack/
+test/
+charts/

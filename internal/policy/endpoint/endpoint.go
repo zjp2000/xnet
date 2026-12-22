@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containernetworking/cni/pkg/utils"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -72,26 +73,53 @@ func (e Endpoint) OpenNS() (ns.NetNS, error) {
 
 const recordIDLen = 32 // hex digits of the SHA-256 used in readable names
 
-func recordHash(containerID string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(containerID)))
+var recordPattern = regexp.MustCompile(`^([a-z0-9-]+)_([a-z0-9.-]+)_([a-f0-9]{32})$`)
+
+func recordID(containerID string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(containerID)))[:recordIDLen]
+}
+
+func podNameLimit(namespace string) int {
+	return 255 - len(namespace) - recordIDLen - len("__.ready")
+}
+
+func recordName(namespace, pod, id string) string {
+	return namespace + "_" + pod[:min(len(pod), podNameLimit(namespace))] + "_" + id
+}
+
+func validPodName(namespace, pod string) bool {
+	return len(validation.IsDNS1123Label(namespace)) == 0 && len(validation.IsDNS1123Subdomain(pod)) == 0
 }
 
 // RecordName is the shared basename of the registration and acknowledgement files.
-func RecordName(containerID string, e Endpoint) string {
-	hash := recordHash(containerID)
-	if len(validation.IsDNS1123Label(e.Namespace)) != 0 || len(validation.IsDNS1123Subdomain(e.Name)) != 0 {
-		return hash
+func RecordName(containerID string, e Endpoint) (string, error) {
+	if utils.ValidateContainerID(containerID) != nil || e.UID == "" || !validPodName(e.Namespace, e.Name) {
+		return "", fmt.Errorf("NetworkPolicy needs a container ID and valid Kubernetes Pod namespace/name/UID")
 	}
-	id := hash[:recordIDLen]
-	// Leave room for both separators and the longer of the two file suffixes.
-	pod := e.Name[:min(len(e.Name), 255-len(e.Namespace)-len(id)-len("__.ready"))]
-	return e.Namespace + "_" + pod + "_" + id
+	return recordName(e.Namespace, e.Name, recordID(containerID)), nil
+}
+
+func parseRecordID(name string) string {
+	parts := recordPattern.FindStringSubmatch(name)
+	if parts == nil || len(name+".ready") > 255 {
+		return ""
+	}
+	pod := parts[2]
+	// Truncation may leave the last DNS label incomplete.
+	if len(pod) == podNameLimit(parts[1]) {
+		pod = strings.TrimRight(pod, ".-")
+	}
+	if !validPodName(parts[1], pod) {
+		return ""
+	}
+	return parts[3]
 }
 
 // Register waits for xnetd to install both the Pod and the host rules for this ADD.
-func Register(ctx context.Context, dir, containerID string, e Endpoint) error {
-	if !e.valid() {
-		return fmt.Errorf("NetworkPolicy needs a Kubernetes Pod namespace/name/UID and an IPv4 attachment")
+func Register(ctx context.Context, dir, record string, e Endpoint) error {
+	id := parseRecordID(record)
+	if !e.valid() || id == "" || !validPodName(e.Namespace, e.Name) || record != recordName(e.Namespace, e.Name, id) {
+		return fmt.Errorf("NetworkPolicy needs a valid endpoint record and an IPv4 attachment")
 	}
 	var info unix.Stat_t
 	if err := unix.Stat(e.NetNS, &info); err != nil {
@@ -123,7 +151,7 @@ func Register(ctx context.Context, dir, containerID string, e Endpoint) error {
 	if err := errors.Join(json.NewEncoder(f).Encode(e), f.Close()); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, RecordName(containerID, e))
+	path := filepath.Join(dir, record)
 	if err := os.Rename(f.Name(), path+".json"); err != nil {
 		return err
 	}
@@ -149,13 +177,7 @@ func Register(ctx context.Context, dir, containerID string, e Endpoint) error {
 }
 
 func Forget(dir, containerID, name string) error {
-	hash := recordHash(containerID)
-	if name == "" {
-		// Older CNI caches don't store the basename.
-		name = hash
-	}
-	if !filepath.IsLocal(name) || filepath.Base(name) != name ||
-		(name != hash && !strings.HasSuffix(name, "_"+hash[:recordIDLen])) {
+	if utils.ValidateContainerID(containerID) != nil || parseRecordID(name) != recordID(containerID) {
 		return fmt.Errorf("invalid NetworkPolicy record name %q", name)
 	}
 	path := filepath.Join(dir, name)
@@ -175,10 +197,13 @@ func Read(dir string) (map[string]Endpoint, error) {
 	}
 	out := make(map[string]Endpoint)
 	for _, file := range files {
-		path := filepath.Join(dir, file.Name())
-		if filepath.Ext(path) != ".json" || !file.Type().IsRegular() {
+		name, ok := strings.CutSuffix(file.Name(), ".json")
+		id := parseRecordID(name)
+		if !ok || id == "" || !file.Type().IsRegular() {
 			continue
 		}
+		base := filepath.Join(dir, name)
+		path := base + ".json"
 		data, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -190,10 +215,10 @@ func Read(dir string) (map[string]Endpoint, error) {
 		if err := json.Unmarshal(data, &e); err != nil {
 			return nil, fmt.Errorf("read endpoint %s: %w", path, err)
 		}
-		if !e.valid() || e.Ticket == "" {
+		if !e.valid() || e.Ticket == "" || !validPodName(e.Namespace, e.Name) || name != recordName(e.Namespace, e.Name, id) {
 			return nil, fmt.Errorf("invalid endpoint record %s", path)
 		}
-		out[path[:len(path)-len(".json")]] = e
+		out[base] = e
 	}
 	return out, nil
 }

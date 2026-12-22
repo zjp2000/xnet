@@ -1,4 +1,3 @@
-// Modified for XNet.
 module github.com/zjp2000/xnet
 
 go 1.26.8

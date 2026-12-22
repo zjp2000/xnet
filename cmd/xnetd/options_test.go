@@ -22,15 +22,44 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.MasterInterface != "" || defaults.NetworkPolicy {
+	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.MasterInterface != "" || !defaults.NetworkPolicy {
 		t.Fatalf("unexpected defaults: %+v", defaults)
 	}
 }
 
-func TestParseOptionsRejectsLegacyFlags(t *testing.T) {
-	for _, arg := range []string{"-stick-cni-master=eth0", "-stick-cni-type=ipvlan", "-stick-cni-mode=l3s", "-ipvlan-neigh-mac=00:11:22:33:44:55"} {
-		if _, err := parseOptions([]string{arg}); err == nil {
-			t.Errorf("accepted removed flag %q", arg)
+func TestParseOptionsRejectsUnknownFlags(t *testing.T) {
+	if _, err := parseOptions([]string{"-unknown=value"}); err == nil {
+		t.Fatal("accepted unknown flag")
+	}
+}
+
+func TestPolicyDefaultsByMode(t *testing.T) {
+	for _, mode := range []string{"kubernetes", "standalone"} {
+		for _, policy := range []string{"default", "true", "false"} {
+			t.Run(mode+"/"+policy, func(t *testing.T) {
+				args := []string{"-master-interface=eth0", "-subnet-file=/run/xnet/subnet.json"}
+				if mode == "standalone" {
+					args = append(args, "-pod-cidr=172.24.0.0/16", "-node-cidr=172.24.1.0/24", "-service-cidr=10.96.0.0/12")
+				}
+				if policy != "default" {
+					args = append(args, "-network-policy="+policy)
+				}
+				opts, err := parseOptions(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = opts.ValidateAndDefault()
+				if mode == "standalone" && policy == "true" {
+					if err == nil {
+						t.Fatal("accepted NetworkPolicy in Standalone")
+					}
+					return
+				}
+				want := mode == "kubernetes" && policy != "false"
+				if err != nil || opts.NetworkPolicy != want || (opts.Config.PolicyDir != "") != want {
+					t.Fatalf("unexpected policy configuration: %+v, %v", opts, err)
+				}
+			})
 		}
 	}
 }

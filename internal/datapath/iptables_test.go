@@ -19,11 +19,6 @@ egress="-s 172.24.7.0/24 -o eth0 ! -d 172.24.0.0/21 -m addrtype ! --src-type LOC
 service="-s 172.24.7.0/24 -d 172.24.7.0/24 -o xnet -m conntrack --ctorigdst 172.23.0.0/24 -j MASQUERADE"
 case "$*" in
   "--version") echo "iptables v1.8.9 (nf_tables)" ;;
-  "-t nat -S XNET-PREROUTING 1 --wait") [ "$state" = legacy ] ;;
-  "-t nat -C PREROUTING -j XNET-PREROUTING --wait") [ "$state" = legacy ] ;;
-  "-t nat -D PREROUTING -j XNET-PREROUTING --wait") echo delete-jump >> "$events" ;;
-  "-t nat -F XNET-PREROUTING --wait") echo flush-legacy >> "$events" ;;
-  "-t nat -X XNET-PREROUTING --wait") echo delete-chain >> "$events" ;;
   "-t nat -S XNET-POSTROUTING 1 --wait") [ "$state" != absent ] ;;
   "-t nat -S XNET-POSTROUTING --wait")
     echo "-N XNET-POSTROUTING"
@@ -33,7 +28,7 @@ case "$*" in
     fi ;;
   "-t nat -C XNET-POSTROUTING $egress --wait") [ "$state" != stale ] ;;
   "-t nat -C XNET-POSTROUTING $service --wait") [ "$state" != stale ] ;;
-  "-t nat -C POSTROUTING -j XNET-POSTROUTING --wait") [ "$state" = complete ] || [ "$state" = legacy ] ;;
+  "-t nat -C POSTROUTING -j XNET-POSTROUTING --wait") [ "$state" = complete ] ;;
   "-t nat -N XNET-POSTROUTING --wait")
     if [ "$state" != absent ]; then exit 1; fi
     echo create >> "$events" ;;
@@ -54,7 +49,6 @@ esac
 		{"stale", "flush egress service jump"},
 		{"missing-jump", "jump"},
 		{"complete", ""},
-		{"legacy", "delete-jump flush-legacy delete-chain"},
 	} {
 		t.Run(tt.state, func(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "events")

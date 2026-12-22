@@ -1,6 +1,0 @@
-{
-  "podCIDR": "172.24.0.0/21",
-  "serviceCIDR": "172.23.0.0/24",
-  "nodeCIDR": "172.24.0.0/24",
-  "masterInterface": "enp0s8"
-}

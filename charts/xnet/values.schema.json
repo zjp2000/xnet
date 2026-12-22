@@ -4,8 +4,8 @@
   "additionalProperties": false,
   "required": ["image", "masterInterface", "networkPolicy"],
   "properties": {
-    "image": { "type": "string", "pattern": "^\\S+$", "description": "Full XNet container image reference" },
-    "masterInterface": { "type": "string", "minLength": 1 },
+    "image": { "type": "string", "pattern": "^([a-z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@[A-Za-z][A-Za-z0-9_+.-]*:[a-fA-F0-9]{32,})?$", "description": "Full XNet container image reference" },
+    "masterInterface": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,15}$" },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

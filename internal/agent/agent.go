@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package agent
 
 import (

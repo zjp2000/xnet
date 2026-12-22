@@ -40,9 +40,13 @@ spec:
         - /bin/xnetd
         args:
         - {{ printf "-master-interface=%s" .Values.masterInterface | quote }}
-        {{- if $policy }}
-        - -network-policy
-        {{- end }}
+        - {{ printf "-network-policy=%t" $policy | quote }}
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -ec
+            - test -s /run/xnet/subnet.json && test -x /opt/cni/bin/xnet && test -s /etc/cni/net.d/10-xnet.conflist
         resources:
           requests:
             cpu: "100m"
@@ -66,14 +70,6 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
         - name: XNET_FILES_TO_COPY_ON_BOOT
           value: /bin/xnet:/opt/cni/bin/xnet,/etc/xnet/cni-conf.json:/etc/cni/net.d/10-xnet.conflist
         volumeMounts:
@@ -95,6 +91,7 @@ spec:
       - name: run
         hostPath:
           path: /run/xnet
+          type: DirectoryOrCreate
       - name: cni-conf
         hostPath:
           path: /etc/cni/net.d

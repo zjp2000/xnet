@@ -12,7 +12,7 @@ import (
 
 func TestHostGWPlan(t *testing.T) {
 	conf := subnet.Config{PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.0.0/24"}
-	peer := HostGWPeer{CIDR: "172.24.1.0/24", IP: net.ParseIP("192.168.20.102")}
+	peer := HostGWPeer{CIDR: "172.24.1.0/24", IP: net.ParseIP("192.0.2.102")}
 	routes, err := hostGWRoutes(conf, 5, []HostGWPeer{peer})
 	if err != nil || len(routes) != 1 {
 		t.Fatalf("routes=%v error=%v", routes, err)
@@ -22,7 +22,7 @@ func TestHostGWPlan(t *testing.T) {
 		t.Fatalf("unexpected desired route: %v", want)
 	}
 	stale := want
-	stale.Gw = net.ParseIP("192.168.20.103")
+	stale.Gw = net.ParseIP("192.0.2.103")
 	foreign := want
 	foreign.Protocol = 4 // static route
 	_, foreign.Dst, _ = net.ParseCIDR("172.24.2.0/24")
@@ -57,8 +57,8 @@ func TestHostGWPlan(t *testing.T) {
 func TestHostGWPeerPlanLeavesOtherRoutesUntouched(t *testing.T) {
 	conf := subnet.Config{PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.0.0/24"}
 	routes, err := hostGWRoutes(conf, 5, []HostGWPeer{
-		{CIDR: "172.24.1.0/24", IP: net.ParseIP("192.168.20.102")},
-		{CIDR: "172.24.2.0/24", IP: net.ParseIP("192.168.20.103")},
+		{CIDR: "172.24.1.0/24", IP: net.ParseIP("192.0.2.102")},
+		{CIDR: "172.24.2.0/24", IP: net.ParseIP("192.0.2.103")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestHostGWPeerPlanLeavesOtherRoutesUntouched(t *testing.T) {
 	old, other := routes[0], routes[1]
 	scope := func(r netlink.Route) bool { return r.Dst.String() == old.Dst.String() }
 	updated := old
-	updated.Gw = net.ParseIP("192.168.20.104")
+	updated.Gw = net.ParseIP("192.0.2.104")
 	foreign := old
 	foreign.Protocol = 4 // static route
 	for _, desired := range [][]netlink.Route{nil, {updated}} {
@@ -88,7 +88,7 @@ func TestHostGWPeerPlanLeavesOtherRoutesUntouched(t *testing.T) {
 
 func TestHostGWRejectsInvalidPeers(t *testing.T) {
 	conf := subnet.Config{PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.0.0/24"}
-	ip := net.ParseIP("192.168.20.102")
+	ip := net.ParseIP("192.0.2.102")
 	for _, tt := range [][]HostGWPeer{
 		{{CIDR: "172.25.0.0/24", IP: ip}},
 		{{CIDR: "172.24.0.128/25", IP: ip}},

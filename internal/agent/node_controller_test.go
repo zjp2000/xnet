@@ -31,7 +31,7 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	remote.Status.Addresses = []core.NodeAddress{
 		{Type: core.NodeExternalIP, Address: "203.0.113.1"},
 		{Type: core.NodeInternalIP, Address: "2001:db8::1"},
-		{Type: core.NodeInternalIP, Address: "192.168.20.102"},
+		{Type: core.NodeInternalIP, Address: "192.0.2.102"},
 	}
 	kube := fake.NewSimpleClientset(local, remote, testNode("pending", ""), testNode("no-address", "172.24.2.0/24"))
 	nodesAPI := kube.CoreV1().Nodes()
@@ -95,7 +95,7 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	peer := hostGWPeer(remote)
 	select {
 	case got := <-initial:
-		if len(got) != 1 || got[0].CIDR != remote.Spec.PodCIDR || !got[0].IP.Equal(net.ParseIP("192.168.20.102")) {
+		if len(got) != 1 || got[0].CIDR != remote.Spec.PodCIDR || !got[0].IP.Equal(net.ParseIP("192.0.2.102")) {
 			t.Fatalf("initial peers = %v", got)
 		}
 	default:
@@ -134,7 +134,7 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	next.Status.Addresses[2].Address = "192.168.20.103"
+	next.Status.Addresses[2].Address = "192.0.2.103"
 	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}

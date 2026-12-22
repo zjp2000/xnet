@@ -21,7 +21,7 @@ func TestValidateAndDefault(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := Options{
-				Config:            subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service, MasterInterface: "eth0"},
+				Config:            subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service, MasterInterface: "eth0", PolicyDir: "/ignored"},
 				SubnetFile:        filepath.Join(t.TempDir(), "subnet.json"),
 				RequestedNodeCIDR: tt.node, NetworkPolicy: tt.policy,
 			}

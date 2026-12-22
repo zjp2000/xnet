@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package subnet
 
 const DefaultFile = "/run/xnet/subnet.json"

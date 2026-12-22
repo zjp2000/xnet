@@ -73,7 +73,11 @@ esac
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	c := ruleset{dir: t.TempDir(), pool: testPool, nextAudit: time.Now().Add(policyAuditInterval)}
 	pending := &pendingChanges{wake: make(chan struct{}, 1)}
-	record := filepath.Join(c.dir, "bad.json")
+	name, err := endpoint.RecordName("sandbox", endpoint.Endpoint{Namespace: "lab", Name: "web", UID: "uid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(c.dir, name+".json")
 	if err := os.WriteFile(record, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}

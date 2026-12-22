@@ -1,5 +1,3 @@
-// Modified for XNet.
-
 package main
 
 import (
@@ -45,7 +43,10 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		if err != nil {
 			return err
 		}
-		record = endpoint.RecordName(args.ContainerID, ep)
+		record, err = endpoint.RecordName(args.ContainerID, ep)
+		if err != nil {
+			return err
+		}
 		n.Delegate["xnetPolicyDir"] = conf.PolicyDir
 		n.Delegate["xnetPolicyRecord"] = record
 	}
@@ -83,7 +84,7 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		return err
 	}
 	if conf.PolicyDir != "" {
-		if err := registerPolicyEndpoint(conf.PolicyDir, args.ContainerID, ep, result); err != nil {
+		if err := registerPolicyEndpoint(conf.PolicyDir, record, ep, result); err != nil {
 			return err
 		}
 	}
@@ -142,7 +143,7 @@ func policyEndpoint(args *skel.CmdArgs) (endpoint.Endpoint, error) {
 	}, nil
 }
 
-func registerPolicyEndpoint(dir, containerID string, ep endpoint.Endpoint, result types.Result) error {
+func registerPolicyEndpoint(dir, record string, ep endpoint.Endpoint, result types.Result) error {
 	res, err := current.NewResultFromResult(result)
 	if err != nil {
 		return err
@@ -153,7 +154,7 @@ func registerPolicyEndpoint(dir, containerID string, ep endpoint.Endpoint, resul
 	ep.IP, _ = netip.AddrFromSlice(res.IPs[0].Address.IP.To4())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return endpoint.Register(ctx, dir, containerID, ep)
+	return endpoint.Register(ctx, dir, record, ep)
 }
 
 func cmdCheck(args *skel.CmdArgs) error {

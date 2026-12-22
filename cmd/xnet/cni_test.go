@@ -24,7 +24,10 @@ func TestDelKeepsCacheOnDelegateFailure(t *testing.T) {
 	}
 	const containerID = "test-container"
 	policyDir := t.TempDir()
-	record := endpoint.RecordName(containerID, endpoint.Endpoint{Namespace: "demo", Name: "web"})
+	record, err := endpoint.RecordName(containerID, endpoint.Endpoint{Namespace: "demo", Name: "web", UID: "uid"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, suffix := range []string{".json", ".ready"} {
 		if err := os.WriteFile(filepath.Join(policyDir, record+suffix), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -36,6 +39,26 @@ func TestDelKeepsCacheOnDelegateFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := &skel.CmdArgs{ContainerID: containerID, IfName: "eth0", StdinData: fmt.Appendf(nil, `{"cniVersion":"1.0.0","name":"test","type":"xnet","dataDir":%q,"subnetFile":%q}`, dir, filepath.Join(dir, "missing-subnet.json"))}
+	// A missing record name must not skip Endpoint removal or release the IP.
+	cached, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte(strings.Replace(string(cached), record, "", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdDel(args); err == nil || !strings.Contains(err.Error(), "invalid NetworkPolicy record name") {
+		t.Fatalf("expected missing record name error, got %v", err)
+	}
+	if _, err := os.Stat(delLog); !os.IsNotExist(err) {
+		t.Fatalf("delegate ran with missing record name: %v", err)
+	}
+	if _, err := os.Stat(cache); err != nil {
+		t.Fatalf("cache lost with missing record name: %v", err)
+	}
+	if err := os.WriteFile(cache, cached, 0600); err != nil {
+		t.Fatal(err)
+	}
 	// A non-empty directory at the record path makes Forget fail even as root.
 	recordPath := filepath.Join(policyDir, record+".ready")
 	if err := os.Remove(recordPath); err != nil {

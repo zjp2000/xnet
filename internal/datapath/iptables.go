@@ -1,9 +1,6 @@
-// Modified for XNet.
-
 package datapath
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/coreos/go-iptables/iptables"
@@ -11,17 +8,10 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-const (
-	xnetPreChain  = "XNET-PREROUTING"
-	xnetPostChain = "XNET-POSTROUTING"
-)
+const xnetPostChain = "XNET-POSTROUTING"
 
 // 添加 snat 规则
 func updateIptables(ipt *iptables.IPTables, conf subnet.Config) error {
-	// Remove only the obsolete XNet-owned chain left by older versions.
-	if err := removeNATChain(ipt, "PREROUTING", xnetPreChain); err != nil {
-		return err
-	}
 	// shortcut: 只在 CNI 父接口做 SNAT；实际出口不同时需要另行配置出口规则。
 	// Service 到这里可能已被 DNAT，须按连接的原始目的地址排除。
 	// 对 pod 访问集群外部的网络做 snat ，这个外部网络指的是 非 podCIDR 和 serviceCIDR
@@ -82,10 +72,7 @@ func cleanIptables() error {
 	if err != nil {
 		return fmt.Errorf("open iptables for cleanup: %w", err)
 	}
-	return errors.Join(
-		removeNATChain(ipt, "PREROUTING", xnetPreChain),
-		removeNATChain(ipt, "POSTROUTING", xnetPostChain),
-	)
+	return removeNATChain(ipt, "POSTROUTING", xnetPostChain)
 }
 
 func removeNATChain(ipt *iptables.IPTables, hook, chain string) error {
