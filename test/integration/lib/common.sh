@@ -2,7 +2,7 @@
 set -euo pipefail
 export LC_ALL=C CNI_PATH=${CNI_PATH:-/opt/cni/bin}
 unset XNET_FILES_TO_COPY_ON_BOOT
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 bin_dir=${XNET_BIN_DIR:-$repo/bin}
 
 fail() { printf '%s: %s\n' "$suite" "$*" >&2; exit 1; }
@@ -23,7 +23,8 @@ init_test() {
     export XTABLES_LOCKFILE="$work/xtables.lock"
     trap cleanup EXIT
     trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 }
 
 wait_until() {
@@ -78,14 +79,27 @@ stop_process() {
 }
 
 collect_diagnostics() {
-    local dest ns cmd
-    dest=$repo/artifacts/integration/$(date -u +%Y%m%dT%H%M%S)-$name/$suite
-    mkdir -p -- "$dest" || return
+    local owner=$1 parent=$repo/artifacts/integration run dest ns cmd
+    local -a as_user=()
+    # Create shared parents as the invoking user, not as root.
+    if [[ -n $owner ]]; then as_user=(sudo -u "#${owner%:*}" -g "#${owner#*:}" --); fi
+    if [[ -L $repo/artifacts || -L $parent ]] || ! "${as_user[@]}" mkdir -p -- "$parent" ||
+        ! cd -P -- "$parent" || [[ $PWD != "$parent" ]]; then
+        printf '无法创建诊断目录，请检查 artifacts/integration 的权限及符号链接\n' >&2
+        return 1
+    fi
+    run=$(date -u +%Y%m%dT%H%M%S)-$name
+    mkdir -m 700 -- "$run" && cd -P -- "./$run" || return 1
+    [[ $PWD == "$parent/$run" && -O . ]] || return 1
+    printf '%s\n' "$PWD"
+    dest=$suite
+    mkdir -- "$dest" || return 1
     for cmd in "$work"/*.log "$work"/*.json; do
         [[ ! -f $cmd ]] || cp -- "$cmd" "$dest/"
     done
     for ns in "${namespaces[@]}"; do
-        mkdir -p -- "$dest/$ns"
+        [[ -e /run/netns/$ns ]] || continue
+        mkdir -p -- "$dest/$ns" || continue
         for cmd in link addr route neigh; do
             ip -n "$ns" -d "$cmd" show >"$dest/$ns/ip-$cmd.txt" 2>&1
         done
@@ -93,36 +107,51 @@ collect_diagnostics() {
         timeout 3 ip netns exec "$ns" nft list ruleset >"$dest/$ns/nftables.txt" 2>&1
     done
     ls -l -- "/var/lib/cni/networks/$name" "$work/cache" "$work/"*.policy >"$dest/ipam-cache-endpoints.txt" 2>&1
-    printf '诊断目录：%s\n' "$dest" >&2
 }
 
 cleanup() {
-    local rc=$? pid ns failed=0 remaining
+    local rc=$? pid ns remaining run='' owner='' dest
+    local -a errors=()
     trap - EXIT
     trap '' INT TERM HUP
     set +e
-    if (( rc != 0 )); then collect_diagnostics; fi
-    for pid in "${pids[@]}"; do stop_process "$pid" TERM any || failed=1; done
+    if [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]]; then owner=$SUDO_UID:$SUDO_GID; fi
+    if (( rc != 0 )); then run=$(collect_diagnostics "$owner"); fi
+    for pid in "${pids[@]}"; do
+        stop_process "$pid" TERM any || errors+=("未能停止测试 PID：$pid")
+    done
     for ns in "${namespaces[@]}"; do
         # Interrupted concurrent CNI calls may have children that outlive their shell.
         if ! remaining=$(ip netns pids "$ns"); then
-            failed=1
+            errors+=("无法查询测试 netns 中的 PID：$ns")
         elif [[ -n $remaining ]]; then
             printf '测试 netns %s 仍有 PID：%s；尝试终止\n' "$ns" "$remaining" >&2
             while read -r pid; do kill -KILL "$pid" 2>/dev/null || true; done <<<"$remaining"
-            failed=1
+            errors+=("测试 netns $ns 仍有 PID：$remaining（已尝试终止）")
         fi
-        if ! ip netns del "$ns"; then
-            printf '未能清理测试 netns：%s\n' "$ns" >&2
-            failed=1
-        fi
+        if ! ip netns del "$ns"; then errors+=("未能清理测试 netns：$ns"); fi
     done
-    if (( failed == 0 )); then
-        rm -rf -- "/var/lib/cni/networks/$name" "$work" || failed=1
+    if (( ${#errors[@]} == 0 )) && ! remaining=$(rm -rf -- "/var/lib/cni/networks/$name" "$work" 2>&1); then
+        errors+=("未能清理 IPAM 或临时目录：/var/lib/cni/networks/$name $work${remaining:+$'\n'$remaining}")
     fi
-    if (( failed != 0 )); then
-        printf '清理失败；请检查 %s、/var/lib/cni/networks/%s 和对应 netns\n' "$work" "$name" >&2
-        if (( rc == 0 )); then rc=1; fi
+    if (( ${#errors[@]} != 0 )); then
+        printf '清理失败：%s\n' "${errors[@]}" >&2
+        printf '请检查 %s 和 /var/lib/cni/networks/%s\n' "$work" "$name" >&2
+        if (( rc == 0 )); then
+            run=$(collect_diagnostics "$owner")
+            rc=1
+        fi
+    fi
+    if [[ -n $run ]] && cd -P -- "$run" && [[ $PWD == "$run" && -O . ]]; then
+        dest=$suite
+        [[ -d $dest ]] || dest=.
+        if (( ${#errors[@]} != 0 )); then
+            printf '%s\n' "${errors[@]}" "请检查 $work 和 /var/lib/cni/networks/$name" >"$dest/cleanup.log"
+        fi
+        if [[ -n $owner ]]; then
+            chown -hR -P -- "$owner" . || printf '无法移交本次诊断产物的所有权\n' >&2
+        fi
+        printf '诊断目录：%s\n' "$run/$dest" >&2
     fi
     exit "$rc"
 }

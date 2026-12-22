@@ -49,7 +49,7 @@ await() {
         if "$@" >"$work/last-attempt.log" 2>&1; then return 0; fi
         if (( SECONDS + 1 >= wait_deadline )); then
             tail -n 15 "$work/last-attempt.log" >&2
-            fail "等待 $what 超时（$((SECONDS-start))s）；诊断目录：$artifacts"
+            fail "等待 $what 超时（$((SECONDS-start))s）"
         fi
         sleep 0.5
     done

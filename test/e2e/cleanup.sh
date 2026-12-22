@@ -28,6 +28,17 @@ retain_cluster() {
     printf '  docker image rm %q\n  rm -rf -- %q\n' "$e2e_image" "$work"
 }
 
+current_artifacts() {
+    [[ -n $artifacts_id && -d $artifacts && ${artifacts%/*} == "$repo/artifacts/e2e" &&
+        $artifacts == *-"$run_id" && $(realpath -e -- "$artifacts") == "$artifacts" &&
+        $(stat -c '%d:%i' -- "$artifacts") == "$artifacts_id" ]]
+}
+
+write_summary() {
+    printf 'run=%s\ncluster=%s\nsuite=%s\nphase=%s\nexit=%s\ncleanup_exit=%s\n' \
+        "$run_id" "$cluster_name" "$suite" "$phase" "$1" "$2" >"$artifacts/summary.txt"
+}
+
 finish() {
     local rc=$? cleanup_rc=0 id echo_ids='' wait_deadline=''
     trap - EXIT ERR
@@ -36,10 +47,11 @@ finish() {
     # A signal or partial create may have prevented the normal ownership snapshot.
     if (( cluster_attempted && ! nodes_recorded )); then record_nodes || cleanup_rc=1; fi
     if [[ -n $work && -f $work/kubeconfig ]]; then chmod 600 "$work/kubeconfig" || cleanup_rc=1; fi
-    if (( rc != 0 )) && [[ -d $artifacts ]]; then
+    if (( rc != 0 )); then
         printf '[FAIL] %s (exit %s)\n' "$phase" "$rc" >&2
-        if (( cluster_attempted )); then collect; fi
-        printf '[E2E] Artifacts: %s\n' "$artifacts"
+        if (( cluster_attempted )) && current_artifacts; then
+            collect || printf '[E2E] 部分诊断信息未能采集\n' >&2
+        fi
     fi
     if [[ $keep == 1 ]] && (( ${#owned_ids[@]} > 0 )); then
         retain_cluster
@@ -66,13 +78,31 @@ finish() {
         printf '[FAIL] 清理失败，请检查本次资源：%s %s %s %s\n' "${cluster_name:-}" "${echo_name:-}" "${e2e_image:-}" "$work" >&2
         (( rc != 0 )) || rc=1
     fi
-    if [[ -d $artifacts ]]; then
-        printf 'run=%s\ncluster=%s\nsuite=%s\nphase=%s\nexit=%s\ncleanup_exit=%s\n' "$run_id" "$cluster_name" "$suite" "$phase" "$rc" "$cleanup_rc" >"$artifacts/summary.txt"
-    fi
-    if (( rc == 0 )); then printf '[PASS] XNet E2E (%s)\n' "$suite"; fi
+    if (( rc != 0 )) && current_artifacts; then write_summary "$rc" "$cleanup_rc"; fi
     if [[ -n $log_pid ]]; then
         exec 1>&3 2>&4 3>&- 4>&-
-        wait "$log_pid" || true
+        if ! wait "$log_pid"; then
+            printf '[FAIL] tee 日志进程异常退出\n' >&2
+            (( rc != 0 )) || rc=1
+            if current_artifacts; then write_summary "$rc" "$cleanup_rc"; fi
+        fi
     fi
+
+    if (( rc == 0 )); then
+        # Resolve the parent before deleting by basename so a parent link cannot redirect rm.
+        if (cd -P -- "$repo/artifacts/e2e" && [[ $PWD == "$repo/artifacts/e2e" ]] &&
+            current_artifacts && rm -rf -- "${artifacts##*/}"); then
+            printf '[PASS] XNet E2E (%s)\n' "$suite"
+        else
+            printf '[FAIL] 无法安全删除本次测试产物\n' >&2
+            rc=1
+            if current_artifacts; then
+                write_summary "$rc" "$cleanup_rc"
+            elif [[ -e $artifacts || -L $artifacts ]]; then
+                printf '[E2E] 请检查残留路径：%s\n' "$artifacts" >&2
+            fi
+        fi
+    fi
+    if (( rc != 0 )) && current_artifacts; then printf '[E2E] Artifacts: %s\n' "$artifacts"; fi
     exit "$rc"
 }

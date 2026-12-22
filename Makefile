@@ -19,7 +19,7 @@ export E2E_CLIENT_IMAGE ?= docker.io/curlimages/curl:8.12.1
 export CNI_PATH ?= /opt/cni/bin
 
 .DEFAULT_GOAL := build
-.PHONY: build clean fmt vet help check-fmt check-scripts check-helm test test-race smoke check \
+.PHONY: build clean clean-artifacts fmt vet help check-fmt check-scripts check-helm test test-race smoke check \
         test-agent test-datapath test-hooks test-policy test-integration test-e2e image push deploy uninstall
 
 build: ## 构建 xnet 和 xnetd（BIN_DIR、GO_BUILD_FLAGS 可覆盖）
@@ -29,6 +29,9 @@ build: ## 构建 xnet 和 xnetd（BIN_DIR、GO_BUILD_FLAGS 可覆盖）
 
 clean: ## 仅删除本地二进制
 	rm -f -- "$(BIN_DIR)/xnet" "$(BIN_DIR)/xnetd"
+
+clean-artifacts: ## 删除所有本地测试产物（测试运行期间勿用）
+	rm -rf -- ./artifacts
 
 fmt: ## 格式化 Go 源码
 	gofmt -w cmd internal

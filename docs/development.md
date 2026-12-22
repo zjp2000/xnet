@@ -50,7 +50,7 @@ flowchart LR
 - **Hooks**：按路径测新 TCP 连接，阻断后必须有 nftables 命中计数、撤规则后必须恢复。
 - **Policy**：检查 Kubernetes 默认开启及显式启用、两侧策略、标签与 Spec、首包、规则漂移、非法 Pod、IP 复用、API 间歇中断和 Agent 恢复。
 
-API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。失败先写诊断到 `artifacts/integration/<timestamp>-<run-id>/<suite>/`，再执行清理。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
+API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
 
 ## Kubernetes E2E
 
@@ -79,11 +79,20 @@ make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 
 默认 `SUITE=all`，最后执行 lifecycle。测试使用独立集群、临时 kubeconfig、唯一名称及镜像标签，不切换用户当前 Context。测试镜像可用 `E2E_SERVER_IMAGE`、`E2E_CLIENT_IMAGE` 覆盖（默认 BusyBox `1.37.0`、curl `8.12.1`；服务端需要 BusyBox httpd/CGI、wget、nslookup）。SNAT 从 Pod 请求位于 kind Docker bridge 的临时 HTTP CGI 回显容器，校验实际 TCP 对端为对应 Worker 的 eth0 IPv4；不访问公网，也不发布宿主机端口。
 
-运行日志及失败诊断写入 `artifacts/e2e/<timestamp>-<run-id>/`，包括资源状态、事件、Agent 日志（含主动重启前日志）、测试节点网络和 Pod netns 信息。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
+E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前日志）、测试节点网络和 Pod netns 信息。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
 
 `KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。
 
 E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 数据路径，不替代多 VM 的物理 underlay、NodePort/HostPort、生产负载和性能测试；静态检查不等同于集群验收。
+
+## 测试产物与清理
+
+- **Integration**：成功不创建诊断目录。测试失败或收到 SIGINT、SIGTERM、SIGHUP 时，先采集诊断再清理资源；仅资源清理失败时，保存清理错误及仍能获取的信息。诊断位于 `artifacts/integration/<timestamp>-<run-id>/<suite>/`。通过 sudo 启动时，本次诊断交给发起 sudo 的用户；直接以 root 运行时不推断其他用户。
+- **Kind E2E**：实时日志写入 `artifacts/e2e/<timestamp>-<run-id>/run.log`。成功时只删除本次运行目录；测试失败、收到上述信号或清理失败时，保留可用日志和失败摘要。测试本身失败时在销毁集群前采集诊断。日志写入失败也会使测试返回失败。`KEEP_CLUSTER=1` 只保留测试环境，不改变产物策略。
+
+`make clean` 只清理编译产物。`make clean-artifacts` 删除仓库下的整个 `artifacts/`，包括所有历史诊断，不清理测试资源、不自动提权。**不要在任何测试仍在运行时执行 `make clean-artifacts`。**
+
+无需特权即可运行 `bash hack/test-artifact-lifecycle.sh`，验证成功、失败及清理错误的产物保留逻辑。SIGKILL、系统崩溃或断电可能导致退出清理未执行，留下测试产物或测试资源，需要手动检查。
 
 ## 镜像、部署与配置参数
 

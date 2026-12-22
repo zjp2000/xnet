@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$repo/test/e2e"
 declare -A node_ids=() node_ips=()
 source ./lib.sh
@@ -38,10 +38,19 @@ init_context() {
     chmod 700 "$work"
     export KUBECONFIG="$work/kubeconfig" KUBECTL_KUBERC=false KIND_EXPERIMENTAL_PROVIDER=docker
     unset KIND_EXPERIMENTAL_DOCKER_NETWORK
-    artifacts=$repo/artifacts/e2e/$(date -u +%Y%m%dT%H%M%S)-$run_id
-    mkdir -p -- "$artifacts" || fail '诊断目录不可写，请检查 artifacts/e2e 的权限'
+    local parent=$repo/artifacts/e2e dir
+    dir=$parent/$(date -u +%Y%m%dT%H%M%S)-$run_id
+    if [[ -L $repo/artifacts || -L $parent ]] || ! mkdir -p -- "$parent" || ! mkdir -- "$dir"; then
+        fail '无法创建诊断目录，请检查 artifacts/e2e 的权限及符号链接'
+    fi
+    artifacts=$dir
+    artifacts_id=$(stat -c '%d:%i' -- "$artifacts")
     exec 3>&1 4>&2
-    exec > >(trap '' INT TERM HUP; exec tee "$artifacts/run.log") 2>&1
+    exec > >(
+        trap '' INT TERM HUP
+        # Keep reading if tee exits early so the broken log pipe cannot kill the runner.
+        tee "$artifacts/run.log" || { log_rc=$?; cat >/dev/null; exit "$log_rc"; }
+    ) 2>&1
     log_pid=$!
     printf '[E2E] Run ID: %s\n[E2E] Suite: %s\n' "$run_id" "$suite"
 }
@@ -58,7 +67,7 @@ run_suites() {
 
 main() {
     umask 077
-    work='' artifacts='' log_pid='' command_pid='' cluster_attempted=0 nodes_recorded=0 image_attempted=0 image_id='' echo_attempted=0
+    work='' artifacts='' artifacts_id='' log_pid='' command_pid='' cluster_attempted=0 nodes_recorded=0 image_attempted=0 image_id='' echo_attempted=0
     owned_ids=()
     phase=initialization
     keep=0

@@ -94,7 +94,9 @@ make test-e2e SUITE=lifecycle
 make test-e2e KEEP_CLUSTER=1   # 保留集群和独立 kubeconfig 排查
 ```
 
-失败诊断位于 `artifacts/e2e/`。`make check` 不修改网络或访问集群。详细依赖、已验证环境及清理方式见[开发与测试指南](docs/development.md#kubernetes-e2e)。
+测试成功后自动清理本次测试产物。测试失败、中断或资源清理失败时，诊断信息保存在 `artifacts/` 下。可在测试结束后通过 `make clean-artifacts` 清理历史测试产物。
+
+`make check` 不修改网络或访问集群。详细依赖、已验证环境及清理方式见[开发与测试指南](docs/development.md)。
 
 ## 已知限制
 
