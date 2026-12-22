@@ -13,7 +13,16 @@ for config in charts/xnet/values.schema.json internal/subnet/testdata/*.json; do
 done
 python3 - <<'PY'
 from pathlib import Path
+from ipaddress import IPv4Network
 import yaml
+
+kind = yaml.safe_load(Path('test/e2e/kind.yaml').read_text())
+assert kind['kind'] == 'Cluster' and kind['apiVersion'] == 'kind.x-k8s.io/v1alpha4'
+networking = kind['networking']
+assert networking['disableDefaultCNI'] is True and networking['kubeProxyMode'] == 'iptables'
+assert networking['ipFamily'] == 'ipv4'
+assert not IPv4Network(networking['podSubnet']).overlaps(IPv4Network(networking['serviceSubnet']))
+assert sorted(node['role'] for node in kind['nodes']) == ['control-plane', 'worker', 'worker']
 
 for path in Path('test').rglob('*.py'):
     compile(path.read_text(), str(path), 'exec')  # no __pycache__

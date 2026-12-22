@@ -10,8 +10,12 @@ export NAMESPACE ?= kube-system
 export MASTER_INTERFACE ?= eth0
 export NETWORK_POLICY ?= true
 export HELM_TIMEOUT ?= 5m
-export SUITE ?=
-export ALLOW_DISRUPTIVE ?= 0
+export KIND ?= kind
+export KIND_NODE_IMAGE ?=
+export KEEP_CLUSTER ?= 0
+export SUITE ?= all
+export E2E_SERVER_IMAGE ?= docker.io/library/busybox:1.37.0
+export E2E_CLIENT_IMAGE ?= docker.io/curlimages/curl:8.12.1
 export CNI_PATH ?= /opt/cni/bin
 
 .DEFAULT_GOAL := build
@@ -71,7 +75,7 @@ test-policy: build ## NetworkPolicy 测试（Root；创建独立 Linux netns）
 test-integration: build ## 顺序执行四组集成测试（Root；创建独立 Linux netns）
 	@set -e; for suite in agent datapath hooks policy; do $(call integration,$$suite); done
 
-test-e2e: ## 在 K8S_CONTEXT 创建测试资源；lifecycle 需 ALLOW_DISRUPTIVE=1，会重启 Agent
+test-e2e: ## 创建独立 kind 集群并执行 XNet E2E 测试
 	bash test/e2e/run.sh
 
 image: ## 构建 Docker 镜像（可指定 IMAGE）

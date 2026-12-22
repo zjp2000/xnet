@@ -10,9 +10,11 @@ policy_paths() {
 }
 
 startup_probe_blocked() {
-    local results
-    results=$(k -n "$test_ns" logs startup-probe) || return 1
-    printf '%s\n' "$results" >"$work/startup-probe.log"
+    local results init_results
+    init_results=$(k -n "$test_ns" logs startup-probe -c init-probe) || return 1
+    results=$(k -n "$test_ns" logs startup-probe -c test) || return 1
+    printf '%s\n' "$init_results" "$results" >"$work/startup-probe.log"
+    [[ $init_results == $'result:28:0.000000\nresult:28:0.000000\nresult:28:0.000000' ]] || { printf 'Init Container 探测异常：%s\n' "$init_results" >&2; return 1; }
     if grep -qvx 'result:28:0.000000' <<<"$results" && [[ -n $results ]]; then
         printf '启动探测出现非策略超时：\n%s\n' "$results" >&2
         return 1
@@ -88,5 +90,8 @@ policy() {
     expect_http "$test_ns" startup-probe "$a_url" server-a
     clear_policies
     policy_paths server-a server-b
-    printf 'PASS: policy（启动探测从容器入口开始；不观察 CNI ADD 内部窗口）\n'
+    k -n "$test_ns" delete svc policy-local policy-remote --timeout=90s
+    k -n "$test_ns" delete pod startup-probe --timeout=90s
+    k -n "$peer_ns" delete pod peer-client --timeout=90s
+    printf 'PASS: policy（启动探测从 Init Container 和主容器入口开始；不观察 CNI ADD 内部窗口）\n'
 }

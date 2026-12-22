@@ -22,7 +22,7 @@ check_pod_cidr() {
 }
 
 connectivity() {
-    local pods=(server-a client-a server-b client-b) pod i host_port host_ip xnet_ip external_ip result
+    local pods=(server-a client-a server-b client-b) pod i host_port xnet_ip result
     for i in "${!pods[@]}"; do check_pod_cidr "${pods[i]}" "${workers[i/2]}"; done
     expect_http "$test_ns" client-a "$a_url" server-a
     expect_http "$test_ns" client-a "$b_url" server-b
@@ -33,7 +33,6 @@ connectivity() {
     # A test-owned hostNetwork Pod exercises the local host path without touching the node filesystem.
     host_port=$((18000 + 16#${run_id:0:4} % 2000))
     create_pod "$test_ns" host-a "$node_a" host host "" "$host_port"
-    host_ip=$(pod_ip "$test_ns" host-a)
     xnet_ip=$(k -n "$test_ns" exec host-a -- ip -4 addr show dev xnet | awk '/inet / {sub(/\/.*/, "", $2); print $2}')
     ipv4_number "$xnet_ip" >/dev/null || fail '无法读取宿主机 xnet IPv4 地址'
     expect_http "$test_ns" client-a "http://$xnet_ip:$host_port/id" host-a
@@ -41,20 +40,15 @@ connectivity() {
     [[ $result == server-a ]] || fail '宿主机到本节点 Pod HTTP 路径失败'
     k -n "$test_ns" delete pod host-a --wait=false
 
-    if [[ -n ${E2E_EXTERNAL_URL:-} ]]; then
-        [[ $E2E_EXTERNAL_URL =~ ^http://[^/@?[:space:]]+(/[^?#[:space:]]*)?$ ]] || fail '外部 URL 须为不含认证、查询参数的 HTTP 地址'
-        external_ip=${E2E_SNAT_IP:-$host_ip}
-        ipv4_number "$external_ip" >/dev/null || fail 'E2E_SNAT_IP 须为父接口的出口 IPv4 地址'
-        expect_http "$test_ns" client-a "$E2E_EXTERNAL_URL" "$external_ip"
-    else
-        printf 'SKIP: 外部 SNAT（未设置 E2E_EXTERNAL_URL；目标 HTTP 正文需返回连接源 IPv4）\n'
-    fi
+    # External to the Pod network, not a public Internet test.
+    start_echo
+    expect_http "$test_ns" client-a "$echo_url" "${node_ips[$node_a]}"
+    expect_http "$test_ns" client-b "$echo_url" "${node_ips[$node_b]}"
 
     pod=server-a
     k -n "$test_ns" delete pod "$pod" --timeout=90s
     create_pod "$test_ns" "$pod" "$node_a" server server
-    server_a=$(pod_ip "$test_ns" "$pod")
-    a_url=http://$server_a:8081/id
+    refresh_endpoints
     check_pod_cidr "$pod" "$node_a"
     expect_http "$test_ns" client-b "$a_url" server-a
     printf 'PASS: connectivity\n'

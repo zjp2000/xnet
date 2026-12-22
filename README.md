@@ -66,20 +66,35 @@ make deploy K8S_CONTEXT=xnet-test IMAGE=registry.example.com/xnet:dev MASTER_INT
 ```bash
 kubectl --context=xnet-test -n kube-system rollout status ds/kube-xnet-ds --timeout=5m
 kubectl --context=xnet-test -n kube-system logs ds/kube-xnet-ds -c kube-xnet --tail=50
-make test-e2e K8S_CONTEXT=xnet-test
 ```
-
-E2E 需两个可调度 Worker 和使用当前 Chart 的策略部署。默认只操作测试命名空间中的工作负载，不安装、不卸载 CNI，也不重启 Agent；`lifecycle` 必须另外授权。NodePort、HostPort、生产负载和规模化性能不在本轮真实集群验收范围内。真实集群 E2E 脚本已提供，本次修改未在专用 Kubernetes 集群运行。
 
 ## 开发与测试
 
+```bash
+make check              # 非特权基础检查
+make check-helm
+make test-race
+make test-integration   # Linux、Root、netns
+make test-e2e           # 自动创建、测试并销毁独立 kind 集群
+```
+
 | 层级 | 命令 | 环境 |
 | --- | --- | --- |
-| Unit | `make test` / `make test-race` | 普通开发环境 |
-| Integration | `make test-integration` | Linux 测试 VM，需 Root 和标准 CNI 插件 |
-| E2E | `make test-e2e K8S_CONTEXT=xnet-test` | 已部署 XNet 的专用 kubeadm 集群 |
+| Unit | `make test` / `make test-race` | Go |
+| Integration | `make test-integration` | Linux、Root、标准 CNI 插件 |
+| E2E | `make test-e2e` | Linux、Docker、kind、kubectl、Helm、jq、curl、Python 3 |
 
-`make` 构建 `bin/xnet` 和 `bin/xnetd`。`make check` 不修改网络或访问集群，另有 `make check-helm` 检查 Chart。运行 `make help` 查看命令和参数。
+E2E 禁用 kind 默认 CNI，创建一个 control-plane 和两个 Worker，构建当前源码镜像并通过 Helm 部署 XNet（启用 NetworkPolicy）。默认执行 Pod 连通性、SNAT、Service、NetworkPolicy 和 Agent 重启恢复测试。
+
+```bash
+make test-e2e SUITE=connectivity
+make test-e2e SUITE=service
+make test-e2e SUITE=policy
+make test-e2e SUITE=lifecycle
+make test-e2e KEEP_CLUSTER=1   # 保留集群和独立 kubeconfig 排查
+```
+
+失败诊断位于 `artifacts/e2e/`。`make check` 不修改网络或访问集群。详细依赖、已验证环境及清理方式见[开发与测试指南](docs/development.md#kubernetes-e2e)。
 
 ## 已知限制
 

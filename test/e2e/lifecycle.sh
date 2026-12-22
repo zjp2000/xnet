@@ -7,7 +7,6 @@ replacement_agent() {
 }
 
 lifecycle() {
-    [[ ${ALLOW_DISRUPTIVE:-0} == 1 ]] || fail '重启 Agent 需要 ALLOW_DISRUPTIVE=1'
     local node agent pod uid fresh old_uid
     expect_http "$test_ns" client-a "$a_url" server-a
     expect_http "$test_ns" client-b "$b_url" server-b
@@ -26,6 +25,7 @@ lifecycle() {
         pod=$(jq -er '.metadata.name' <<<"$agent")
         uid=$(jq -er '.metadata.uid' <<<"$agent")
         printf '仅重启 Worker %s 的 Agent %s/%s\n' "$node" "$NAMESPACE" "$pod"
+        save_agent_logs "$pod" "$artifacts/xnet/before-restart"
         # A UID precondition prevents accidentally deleting another Pod with the same name.
         jq -cn --arg uid "$uid" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
             k delete --raw "/api/v1/namespaces/$NAMESPACE/pods/$pod" -f - >/dev/null
@@ -33,8 +33,10 @@ lifecycle() {
         request "$test_ns" client-a "$a_url" drop || fail '重启期间同节点受限流量未持续超时'
         await 150 "$node 上替换的 Agent Ready" replacement_agent "$node" "$uid"
         fresh=$(agent_on "$node" | jq -er '.metadata.name')
-        await 30 "$node Agent 发布配置" k -n "$NAMESPACE" exec "$fresh" -c kube-xnet -- test -s /run/xnet/subnet.json
+        printf '[E2E] Replacement Agent: %s\n' "$fresh"
+        await 30 "$node Agent 发布配置及策略规则" verify_agent "$node"
         expect_http "$test_ns" client-a "$a_url" drop
+        expect_http "$test_ns" client-a "$b_url" drop
     done
     clear_policies
     expect_http "$test_ns" client-a "$a_url" server-a

@@ -19,7 +19,7 @@ make help
 | --- | --- | --- |
 | Unit | 普通环境，`go test ./...` | 参数、CIDR、路由规划、配置/缓存、策略编译与更新等 Go 逻辑 |
 | Integration | Linux Root + 独立 netns | 真实内核 IPvLAN、CNI 与防火墙；可控的模拟 API 与 Service DNAT |
-| E2E | 专用 kubeadm 集群 | 真实 kubelet、CRI、Kubernetes API、kube-proxy 与 XNet 集成 |
+| E2E | Linux + Docker + kind（独立集群） | 真实 kubelet、CRI、Kubernetes API、kube-proxy 与 XNet 集成 |
 
 ## Integration：独立网络命名空间
 
@@ -54,28 +54,36 @@ API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换�
 
 ## Kubernetes E2E
 
-须显式提供 **专用测试** `K8S_CONTEXT`，且集群已经通过当前 Chart 部署 XNet、开启策略。需要两个 Ready 的可调度 Linux Worker、kubeadm、kube-proxy iptables 模式及 [Host-GW 前提](../README.md#部署前)。运行账户需能读取节点、kube-proxy 配置与 Agent 状态/日志、执行测试 Pod 探测并管理测试 Namespace 中的资源。Connectivity 需要允许在测试 Namespace 内创建一个临时 `hostNetwork` 探针，除此之外不需要宿主机挂载或特权 Pod。
+在 Linux 上准备可由当前用户访问的 Docker daemon、kind、kubectl、Helm 3、jq、curl、Python 3、GNU Make 和常用 coreutils（含 `timeout`、`sha256sum`）及 tar。需要镜像源和缺失 CNI 插件下载地址可访问、足够的 CPU、内存和磁盘空间；`artifacts/e2e/` 需可写。宿主机内核需支持 IPvLAN L3S、netns、nftables、conntrack 和 iptables NAT，脚本在 kind 节点内做功能探测，不主动修改宿主机 sysctl、防火墙或加载模块。
+
+验证环境：Debian Linux `6.1.0-40-amd64`、Docker `28.5.1`、kind `v0.32.0`、Kubernetes `v1.35.8`（`kindest/node:v1.35.8`）、Helm `v3.19.0`。节点自带的 host-local、portmap 支持 CNI 1.0.0；缺失的 ipvlan 使用官方 CNI plugins `v1.8.0`（固定 SHA256；amd64/arm64）。
 
 ```bash
-make test-e2e K8S_CONTEXT=xnet-test
-make test-e2e K8S_CONTEXT=xnet-test SUITE=connectivity
-make test-e2e K8S_CONTEXT=xnet-test SUITE=service
-make test-e2e K8S_CONTEXT=xnet-test SUITE=policy
-make test-e2e K8S_CONTEXT=xnet-test SUITE=lifecycle ALLOW_DISRUPTIVE=1
+make test-e2e
+make test-e2e SUITE=connectivity
+make test-e2e SUITE=service
+make test-e2e SUITE=policy
+make test-e2e SUITE=lifecycle
+make test-e2e KEEP_CLUSTER=1
+make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 ```
+
+每次构建当前工作区的独立镜像，创建一主两从 kind 集群（IPv4、iptables kube-proxy、无 kindnet），自动准备标准 CNI 插件，仅通过现有 Helm Chart 部署 XNet，开启策略。PodCIDR/ServiceCIDR 不得与 kind Docker bridge 子网重叠；不需要的 local-path-provisioner 从该测试集群移除。CoreDNS 使用自身已有的安全上下文，不放宽策略校验。
 
 | 套件 | 主要验证 |
 | --- | --- |
-| `connectivity` | NodeCIDR 归属、双向同/跨节点、DNS、本机 `xnet` 路径、Pod 重建；外部 SNAT 可选 |
+| `connectivity` | NodeCIDR 归属、双向同/跨节点、DNS、本机 `xnet` 路径、Pod 重建；两个 Worker 的节点出口 SNAT |
 | `service` | ClusterIP 同/跨节点、本地回流、端口映射、DNS、混合后端和 EndpointSlice 增删 |
-| `policy` | 真实 NetworkPolicy API、两方向隔离、跨 Namespace/选择器/端口、ClusterIP、规则的更新/删除、容器启动阶段与身份更换 |
-| `lifecycle` | Pod 重新调度、逐个重启选中 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入；具有干扰性 |
+| `policy` | 真实 NetworkPolicy API、两方向隔离、跨 Namespace/选择器/端口、ClusterIP、规则的更新/删除、Init Container/主容器启动阶段与身份更换 |
+| `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入 |
 
-默认只跑前三组。测试创建专用 Namespace 与带运行标签的资源；不创建或销毁集群，也不改变 CNI 安装。故障诊断写至 `artifacts/e2e/<timestamp>-<run-id>/`，收集测试对象、日志和事件以及选中节点的 Agent 状态（Pod 的环境变量字段和 annotations 不写入诊断），不采集 Secret、kubeconfig 或令牌；随后删除本次测试 Namespace。
+默认 `SUITE=all`，最后执行 lifecycle。测试使用独立集群、临时 kubeconfig、唯一名称及镜像标签，不切换用户当前 Context。测试镜像可用 `E2E_SERVER_IMAGE`、`E2E_CLIENT_IMAGE` 覆盖（默认 BusyBox `1.37.0`、curl `8.12.1`；服务端需要 BusyBox httpd/CGI、wget、nslookup）。SNAT 从 Pod 请求位于 kind Docker bridge 的临时 HTTP CGI 回显容器，校验实际 TCP 对端为对应 Worker 的 eth0 IPv4；不访问公网，也不发布宿主机端口。
 
-测试镜像可用 `E2E_SERVER_IMAGE`、`E2E_CLIENT_IMAGE` 覆盖（服务端需要 BusyBox `httpd`、`wget`、`nslookup`；客户端需要 shell 和 curl）。默认分别为 BusyBox `1.37.0` 和 curl `8.12.1`。设置 `E2E_EXTERNAL_URL=http://<测试主机>/<路径>` 时，目标应在 HTTP 正文返回接收到的连接源 IPv4；默认与 Worker A 的节点 IP 比较，父接口地址不同时传 `E2E_SNAT_IP`。未配置会明确跳过外部子用例，不访问公共互联网。
+运行日志及失败诊断写入 `artifacts/e2e/<timestamp>-<run-id>/`，包括资源状态、事件、Agent 日志（含主动重启前日志）、测试节点网络和 Pod netns 信息。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
 
-E2E 的首包测试从容器入口开始记录每次新 TCP 请求，不能观察 CNI ADD 内部窗口；对 IP 复用的确定性验证由 Integration 提供。未指定专用集群时不执行 E2E；不要把静态检查当作集群验收。
+`KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。
+
+E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 数据路径，不替代多 VM 的物理 underlay、NodePort/HostPort、生产负载和性能测试；静态检查不等同于集群验收。
 
 ## 镜像、部署与配置参数
 

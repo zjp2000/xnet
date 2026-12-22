@@ -1,19 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-fail() { printf 'E2E: %s\n' "$*" >&2; exit 1; }
-k() { kubectl --context="$K8S_CONTEXT" --request-timeout=15s "$@"; }
+fail() { printf '[FAIL] %s: %s\n' "$phase" "$*" >&2; exit 1; }
+stage() { phase=$*; printf '\n[E2E] %s\n' "$phase"; }
+
+# Wait in the shell so INT/TERM/HUP can stop a long-running subprocess before cleanup.
+run_timed() {
+    local duration=$1 rc=0
+    shift
+    timeout -k 10s "$duration" "$@" &
+    command_pid=$!
+    wait "$command_pid" || rc=$?
+    command_pid=''
+    return "$rc"
+}
+
+interrupt() {
+    local rc=$1
+    trap '' INT TERM HUP
+    if [[ -n $command_pid ]]; then
+        kill -TERM "$command_pid" 2>/dev/null || true
+        wait "$command_pid" || true
+        command_pid=''
+    fi
+    exit "$rc"
+}
+
+k() {
+    local limit=110 request_limit=15
+    # Streaming exec/logs also need a wall-clock timeout; polling shares its deadline.
+    case $* in *' exec '*|*' logs '*) limit=20 ;; esac
+    if [[ -n ${wait_deadline:-} ]]; then
+        local remaining=$((wait_deadline - SECONDS))
+        (( remaining > 0 )) || { printf '等待期限已到，未执行 kubectl\n' >&2; return 1; }
+        if (( remaining < limit )); then limit=$remaining; fi
+        if (( limit < request_limit )); then request_limit=$limit; fi
+    fi
+    [[ -s $KUBECONFIG ]] || return 1
+    timeout -k 2s "${limit}s" kubectl --kubeconfig="$KUBECONFIG" --context="$kind_context" \
+        --request-timeout="${request_limit}s" "$@"
+}
 
 await() {
-    local seconds=$1 what=$2 deadline
+    local seconds=$1 what=$2 start=$SECONDS wait_deadline
     shift 2
-    deadline=$((SECONDS + seconds))
-    while ! "$@" >"$work/last-attempt.log" 2>&1; do
-        if (( SECONDS >= deadline )); then
+    wait_deadline=$((SECONDS + seconds))
+    while true; do
+        if "$@" >"$work/last-attempt.log" 2>&1; then return 0; fi
+        if (( SECONDS + 1 >= wait_deadline )); then
             tail -n 15 "$work/last-attempt.log" >&2
-            fail "等待 $what 超时（${seconds}s）"
+            fail "等待 $what 超时（$((SECONDS-start))s）；诊断目录：$artifacts"
         fi
-        sleep 0.25
+        sleep 0.5
     done
 }
 
@@ -22,7 +60,6 @@ labels() { jq -cn --arg id "$run_id" '{"app.kubernetes.io/managed-by":"xnet-e2e"
 create_namespace() {
     jq -cn --arg ns "$1" --argjson labels "$test_labels" \
         '{apiVersion:"v1",kind:"Namespace",metadata:{name:$ns,labels:$labels}}' | k create -f -
-    created_namespaces+=("$1")
 }
 
 pod_ready() {
@@ -37,9 +74,9 @@ create_pod() {
     case $kind in
         server|host)
             image=$E2E_SERVER_IMAGE
-            # $1 is bound inside the server container, not on the test runner.
+            # hostNetwork Pods share the node hostname under containerd. Use the workload's name.
             # shellcheck disable=SC2016
-            command='mkdir -p /tmp/www && hostname >/tmp/www/id &&
+            command='mkdir -p /tmp/www && printf "%s\n" "$2" >/tmp/www/id &&
                 if [ "$1" = 8081 ]; then httpd -p 8083 -h /tmp/www || exit; fi;
                 exec httpd -f -p "$1" -h /tmp/www'
             ports=$(jq -cn --argjson port "$port" '[{name:"web",containerPort:$port}]')
@@ -51,23 +88,25 @@ create_pod() {
             image=$E2E_CLIENT_IMAGE
             # $1 is the target URL inside the startup-probe container.
             # shellcheck disable=SC2016
-            command='while :; do
+            command='i=0; while :; do
                 rc=0; t=$(curl --noproxy "*" -fsS -o /dev/null -w "%{time_connect}" --connect-timeout 1 --max-time 2 "$1" 2>/dev/null) || rc=$?;
-                printf "result:%s:%s\n" "$rc" "$t"; sleep 0.2;
+                printf "result:%s:%s\n" "$rc" "$t"; i=$((i+1));
+                [ "$i" != "${2:-0}" ] || exit 0; sleep 0.2;
             done'
             ;;
         *) fail "未知工作负载类型：$kind" ;;
     esac
     k -n "$ns" create --dry-run=client -f "$repo/test/e2e/manifests/pod.yaml" -o json |
-        jq --arg pod "$pod" --arg ns "$ns" --arg node "$node" --arg role "$role" --arg image "$image" \
+        jq --arg pod "$pod" --arg ns "$ns" --arg node "$node" --arg role "$role" --arg image "$image" --arg kind "$kind" \
             --arg command "$command" --arg target "${target:-$port}" --argjson host "$net" \
             --argjson labels "$test_labels" --argjson ports "$ports" --argjson probe "$readiness" '
             .metadata |= (.name = $pod | .namespace = $ns | .labels = ($labels + {role:$role,"xnet.io/pod":$pod})) |
             .spec.hostNetwork = $host |
             .spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms =
                 [{matchFields:[{key:"metadata.name",operator:"In",values:[$node]}]}] |
-            .spec.containers[0] |= (.image = $image | .command = ["sh","-ec",$command,"--",$target] |
-                .ports = $ports | if $probe == null then . else .readinessProbe = $probe end)' | k -n "$ns" create -f -
+            .spec.containers[0] |= (.image = $image | .imagePullPolicy = "IfNotPresent" | .command = ["sh","-ec",$command,"--",$target] |
+                .ports = $ports | if $probe == null then . else .readinessProbe = $probe | .command += [$pod] end) |
+            if $kind == "first" then .spec.initContainers = [(.spec.containers[0] | .name = "init-probe" | .command += ["3"])] else . end' | k -n "$ns" create -f -
     await 120 "$ns/$pod Ready" pod_ready "$ns" "$pod"
     k -n "$ns" get pod "$pod" -o json | jq -e --arg node "$node" '.spec.nodeName == $node' >/dev/null
 }
@@ -82,10 +121,11 @@ request() {
         timing=$(curl --noproxy "*" --connect-timeout 1 --max-time 3 -fsS -o /tmp/xnet-response -w "%{time_connect}" "$1") || rc=$?
         printf "%s:%s\n" "$rc" "$timing"
         if [ "$rc" -eq 0 ]; then cat /tmp/xnet-response; fi
-    ' -- "$url") || return 1
+    ' -- "$url" 2>"$work/request-error.log") || { cat "$work/request-error.log" >&2; return 1; }
     if [[ $expected == drop ]]; then
-        [[ $output == 28:0.000000 ]] || { printf '预期 TCP 建连超时，实际 rc:time=%s\n' "${output%%$'\n'*}" >&2; return 1; }
+        [[ $output == 28:0.000000 ]] || { cat "$work/request-error.log" >&2; printf '预期 TCP 建连超时，实际 rc:time=%s\n' "${output%%$'\n'*}" >&2; return 1; }
     elif [[ ${output%%$'\n'*} != 0:* || ${output#*$'\n'} != "$expected" ]]; then
+        cat "$work/request-error.log" >&2
         printf '预期后端 %s，实际 rc/响应：%s\n' "$expected" "$output" >&2
         return 1
     fi
@@ -93,9 +133,9 @@ request() {
 
 expect_http() {
     local ns=$1 pod=$2 url=$3 expected=$4
-    await 30 "$ns/$pod HTTP → $expected" request "$ns" "$pod" "$url" "$expected"
+    await 30 "$ns/$pod HTTP $url → $expected" request "$ns" "$pod" "$url" "$expected"
     if [[ $expected == drop ]]; then
-        for _ in {1..3}; do request "$ns" "$pod" "$url" drop; done
+        for _ in {1..3}; do request "$ns" "$pod" "$url" drop || fail "$ns/$pod → $url 未持续阻断"; done
     fi
 }
 
@@ -114,7 +154,8 @@ endpoint_names() {
 
 endpoints_are() {
     local result
-    result=$(endpoint_names "$1") && [[ $result == "$2" ]]
+    result=$(endpoint_names "$1") || return 1
+    [[ $result == "$2" ]] || { printf 'EndpointSlice %s: 预期 %s，实际 %s\n' "$1" "$2" "$result" >&2; return 1; }
 }
 
 apply_policy() {
@@ -124,7 +165,7 @@ apply_policy() {
         k -n "$ns" apply -f -
 }
 
-clear_policies() { k -n "$test_ns" delete networkpolicy -l "xnet.io/test-run=$run_id" --wait=false; }
+clear_policies() { k -n "$test_ns" delete networkpolicy -l "xnet.io/test-run=$run_id" --timeout=90s; }
 
 agent_on() {
     local node=$1
