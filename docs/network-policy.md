@@ -4,7 +4,7 @@
 
 XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Helm 中默认开启。可以在全新部署时显式关闭；Standalone 不支持策略。没有策略选中的 Pod 在相应方向不隔离。被隔离的方向匹配任一允许规则即可；一条连接若同时涉及隔离的源和目标，必须分别通过 Egress 与 Ingress。
 
-支持 IPv4 `ipBlock` / `except`、Pod 与 Namespace selector（含联合匹配）、TCP/UDP/SCTP、数字和命名端口、`endPort`。已建立/关联连接的回复通过相应策略检查。Pod 的自身节点流量有节点例外；不要把它当作宿主机防火墙。`hostNetwork`、额外挂载接口、IPv6 不在策略范围内。NodePort、HostPort、非 Pod Service 后端和大规模性能未验收。
+支持 IPv4 `ipBlock` / `except`、Pod 与 Namespace selector（含联合匹配）、TCP/UDP/SCTP、数字和命名端口、`endPort`。已建立/关联连接的回复通过相应策略检查。Pod 的自身节点流量有节点例外；不要把它当作宿主机防火墙。`hostNetwork`、额外挂载接口、IPv6 不在策略范围内。NodePort、非 Pod Service 后端和大规模性能未验收；XNet 不提供 HostPort。
 
 ## 放在哪里检查
 

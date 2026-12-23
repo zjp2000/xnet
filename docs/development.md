@@ -29,6 +29,14 @@ make clean BIN_DIR=bin/custom
 make clean                   # 只删 bin/xnet 和 bin/xnetd
 ```
 
+镜像使用 Docker BuildKit 的 `TARGETARCH`，支持 Linux amd64 和 arm64。构建时下载官方 CNI plugins `v1.8.0` 发布包，用 Dockerfile 中按架构固定的 SHA256 校验；最终镜像只携带 `ipvlan`、`host-local` 及上游许可证和声明。Agent 启动时不联网下载插件。
+
+| 环境 | 标准插件来源 |
+| --- | --- |
+| Kubernetes Helm 部署 | 镜像内置，由 Agent 校验并补装缺失插件 |
+| kind E2E | 同 Helm 部署；测试验证缺失时补装、已有插件保持不变 |
+| 本地 Integration | 测试环境自行提供，按 `CNI_PATH` 查找，不修改系统 CNI 安装目录 |
+
 ## 非特权检查
 
 ```bash
@@ -47,7 +55,7 @@ make test
 make test-race
 ```
 
-单测覆盖配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及策略规则生成、选择器、IPBlock、端口范围与 NamedPort。不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
+单测覆盖 CNI 插件兼容性、安装与清理、配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及策略规则生成、选择器、IPBlock、端口范围与 NamedPort。不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
 
 ## Integration：独立网络命名空间
 
@@ -84,9 +92,9 @@ API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换�
 
 ## kind E2E
 
-在 Linux 上准备可由当前用户访问的 Docker daemon、kind、kubectl、Helm 3、jq、curl、Python 3、GNU Make 和常用 coreutils（含 `timeout`、`sha256sum`）及 tar。需要镜像源和缺失 CNI 插件下载地址可访问、足够的 CPU、内存和磁盘空间；`artifacts/e2e/` 需可写。宿主机内核需支持 IPvLAN L3S、netns、nftables、conntrack 和 iptables NAT，脚本在 kind 节点内做功能探测，不主动修改宿主机 sysctl、防火墙或加载模块。
+在 Linux 上准备可由当前用户访问的 Docker daemon（启用 BuildKit）、kind、kubectl、Helm 3、jq、Python 3、GNU Make 和常用 coreutils（含 `timeout`）。构建镜像需要访问镜像源及官方 CNI 发布包；测试还需足够的 CPU、内存和磁盘空间，且 `artifacts/e2e/` 可写。宿主机内核需支持 IPvLAN L3S、netns、nftables、conntrack 和 iptables NAT，脚本在 kind 节点内做功能探测，不主动修改宿主机 sysctl、防火墙或加载模块。
 
-验证环境：Debian Linux `6.1.0-40-amd64`、Docker `28.5.1`、kind `v0.32.0`、Kubernetes `v1.35.8`（`kindest/node:v1.35.8`）、Helm `v3.19.0`。节点自带的 host-local、portmap 支持 CNI 1.0.0；缺失的 ipvlan 使用官方 CNI plugins `v1.8.0`（固定 SHA256；amd64/arm64）。
+默认使用 Kubernetes `v1.35.8`（`kindest/node:v1.35.8`）。
 
 ```bash
 make test-e2e
@@ -98,12 +106,12 @@ make test-e2e KEEP_CLUSTER=1
 make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 ```
 
-每次构建当前工作区的独立镜像，创建一主两从 kind 集群（IPv4、iptables kube-proxy、无 kindnet），自动准备标准 CNI 插件，仅通过现有 Helm Chart 部署 XNet，开启策略。PodCIDR/ServiceCIDR 不得与 kind Docker bridge 子网重叠；不需要的 local-path-provisioner 从该测试集群移除。CoreDNS 使用自身已有的安全上下文，不放宽策略校验。
+每次构建当前工作区的独立镜像，创建一主两从 kind 集群（IPv4、iptables kube-proxy、无 kindnet），仅通过现有 Helm Chart 部署 XNet，开启策略。部署前只在本次创建的一个 worker 容器内移除委托插件；部署后检查所有节点的插件与配置，核对其他节点预装插件未被覆盖。PodCIDR/ServiceCIDR 不得与 kind Docker bridge 子网重叠；不需要的 local-path-provisioner 从该测试集群移除。CoreDNS 使用自身已有的安全上下文，不放宽策略校验。
 
 | 套件 | 主要验证 |
 | --- | --- |
 | `connectivity` | NodeCIDR 归属、双向同/跨节点、DNS、本机 `xnet` 路径、Pod 重建；两个 Worker 的节点出口 SNAT |
-| `service` | ClusterIP 同/跨节点、本地回流、端口映射、DNS、混合后端和 EndpointSlice 增删 |
+| `service` | ClusterIP 同/跨节点、本地回流、Service port/targetPort 转发、DNS、混合后端和 EndpointSlice 增删 |
 | `policy` | 真实 NetworkPolicy API、Ingress/Egress 独立限制、Pod/Namespace 标签变化、IPBlock/except、NamedPort、端口范围和策略并集；验证直连及 ClusterIP 的 DNAT 后匹配、Pod 启动隔离和策略删除恢复 |
 | `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入 |
 
@@ -113,7 +121,7 @@ E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前�
 
 `KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。
 
-E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 数据路径，不替代多 VM 的物理 underlay、NodePort/HostPort、生产负载和性能测试；静态检查不等同于集群验收。
+E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 数据路径，不替代多 VM 的物理 underlay、NodePort、生产负载和性能测试；静态检查不等同于集群验收。
 
 ## 测试产物与清理
 
@@ -145,6 +153,6 @@ GitHub Actions 在 Ubuntu 24.04 上安装固定版本的 Helm 及 jq、ShellChec
 | `NETWORK_POLICY` | `true`；基础部署可显式设 `false`；拒绝原地切换现有 Release 的模式 |
 | `HELM_TIMEOUT` | `5m`；安装后另等待 DaemonSet rollout |
 
-只在实验环境直接运行 `xnetd`。`-master-interface` 留空时自动查找 IPv4 默认路由的接口；`-subnet-file` 默认 `/run/xnet/subnet.json`；`-kubeconfig-file` 可用于显式 Kubernetes API 配置。Standalone 必须明确给出 `-pod-cidr`、`-node-cidr`、`-service-cidr`，不开策略，不协调远端路由。
+只在实验环境直接运行 `xnetd`。`-master-interface` 留空时自动查找 IPv4 默认路由的接口；`-subnet-file` 默认 `/run/xnet/subnet.json`；`-kubeconfig-file` 可用于显式 Kubernetes API 配置。Standalone 必须明确给出 `-pod-cidr`、`-node-cidr`、`-service-cidr`，不开策略，不协调远端路由。直接运行默认不安装 CNI；只有显式设置 `XNET_INSTALL_CNI=true` 才启用，Helm 已设置，Integration 明确关闭。
 
 更多排障和操作边界：[状态与生命周期](architecture.md)、[数据面排障](datapath.md#排障命令与限制)、[策略停用](network-policy.md#安全停用步骤)。

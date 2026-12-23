@@ -2,6 +2,9 @@ package main
 
 import (
 	"flag"
+	"fmt"
+	"os"
+	"strconv"
 
 	"k8s.io/klog/v2"
 
@@ -30,6 +33,13 @@ func parseOptions(args []string) (agent.Options, error) {
 
 	if err := flags.Parse(args); err != nil {
 		return agent.Options{}, err
+	}
+	if value, ok := os.LookupEnv("XNET_INSTALL_CNI"); ok {
+		var err error
+		opts.InstallCNI, err = strconv.ParseBool(value)
+		if err != nil {
+			return agent.Options{}, fmt.Errorf("invalid XNET_INSTALL_CNI: %w", err)
+		}
 	}
 	policyExplicit := false
 	flags.Visit(func(f *flag.Flag) {

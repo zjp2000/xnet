@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C CNI_PATH=${CNI_PATH:-/opt/cni/bin}
-unset XNET_FILES_TO_COPY_ON_BOOT
+export XNET_INSTALL_CNI=false
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 bin_dir=${XNET_BIN_DIR:-$repo/bin}
 

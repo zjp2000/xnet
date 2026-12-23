@@ -43,12 +43,13 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	})
 
 	dir := t.TempDir()
-	src, dst := filepath.Join(dir, "cni-src"), filepath.Join(dir, "cni-dst")
-	if err := os.WriteFile(src, []byte("test cni"), 0600); err != nil {
-		t.Fatal(err)
+	paths := testCNIPaths(t)
+	dst := paths.configDst
+	n := &NodeNetwork{
+		conf:       subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", MasterInterface: "eth0"},
+		subnetFile: filepath.Join(dir, "subnet.json"),
+		cni:        paths,
 	}
-	t.Setenv("XNET_FILES_TO_COPY_ON_BOOT", src+":"+dst)
-	n := NewNodeNetwork(subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", MasterInterface: "eth0"}, filepath.Join(dir, "subnet.json"))
 	c := NewNodeController(local.Name, n)
 	c.initialize = func(cidr string) error {
 		n.conf.NodeCIDR, n.configured = cidr, true
@@ -92,6 +93,12 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	}
 	wait(watching)
 	wait(startedPolicy)
+	// Initialization has the binary and both dependencies even though policy is not ready yet.
+	for _, path := range []string{paths.xnetTarget(), filepath.Join(paths.binDir, "ipvlan"), filepath.Join(paths.binDir, "host-local")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	peer := hostGWPeer(remote)
 	select {
 	case got := <-initial:

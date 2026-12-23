@@ -48,14 +48,25 @@ type nodeChange struct {
 
 // Run processes changes serially, and stops the informer before returning for host cleanup.
 func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, startPolicy func(subnet.Config)) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	n := c.network
 	var policyReady <-chan struct{}
 	if startPolicy != nil {
 		policyReady = c.policyReady
-		// Do not serve old CNI configuration while waiting for the policy caches.
+	}
+	if startPolicy != nil || n.cni != nil {
+		// Do not serve old CNI configuration while preparing plugins or policy.
 		if err := removeFile(n.subnetFile); err != nil {
 			return err
 		}
+	}
+	if err := n.prepareCNI(ctx); err != nil {
+		if errors.Is(err, ctx.Err()) {
+			return nil
+		}
+		return err
 	}
 	informer := coreinformers.NewNodeInformer(kube, 0, nil)
 	ctx, cancel := context.WithCancel(ctx)

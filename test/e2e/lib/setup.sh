@@ -12,7 +12,7 @@ check_dependencies() {
     stage 'Checking dependencies'
     [[ $(uname -s) == Linux ]] || fail '需要 Linux'
     local tool
-    for tool in "$kind" docker kubectl helm jq curl python3 sha256sum tar timeout; do
+    for tool in "$kind" docker kubectl helm jq python3 timeout; do
         command -v "$tool" >/dev/null || fail "缺少命令 $tool"
     done
     timeout 15s docker info --format '{{.OSType}}' | grep -Fx linux >/dev/null || fail '需要可用的 Linux Docker daemon'
@@ -97,26 +97,13 @@ podcidrs_ready() {
 }
 
 plugin_available() {
-    docker exec -e CNI_COMMAND=VERSION "$1" "/opt/cni/bin/$2" | jq -e '.supportedVersions | index("1.0.0") != null' >/dev/null
+    timeout -k 1s 5s docker exec -e CNI_COMMAND=VERSION "$1" "/opt/cni/bin/$2" | jq -e '.supportedVersions | index("1.0.0") != null' >/dev/null
 }
 
-install_plugin() {
-    local id=$1 plugin=$2 arch=$3 version=v1.8.0 checksum archive
-    case $arch in
-        amd64) checksum=ab3bda535f9d90766cccc90d3dddb5482003dd744d7f22bcf98186bf8eea8be6 ;;
-        arm64) checksum=57ce466fc3b79db1f19b8f4c63e07a1112306efa53c94fe810a2150dd9e07ddb ;;
-        *) fail "不支持的 CNI 插件架构：$arch" ;;
-    esac
-    archive=cni-plugins-linux-$arch-$version.tgz
-    if [[ ! -f $work/$archive ]]; then
-        curl -fsSL --retry 2 --max-time 120 -o "$work/$archive" \
-            "https://github.com/containernetworking/plugins/releases/download/$version/$archive"
-        printf '%s  %s\n' "$checksum" "$work/$archive" | sha256sum -c -
-    fi
-    tar -xzf "$work/$archive" -C "$work" "./$plugin"
-    docker cp "$work/$plugin" "$id:/opt/cni/bin/$plugin"
-    plugin_available "$id" "$plugin" || fail "安装后 $plugin 不支持 CNI 1.0.0"
-    docker exec "$id" "/opt/cni/bin/$plugin" --version
+plugin_fingerprint() {
+    # Record both content and inode, so an identical replacement is also detected.
+    # shellcheck disable=SC2016
+    docker exec "$1" sh -ec 'if test -f "$1"; then stat -c "%d:%i" "$1"; sha256sum "$1"; fi' -- "/opt/cni/bin/$2"
 }
 
 probe_node() {
@@ -142,8 +129,8 @@ BASH
 }
 
 prepare_nodes() {
-    stage 'Preparing CNI plugins and probing node networking'
-    local node id plugin arch internal_ip config pod_cidr service_cidr subnets peer
+    stage 'Probing kind nodes and preparing the missing-plugin test'
+    local node id plugin internal_ip config pod_cidr service_cidr subnets peer
     config=$(k -n kube-system get configmap kubeadm-config -o json | jq -er '.data.ClusterConfiguration')
     pod_cidr=$(awk '$1 == "podSubnet:" {print $2}' <<<"$config")
     service_cidr=$(awk '$1 == "serviceSubnet:" {print $2}' <<<"$config")
@@ -168,15 +155,15 @@ PY
             ((.binDirs // [] | index("/opt/cni/bin")) != null or .binDir == "/opt/cni/bin") and .maxConfNum == 1' >/dev/null || fail "$node containerd CNI 路径不匹配 Chart"
         docker exec "$id" sh -ec 'test -d /opt/cni/bin && test -d /etc/cni/net.d && mkdir -p /run/xnet /run/netns &&
             test -z "$(find /etc/cni/net.d -maxdepth 1 \( -name "*.conf" -o -name "*.conflist" -o -name "*.json" \) -print)"' || fail "$node 已有 CNI 配置或目录不可用"
-        arch=$(docker exec "$id" dpkg --print-architecture)
-        for plugin in ipvlan host-local portmap; do
-            if ! plugin_available "$id" "$plugin" 2> /dev/null; then
-                install_plugin "$id" "$plugin" "$arch"
-            else
-                docker exec "$id" "/opt/cni/bin/$plugin" --version
-            fi
-        done
         probe_node "$node"
+        if [[ $node == "$node_a" ]]; then
+            # Use only the recorded ID of our disposable worker. Pod tests must work without portmap.
+            docker exec "$id" rm -f -- /opt/cni/bin/{ipvlan,host-local,portmap}
+        else
+            for plugin in ipvlan host-local; do
+                plugin_fingerprint "$id" "$plugin" >"$work/$node-$plugin.before"
+            done
+        fi
     done
     for node in "${nodes[@]}"; do
         for peer in "${nodes[@]}"; do
@@ -250,7 +237,7 @@ proxy_ready() {
 
 verify_cluster() {
     stage 'Verifying network environment'
-    local ds node proxy_config proxy_mode kindnet
+    local ds node id plugin before proxy_config proxy_mode kindnet
     ds=$(k -n "$NAMESPACE" get daemonset kube-xnet-ds -o json)
     ds_uid=$(jq -er '.metadata.uid' <<<"$ds")
     jq -e '.spec.template.spec.containers[] | select(.name == "kube-xnet") | .args | index("-network-policy=true") != null' <<<"$ds" >/dev/null || fail 'DaemonSet 未启用 NetworkPolicy'
@@ -259,9 +246,27 @@ verify_cluster() {
     [[ $proxy_mode == iptables ]] || fail "需要 kube-proxy iptables 模式，实际为 $proxy_mode"
     await 180 '三个 kube-proxy Ready' proxy_ready
     for node in "${nodes[@]}"; do
+        id=${node_ids[$node]}
         await 30 "$node 上的策略配置和 nftables 规则" verify_agent "$node"
-        docker exec "${node_ids[$node]}" sh -ec 'test "$(find /etc/cni/net.d -maxdepth 1 \( -name "*.conf" -o -name "*.conflist" -o -name "*.json" \))" = /etc/cni/net.d/10-xnet.conflist'
-        docker exec "${node_ids[$node]}" cat /etc/cni/net.d/10-xnet.conflist | jq -e '[.plugins[].type] == ["xnet","portmap"]' >/dev/null
+        docker exec "$id" sh -ec '
+            test -x /opt/cni/bin/xnet
+            test -x /opt/cni/bin/ipvlan
+            test -x /opt/cni/bin/host-local
+            test -s /run/xnet/subnet.json
+            test -s /etc/cni/net.d/10-xnet.conflist
+            test "$(find /etc/cni/net.d -maxdepth 1 \( -name "*.conf" -o -name "*.conflist" -o -name "*.json" \))" = /etc/cni/net.d/10-xnet.conflist'
+        docker exec "$id" cat /etc/cni/net.d/10-xnet.conflist | jq -e '
+            .name == "xnet-net" and .cniVersion == "1.0.0" and .plugins == [{"type":"xnet"}]' >/dev/null
+        for plugin in ipvlan host-local; do
+            plugin_available "$id" "$plugin" || fail "$node 的 $plugin 不可用或不支持 CNI 1.0.0"
+            before=$work/$node-$plugin.before
+            if [[ -s $before ]]; then
+                [[ $(plugin_fingerprint "$id" "$plugin") == "$(<"$before")" ]] || fail "$node 预装的 $plugin 被修改或替换"
+            fi
+        done
+        if [[ $node == "$node_a" ]]; then
+            docker exec "$id" test ! -e /opt/cni/bin/portmap || fail "$node 不应安装 portmap"
+        fi
     done
     kindnet=$(k -n kube-system get ds kindnet --ignore-not-found -o name)
     [[ -z $kindnet ]] || fail 'kindnet 不应存在'

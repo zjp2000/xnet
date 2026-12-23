@@ -26,6 +26,7 @@ func main() {
 		return
 	}
 	if err != nil {
+		klog.ErrorS(err, "Invalid XNet startup options")
 		os.Exit(2)
 	}
 
@@ -58,7 +59,7 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 
 	// PodCIDR 通过命令行传入而不是从 kubernetes 获取的情况。
 	if opts.Standalone() {
-		network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile)
+		network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile, opts.InstallCNI)
 		return network.RunStandalone(ctx, opts.RequestedNodeCIDR)
 	}
 
@@ -89,7 +90,7 @@ func run(ctx context.Context, opts agent.Options) (err error) {
 		}
 	}
 
-	network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile)
+	network = agent.NewNodeNetwork(opts.Config, opts.SubnetFile, opts.InstallCNI)
 	nodes := agent.NewNodeController(nodeName, network)
 	if opts.Config.PolicyDir == "" {
 		err = nodes.Run(ctx, kubeClient, nil)

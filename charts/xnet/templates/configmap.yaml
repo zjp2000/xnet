@@ -14,12 +14,6 @@ data:
       "plugins": [
         {
           "type": "xnet"
-        },
-        {
-          "type": "portmap",
-          "capabilities": {
-            "portMappings": true
-          }
         }
       ]
     }

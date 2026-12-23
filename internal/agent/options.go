@@ -18,6 +18,7 @@ type Options struct {
 	SubnetFile        string
 	RequestedNodeCIDR string
 	NetworkPolicy     bool
+	InstallCNI        bool
 }
 
 // Standalone reports whether the Pod network comes from explicit CIDRs.

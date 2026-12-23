@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -17,20 +16,27 @@ import (
 
 // NodeNetwork owns the local datapath and the published CNI files.
 type NodeNetwork struct {
-	conf       subnet.Config
-	subnetFile string
-	// configured 宿主机 xnet 设备  主机 snat 相关的 iptablse 规则是否配置好
-	// routesManaged 表示路由是否配置好
+	conf                      subnet.Config
+	subnetFile                string
+	cni                       *cniPaths // nil disables CNI installation
 	configured, routesManaged bool
-	// installed 的文件是否发布成功
-	published bool
+	published                 bool
 
-	// 保存 /etc/cni/net.d/*.conf 和 /opt/cni/bin/xnet
-	installed []string
+	xnetInstalled, subnetPublished, configInstalled bool
 }
 
-func NewNodeNetwork(conf subnet.Config, subnetFile string) *NodeNetwork {
-	return &NodeNetwork{conf: conf, subnetFile: subnetFile}
+func NewNodeNetwork(conf subnet.Config, subnetFile string, installCNI bool) *NodeNetwork {
+	n := &NodeNetwork{conf: conf, subnetFile: subnetFile}
+	if installCNI {
+		n.cni = &cniPaths{
+			xnetSource: "/bin/xnet",
+			pluginDir:  "/opt/xnet/cni",
+			binDir:     "/opt/cni/bin",
+			configSrc:  "/etc/xnet/cni-conf.json",
+			configDst:  "/etc/cni/net.d/10-xnet.conflist",
+		}
+	}
+	return n
 }
 
 // RunStandalone configures networking from explicit CIDRs without contacting Kubernetes.
@@ -38,10 +44,16 @@ func (n *NodeNetwork) RunStandalone(ctx context.Context, nodeCIDR string) error 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err := n.prepareCNI(ctx); err != nil {
+		return err
+	}
 	if err := n.initialize(nodeCIDR); err != nil {
 		return err
 	}
 	if err := datapath.SyncHostGWRoutes(n.conf, nil); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := n.publish(); err != nil {
@@ -81,16 +93,14 @@ func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	return nil
 }
 
-// 发布子网 subnet.json , 默认是 /run/xnet/subnet.json
-// 安装 /etc/cni/net.d/*.conf 和 /opt/cni/bin/xnet
+// Publish the conflist last so CNI can use the prepared plugins and subnet.
 func (n *NodeNetwork) publish() error {
 	conf := n.conf
 	if err := subnet.WriteConf(n.subnetFile, conf); err != nil {
 		return fmt.Errorf("publish subnet file %q: %w", n.subnetFile, err)
 	}
-	installed, err := installFiles()
-	n.installed = installed
-	if err != nil {
+	n.subnetPublished = true
+	if err := n.publishCNIConfig(); err != nil {
 		return err
 	}
 	n.published = true
@@ -103,43 +113,31 @@ func (n *NodeNetwork) publish() error {
 
 // Cleanup removes host state after the controllers have stopped.
 func (n *NodeNetwork) Cleanup() (err error) {
+	if n.configInstalled {
+		err = removePublishedFile(n.cni.configDst, &n.configInstalled)
+	}
+	if n.subnetPublished {
+		err = errors.Join(err, removePublishedFile(n.subnetFile, &n.subnetPublished))
+	}
 	if n.configured {
-		err = errors.Join(removeFile(n.subnetFile), datapath.Clean())
+		err = errors.Join(err, datapath.Clean())
 	}
 	if n.routesManaged {
 		err = errors.Join(err, datapath.CleanHostGWRoutes())
 	}
-	for _, path := range n.installed {
-		err = errors.Join(err, removeFile(path))
+	if n.xnetInstalled {
+		err = errors.Join(err, removePublishedFile(n.cni.xnetTarget(), &n.xnetInstalled))
 	}
+	n.published = false
 	return err
 }
 
-// 准备 /etc/cni/net.d/ *.conf 和 /opt/cni/bin/xnet 两个文件
-func installFiles() ([]string, error) {
-	var installed []string
-	for pair := range strings.SplitSeq(os.Getenv("XNET_FILES_TO_COPY_ON_BOOT"), ",") {
-		if pair == "" {
-			continue
-		}
-		src, dst, ok := strings.Cut(pair, ":")
-		if !ok || src == "" || dst == "" {
-			return installed, fmt.Errorf("invalid XNET_FILES_TO_COPY_ON_BOOT entry %q", pair)
-		}
-		data, err := os.ReadFile(src)
-		if err != nil {
-			return installed, err
-		}
-		if err := removeFile(dst); err != nil {
-			return installed, err
-		}
-		// 先记录目标路径，写入失败后也能清理部分写入的文件。
-		installed = append(installed, dst)
-		if err := os.WriteFile(dst, data, 0755); err != nil {
-			return installed, err
-		}
+func removePublishedFile(path string, published *bool) error {
+	if err := removeFile(path); err != nil {
+		return err
 	}
-	return installed, nil
+	*published = false
+	return nil
 }
 
 func removeFile(path string) error {

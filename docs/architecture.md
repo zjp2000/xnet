@@ -2,7 +2,7 @@
 
 ## 设计目标与组件
 
-XNet 用 IPvLAN L3S 和节点三层路由连接 IPv4 Pod：无需封装，但依赖节点间的直连 underlay。节点上的长驻 Agent 负责需要跨 Pod 协调的状态；CNI 是运行时按调用启动的短进程，不为每次 ADD/DEL 建立 Kubernetes Watch。委托标准 `ipvlan`、`host-local` 处理链路和 IPAM，Chart 将标准 `portmap` 放在 XNet 后面处理已配置的 `portMappings`。
+XNet 用 IPvLAN L3S 和节点三层路由连接 IPv4 Pod：无需封装，但依赖节点间的直连 underlay。节点上的长驻 Agent 负责需要跨 Pod 协调的状态；CNI 是运行时按调用启动的短进程，不为每次 ADD/DEL 建立 Kubernetes Watch。Chart 发布的 `10-xnet.conflist` 只包含 `xnet`；`xnet` 委托标准 `ipvlan` 创建或删除链路，后者调用 `host-local` 分配或释放 IP。
 
 ```mermaid
 flowchart LR
@@ -11,8 +11,10 @@ flowchart LR
     N --> A[NodeController]
     A --> DP["xnet 接口、Host-GW、iptables"]
     A --> S[subnet.json]
-    S --> C["xnet: cmdAdd / cmdDel"]
-    C --> D["ipvlan → host-local"]
+    A --> F[10-xnet.conflist]
+    CRI["容器运行时"] --> F --> C["xnet: cmdAdd / cmdDel"]
+    S --> C
+    C --> D[ipvlan] --> IPAM[host-local]
     C --> E[Endpoint Registry]
     C --> B[Delegate Cache]
     P --> R["ruleset.reconcile"]
@@ -27,13 +29,14 @@ flowchart LR
 ```mermaid
 flowchart TD
     Start["parseOptions → ValidateAndDefault"] --> Mode{显式 PodCIDR?}
-    Mode -->|是| Standalone["RunStandalone：校验 CIDR、初始化本机数据面"]
+    Mode -->|是| Standalone["RunStandalone：校验 CIDR、初始化本机数据面（默认不安装 CNI）"]
     Mode -->|否| Cluster["读取 kubeadm-config → NodeController.Run"]
-    Cluster --> Sync["初始 Node 事件同步 → initialize → SyncHostGWRoutes"]
+    Cluster --> Prepare["Helm 部署：校验 / 补装依赖，原子安装 xnet"]
+    Prepare --> Sync["初始 Node 事件同步 → initialize → SyncHostGWRoutes"]
     Sync --> Policy{策略开启?}
     Policy -->|是| Reconcile["runWithPolicy → policy.Run → 初次 reconcile"]
     Reconcile --> Signal[MarkPolicyReady]
-    Signal --> Publish["publish：写入 subnet.json、安装指定 CNI 文件"]
+    Signal --> Publish["原子发布 subnet.json；启用安装时最后原子发布 conflist"]
     Policy -->|否| Publish
     Standalone --> Publish
     Publish --> Ready["继续处理事件 / 等待信号"]
@@ -42,7 +45,11 @@ flowchart TD
 
 `NodeController` 初次同步时收集各节点的 PodCIDR 和首个 IPv4 InternalIP。本节点有 PodCIDR 后初始化接口、NAT，再对齐远端路由。远端 Node 增删或修改提交给 `UpdateHostGWRoute`；本节点 CIDR 在线变化或 Node 被删除时，Agent 报错退出，不在使用中的网段上重建。路由冲突或权限错误会报出原因，DaemonSet 可重新启动进程。
 
-`subnet.json` 以原子替换发布；策略开启时须等到 Policy Informer 初次同步且宿主机规则下发成功，才允许发布。收到退出信号后 Agent 停止控制器、撤下子网状态及自己安装的 CNI 文件、删除接口和当前版本的 NAT/路由。退出不删除 nftables 策略表；进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
+Agent 仅在启动时校验依赖：对宿主机已有的普通可执行插件文件发送 CNI `VERSION`，要求支持 1.0.0。缺失时从镜像的 `/opt/xnet/cni` 复制并校验，再原子发布且不覆盖已有文件。不兼容、无法执行或超时均停止初始化。两个依赖就绪后才原子替换 XNet 二进制。
+
+路由就绪后以原子替换发布 `subnet.json`；启用策略时还须等到策略初次同步且宿主机规则下发成功。最后原子发布 conflist，避免运行时先看到新配置、而插件或节点状态还未就绪。
+
+收到退出信号后 Agent 停止控制器，先撤下本实例发布的 conflist，再清理子网状态、接口和当前版本的 NAT/路由，最后删除本实例安装的 XNet 二进制。共享插件与 nftables 策略表保留。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
 
 ## CNI ADD 与回滚
 

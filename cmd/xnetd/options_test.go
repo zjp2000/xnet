@@ -2,6 +2,8 @@ package main
 
 import (
 	"flag"
+	"os"
+	"strings"
 	"testing"
 
 	"k8s.io/klog/v2"
@@ -24,6 +26,38 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	}
 	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.MasterInterface != "" || !defaults.NetworkPolicy {
 		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+}
+
+func TestInstallCNIOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, value          string
+		unset, want, invalid bool
+	}{
+		{name: "default off", unset: true},
+		{name: "explicit off", value: "false"},
+		{name: "explicit on", value: "true", want: true},
+		{name: "empty", invalid: true},
+		{name: "invalid", value: "maybe", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XNET_INSTALL_CNI", tc.value)
+			if tc.unset {
+				if err := os.Unsetenv("XNET_INSTALL_CNI"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, args := range [][]string{nil, {"-pod-cidr=172.24.0.0/16"}} {
+				opts, err := parseOptions(args)
+				if tc.invalid {
+					if err == nil || !strings.Contains(err.Error(), "XNET_INSTALL_CNI") {
+						t.Fatalf("expected an invalid XNET_INSTALL_CNI error, got %v", err)
+					}
+				} else if err != nil || opts.InstallCNI != tc.want {
+					t.Fatalf("InstallCNI = %t, err = %v; want %t", opts.InstallCNI, err, tc.want)
+				}
+			}
+		})
 	}
 }
 

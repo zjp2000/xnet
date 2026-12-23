@@ -19,10 +19,11 @@ XNet 是一个基于 **IPvLAN L3S** 的 Kubernetes CNI 网络插件。它用 Hos
 flowchart LR
     K8s["Kubernetes API：Node / Pod / Namespace / NetworkPolicy"] --> Agent[xnetd]
     Agent --> Config["/run/xnet/subnet.json"]
-    Kubelet["kubelet / CRI"] --> CNI["xnet CNI"]
+    Agent --> Conflist["10-xnet.conflist"]
+    Kubelet["kubelet / CRI"] --> Conflist --> CNI["xnet CNI"]
     Config --> CNI
-    CNI --> Plugins["标准 IPvLAN / host-local 插件"]
-    Plugins --> Pod["Pod netns：IPvLAN L3S"]
+    CNI --> IPvlan["ipvlan"] --> IPAM["host-local"]
+    IPvlan --> Pod["Pod netns：IPvLAN L3S"]
     CNI --> Registry["Endpoint 登记与 ready 确认"]
     Registry <--> Agent
     Agent --> Host["节点：IPvLAN / Host-GW / iptables"]
@@ -34,7 +35,7 @@ flowchart LR
 - 使用专用的 IPv4 Linux kubeadm 测试集群；Node 已分配 `spec.podCIDR`，`kube-system/kubeadm-config` 提供 Pod 和 Service 网段。
 - 节点的 IPv4 InternalIP 必须能经其他节点的父接口直接到达，节点 PodCIDR 互不重叠。XNet 不做隧道或路由传播。
 - 节点需支持 IPvLAN L3S、conntrack、iptables NAT；启用策略还需支持 nftables 与 `setns`。kube-proxy 使用 iptables 模式，需核对容器内外 iptables 后端，并预先在节点启用 IPv4 转发（`net.ipv4.ip_forward=1`）。
-- 在每个节点的 `/opt/cni/bin` 预装标准 `ipvlan`、`host-local`、`portmap`。XNet 安装自己的 CNI 二进制和配置，不安装这些委托插件。
+- 容器运行时的 CNI 二进制目录应为 `/opt/cni/bin`，配置目录应为 `/etc/cni/net.d`。镜像内置官方 `ipvlan` 和 `host-local`；Helm 部署时 Agent 自动补装缺失插件，复用已有且支持 CNI 1.0.0 的插件。如果已有插件不兼容，Agent 会报错并停止初始化，不会覆盖它。
 - 不能与其他主 CNI 混用。启用策略时，CRI 必须传递 Pod 身份并将 Pod netns 放在 `/run/netns`（或通过 Chart 以相同绝对路径挂载）；所有通过 XNet 接入的容器（包括集群插件）均须满足[安全要求](docs/network-policy.md#权限和安全要求)。
 
 ## 快速部署
@@ -49,7 +50,7 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 
 推送和部署必须显式指定 `IMAGE`；部署和卸载必须显式指定 `K8S_CONTEXT`。新安装只使用基础数据面时，部署可传 `NETWORK_POLICY=false`。部署不会构建或推送镜像，也不允许原地切换现有 Release 的策略模式。
 
-**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。
+**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。卸载只撤下 XNet 自己安装的 CNI 二进制和配置，保留共享的 `ipvlan`、`host-local` 及其他插件。
 
 ## 开发与测试
 
@@ -70,6 +71,7 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 - 仅 IPv4 单栈；不支持在不相邻的 underlay 上做 Host-GW，不提供自研 IPAM 或 kube-proxy 替代方案。
 - 策略只覆盖经 XNet 管理的 IPv4 Pod 接口，不覆盖 `hostNetwork` 和额外网卡。本节点流量有 Kubernetes 节点例外，不能用作宿主机防火墙。
 - 出口 SNAT 仅覆盖从指定父接口出站的流量；本节点 PodCIDR 变化前应先排空节点。
+- 不提供 HostPort 端口映射；Kubernetes Service 仍由 kube-proxy 处理。
 - CNI `CHECK` 目前不校验网络状态，不实现 CNI 1.1 的 `GC` 和 `STATUS`。
 
 ## 技术文档

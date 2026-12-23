@@ -11,10 +11,12 @@ verify() {
     shift
     helm template xnet "$chart" --namespace xnet-verify --set-string image="$image",masterInterface=ens192 "$@" |
         python3 -c '
-import json, os, sys, yaml
+import json, os, re, sys, yaml
 
 policy = sys.argv[1] == "true"
-objects = {obj["kind"]: obj for obj in yaml.safe_load_all(sys.stdin) if obj}
+rendered = sys.stdin.read()
+assert not any(word in rendered for word in ("XNET_FILES_TO_COPY_ON_BOOT", "portmap", "portMappings"))
+objects = {obj["kind"]: obj for obj in yaml.safe_load_all(rendered) if obj}
 ns = "xnet-verify"
 for kind in ("DaemonSet", "ConfigMap", "ServiceAccount"):
     assert objects[kind]["metadata"]["namespace"] == ns, kind
@@ -24,7 +26,9 @@ assert all(set(rule["verbs"]) == ({"get"} if rule["resources"] == ["configmaps"]
 assert next(rule for rule in rules if rule["resources"] == ["configmaps"])["resourceNames"] == ["kubeadm-config"]
 assert {resource for rule in rules for resource in rule["resources"]} == (
     {"configmaps", "nodes", "pods", "namespaces", "networkpolicies"} if policy else {"configmaps", "nodes"})
-pod = objects["DaemonSet"]["spec"]["template"]["spec"]
+template = objects["DaemonSet"]["spec"]["template"]
+assert re.fullmatch(r"[0-9a-f]{64}", template["metadata"]["annotations"]["checksum/config"])
+pod = template["spec"]
 assert pod["hostNetwork"] and pod["serviceAccountName"] == "xnet"
 container, = pod["containers"]
 assert container["image"] == os.environ["image"]
@@ -42,11 +46,26 @@ if policy:
     assert mounts["pod-netns"]["readOnly"] and mounts["pod-netns"]["mountPropagation"] == "HostToContainer"
     assert mounts["pod-netns"]["mountPath"] == volumes["pod-netns"]["hostPath"]["path"] == "/run/netns"
 assert mounts["run"]["mountPath"] == volumes["run"]["hostPath"]["path"] == "/run/xnet"
-assert {"cni-bin", "cni-conf", "xnet-cfg"} <= (mounts.keys() & volumes.keys())
-assert any(e["name"] == "XNET_FILES_TO_COPY_ON_BOOT" and "/opt/cni/bin/xnet" in e["value"] for e in container["env"])
-assert "/run/xnet/subnet.json" in container["readinessProbe"]["exec"]["command"][-1]
+for name, path in (("cni-bin", "/opt/cni/bin"), ("cni-conf", "/etc/cni/net.d")):
+    assert mounts[name]["mountPath"].rstrip("/") == path and not mounts[name].get("readOnly")
+    host = volumes[name]["hostPath"]
+    assert host["path"].rstrip("/") == path and host["type"] == "DirectoryOrCreate"
+assert mounts["xnet-cfg"]["mountPath"].rstrip("/") == "/etc/xnet"
+assert volumes["xnet-cfg"]["configMap"]["name"] == objects["ConfigMap"]["metadata"]["name"]
+assert [e["value"] for e in container["env"] if e["name"] == "XNET_INSTALL_CNI"] == ["true"]
+shell, flags, probe = container["readinessProbe"]["exec"]["command"]
+assert (shell, flags) == ("/bin/sh", "-ec")
+assert set(probe.splitlines()) == {
+    "test -s /run/xnet/subnet.json",
+    "test -x /opt/cni/bin/xnet",
+    "test -x /opt/cni/bin/ipvlan",
+    "test -x /opt/cni/bin/host-local",
+    "test -s /etc/cni/net.d/10-xnet.conflist",
+}
 cni = json.loads(objects["ConfigMap"]["data"]["cni-conf.json"])
-assert cni["cniVersion"] == "1.0.0" and [p["type"] for p in cni["plugins"]] == ["xnet", "portmap"]
+assert cni["name"] == "xnet-net"
+assert cni["cniVersion"] == "1.0.0"
+assert cni["plugins"] == [{"type": "xnet"}]
 ' "$expected"
 }
 
