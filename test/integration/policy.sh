@@ -35,8 +35,17 @@ check_paths() {
 # Default allow, default deny and bidirectional NamedPort allow on all four paths.
 deny_policy='[{"name":"deny","spec":{"podSelector":{},"policyTypes":["Ingress","Egress"]}}]'
 check_paths allow
+# Force a Ready write failure after the rule transactions, then recover without an API event.
+record=$(jq -er '.xnetPolicyRecord' "$work/cache/$pa")
+ready_path=$work/a.json.policy/$record.ready
+expected_ack=ok:$(jq -er '.Ticket' "$work/a.json.policy/$record.json")
+ln -s "$work" "$work/a.json.policy/.blocked-ready"
+mv -Tf "$work/a.json.policy/.blocked-ready" "$ready_path"
 update_policies 2 <<<"$deny_policy"
 check_paths drop
+wait_until 15 'Ready 写入失败' grep -F -- "$ready_path" "$work/agent-a.log"
+rm -- "$ready_path"
+wait_until 15 '无新 API 事件时重试 Ready' grep -Fx -- "$expected_ack" "$ready_path"
 check_ping "$pa" 172.24.0.1 # Traffic to the Pod's own node stays allowed.
 # First controlled connection after CNI ADD, not a probe of ADD's internal window.
 add_pod a "$late" 172.24.0.4

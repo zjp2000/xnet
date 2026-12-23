@@ -10,7 +10,7 @@ XNet 是一个基于 **IPvLAN L3S** 的 Kubernetes CNI 网络插件。它用 Hos
 - 监听 Node，按 NodeCIDR 和节点 IPv4 InternalIP 增量协调 Host-GW 路由。
 - 支持经父接口出站的 SNAT，以及本地 ClusterIP 后端的回流 SNAT；Service DNAT 仍由 kube-proxy 完成。
 - 策略启用时，CNI 等到宿主机和 Pod 两侧的规则安装成功才完成 ADD。
-- 策略更新尽量只修改受影响的 nftables 对象；定期检查并修复规则漂移。
+- Agent 监听并过滤、合并 Pod、Namespace 和 NetworkPolicy 事件，按 Informer 本地缓存和 Endpoint 登记全量计算期望策略，仅增量下发变化的 nftables 对象；定期检查并修复规则漂移。
 - CNI 支持 ADD 后续失败时回滚、幂等 DEL；Agent 重启后从 API 和本地登记恢复状态。
 
 ## 系统架构

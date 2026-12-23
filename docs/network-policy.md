@@ -19,7 +19,9 @@ XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Hel
 
 ## 监听、身份与编译
 
-`policy.Run` 使用 Pod、Namespace 和 NetworkPolicy Informer；先等三个事件处理器完成初次同步，再应用规则。`ruleset.reconcile` 合并 API 变更、本机 Endpoint 登记与定期审计。
+`policy.Run` 使用 client-go Informer 监听全集群的 Pod、Namespace 和 NetworkPolicy，过滤无关更新，通过容量为 1 的 channel 合并事件。先等待三个事件处理器同步及本机数据面初始化，再执行首次协调；规则应用成功后才通知 Agent Ready。
+
+控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），结合已验证的 Endpoint 构建临时 Snapshot，全量计算 Selector 集合、隔离范围和允许规则，再生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
 
 - 对本机，Endpoint 的 IP 必须属于本节点分配池，Pod 的 Namespace、Name、UID、NodeName 与 API 对象对应，netns 的设备号和 inode 必须对应当前打开的句柄。可在 kubelet 尚未更新 `status.podIP` 时完成初始规则。对远端，只使用满足安全条件且有有效 IPv4 的非终止 Pod；冲突地址不参与 selector 放行。
 - 每个 Namespace 分别编译各方向的隔离集合与允许规则。`podSelector` 单独出现时使用策略所属 Namespace；与 `namespaceSelector` 同时出现时，两个条件都要满足。多条策略的允许规则做并集，不用后一条覆盖前一条。
@@ -39,7 +41,9 @@ chain incoming {
 
 Pod 的 `pod_in` / `pod_out` 执行同节点检查，阻止接口上的 IPv6，并在 `pod_out` 校验 IPv4 源地址。Pod 表使用本地相关成员；宿主机表维护需要的跨节点成员。
 
-对象键和名称稳定，编译时区分结构与成员变化：标签更新通常只修改 named set 或 verdict map 元素；策略 Spec 修改才重新编译所属 Namespace 并更新受影响的规则。没有变化的链不重建。单个 netns 内一次 nftables 批处理原子提交，不承诺所有节点、netns 同时生效。
+对象键、名称和规则顺序稳定。同一轮编译共享语义相同的 Selector Set。Agent 比较期望状态与上一次成功应用的状态，增量下发变化的 Chain、Set 和 Verdict Map 元素；标签更新通常只修改成员。相同输入不会重复写入，未变化的链不重建。
+
+控制面采用全量计算，成本随 Pod 和 Selector 数量增加；事件过滤、合并及空闲快速返回减少无谓计算，数据面仍进行增量更新。不承诺未经验证的大规模集群性能。多个 Informer Cache 之间不提供事务一致性，依靠后续事件收敛；单个 netns 内一次 nftables 批处理原子提交，不承诺所有节点、netns 同时生效。
 
 Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重建被删除或篡改的自有表。普通策略收敛和 Endpoint 登记轮询不会等到审计周期。避免使用会清空整个 nftables ruleset 的外部防火墙命令。
 
@@ -47,7 +51,7 @@ Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重�
 
 默认目录 `/run/xnet/subnet.json.policy` 必须仅允许 Root 访问（`0700`）。文件是 `<namespace>_<pod-name>_<container-id-hash>.json` 与对应 `.ready`。标识取 ContainerID 的 SHA-256 前 32 个十六进制字符，Pod 名必要时截断，使文件名不超过 255 字节。非法名称直接报错；DEL 只按 ADD 时写入委托缓存的记录名处理。
 
-登记包含 Pod UID、IPv4、netns 路径、设备号与 inode、接口名和本次登记票据。CNI 原子发布登记，Agent 用同一票据返回 `ok` 或拒绝原因。相同 Pod 名的新 sandbox 具有独立记录；先注销本次 Endpoint 并删除确认文件，再委托回收 IP。netns 消失或被替换时，不再把它作为有效登记下发规则。
+登记包含 Pod UID、IPv4、netns 路径、设备号与 inode、接口名和本次登记票据。CNI 原子发布登记，Agent 校验当前登记后用同一票据返回 `ok` 或拒绝原因，并在写入后再次确认登记未被并发 DEL 撤下。相同 Pod 名的新 sandbox 具有独立记录；先注销本次 Endpoint 并删除确认文件，再委托回收 IP。netns 消失或被替换时，不再把它作为有效登记下发规则。
 
 ## 首包隔离
 

@@ -38,7 +38,7 @@ func (s nftState) policyChain(name string, dir direction, p *namespaceRules, for
 	s.rule(name, "counter drop")
 }
 
-func (s *policyIndex) hostRules(pool string) nftState {
+func (s *compiledPolicy) hostRules(pool string) nftState {
 	state := newNFTState()
 	for _, p := range s.programs {
 		for name, typ := range p.sets {
@@ -68,7 +68,7 @@ func (s *policyIndex) hostRules(pool string) nftState {
 	return state
 }
 
-func (s *policyIndex) podRules(pool string, ep endpoint.Endpoint, approved bool) nftState {
+func (s *compiledPolicy) podRules(pool string, ep endpoint.Endpoint, approved bool) nftState {
 	state := newNFTState()
 	var p *namespaceRules
 	if approved {

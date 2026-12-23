@@ -17,7 +17,7 @@ flowchart LR
     C --> D[ipvlan] --> IPAM[host-local]
     C --> E[Endpoint Registry]
     C --> B[Delegate Cache]
-    P --> R["ruleset.reconcile"]
+    P --> R["controller.reconcile"]
     E <--> R
     R --> NFT[节点和 Pod nftables]
 ```
@@ -120,16 +120,17 @@ DEL 不读当前 `subnet.json`，因此 Agent 不在线或配置已撤下时，�
 ## 策略协调与故障恢复
 
 ```mermaid
-flowchart LR
-    Flags["xnetd: -network-policy"] --> Options["agent.Options → PolicyDir"]
-    Options --> Pub["策略初次同步后发布 subnet.json"]
-    Pub --> CNI["CNI Register / Forget"]
-    CNI --> Records[".json / .ready"]
-    Records <--> Sync["ruleset.reconcile"]
-    API["Pod、Namespace、NetworkPolicy 事件"] --> Sync
-    Audit[定期审计] --> Sync
-    Sync --> Host[宿主机分派与检查]
-    Sync --> Pod[Pod 内同节点检查]
+flowchart TD
+    API[Pod、Namespace、NetworkPolicy Informer] --> Wake[有效事件过滤与合并]
+    Wake --> Sync[controller.reconcile]
+    CNI[CNI Register / Forget] --> Records[Endpoint 登记变化]
+    Records --> Sync
+    Audit[失败重试与定期审计] --> Sync
+    Sync --> Snapshot[校验 Endpoint 并读取 Lister 构建 Snapshot]
+    Snapshot --> Compile[全量编译 NetworkPolicy]
+    Compile --> NFT[生成 Host 和 Pod NFT State]
+    NFT --> Diff[计算 NFT Diff 并增量下发]
+    Diff --> Ready[Endpoint Ready]
 ```
 
 API 暂时不可用时，现有规则不会因 Watch 断线被撤掉；新事件在 API 恢复后同步。读取登记或写入规则失败会重试，不能在失败时假定新规则已经生效。增量更新、规则漂移及 IPv4 策略边界见 [NetworkPolicy 实现](network-policy.md)；具体通信路径见 [IPvLAN L3S 数据面](datapath.md)。

@@ -33,14 +33,36 @@ type namespaceRules struct {
 	sets     map[string]string // name -> nft type
 }
 
-func (p *namespaceRules) directions() [2]string {
-	if p == nil {
-		return [2]string{}
-	}
-	return p.isolated
+type policySets map[string]*policySet
+
+type compiledPolicy struct {
+	programs map[string]*namespaceRules
+	sets     policySets
+	verdicts [2]*elements
 }
 
-type policySets map[string]*policySet
+func compile(s *snapshot) *compiledPolicy {
+	result := &compiledPolicy{
+		programs: make(map[string]*namespaceRules, len(s.policies)),
+		sets:     make(policySets),
+	}
+	for namespace, policies := range s.policies {
+		slices.SortFunc(policies, func(a, b *networking.NetworkPolicy) int { return cmp.Compare(a.Name, b.Name) })
+		definitions := make(policySets)
+		program := definitions.compileNamespace(namespace, policies)
+		result.programs[namespace] = program
+		// Only referenced sets survive an invalid policy; shared sets are populated once.
+		for name := range program.sets {
+			if result.sets[name] == nil {
+				set := definitions[name]
+				set.buildMembers(s.pods, s.namespaces)
+				result.sets[name] = set
+			}
+		}
+	}
+	result.buildVerdicts(s)
+	return result
+}
 
 func objectName(prefix, key string) string {
 	hash := sha256.Sum256([]byte(key))
@@ -75,51 +97,6 @@ func (s policySets) useSet(p *namespaceRules, prefix string, match podMatch, pro
 	}
 	p.sets[name] = kind
 	return name
-}
-
-func (s *policyIndex) replacePolicies(namespace string, policies []*networking.NetworkPolicy) {
-	old := s.programs[namespace]
-	var used map[string]string
-	if len(policies) == 0 {
-		delete(s.programs, namespace)
-	} else {
-		slices.SortFunc(policies, func(a, b *networking.NetworkPolicy) int { return cmp.Compare(a.Name, b.Name) })
-		definitions := make(policySets)
-		program := definitions.compileNamespace(namespace, policies)
-		used = program.sets
-		for name := range used {
-			// Unlike selector set names, isolation set names don't encode their selector union.
-			isolation := slices.Contains(program.isolated[:], name)
-			set := s.sets[name]
-			if isolation || set == nil {
-				fresh := definitions[name]
-				if set != nil {
-					fresh.users = set.users
-				}
-				candidates := s.pods
-				if isolation {
-					candidates = s.byNamespace[namespace]
-				}
-				fresh.seed(candidates, s.namespaces)
-				s.sets[name], set = fresh, fresh
-			}
-			if old == nil || old.sets[name] == "" {
-				set.users++
-			}
-		}
-		s.programs[namespace] = program
-	}
-	if old != nil {
-		for name := range old.sets {
-			if used[name] == "" {
-				if set := s.sets[name]; set.users == 1 {
-					delete(s.sets, name)
-				} else {
-					set.users--
-				}
-			}
-		}
-	}
 }
 
 func (s policySets) compileNamespace(namespace string, policies []*networking.NetworkPolicy) *namespaceRules {
@@ -215,9 +192,8 @@ func selectPeer(peer networking.NetworkPolicyPeer, namespace, address string) pe
 	}
 	nsText := nsSelector.String()
 	return peerMatch{podMatch: podMatch{
-		key:                 fmt.Sprintf("selectors:%q/%q", nsText, podText),
-		hint:                "ns_" + cmp.Or(nsText, "all") + "_pods_" + cmp.Or(podText, "all"),
-		usesNamespaceLabels: true,
+		key:  fmt.Sprintf("selectors:%q/%q", nsText, podText),
+		hint: "ns_" + cmp.Or(nsText, "all") + "_pods_" + cmp.Or(podText, "all"),
 		matches: func(p podIP, ns map[string]labels.Set) bool {
 			nsLabels, found := ns[p.pod.Namespace]
 			return found && nsSelector.Matches(nsLabels) && podSelector.Matches(labels.Set(p.pod.Labels))

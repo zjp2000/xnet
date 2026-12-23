@@ -14,76 +14,29 @@ import (
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	networkinginformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	networkinglisters "k8s.io/client-go/listers/networking/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-type eventKind int
-
-const (
-	podEvent eventKind = iota
-	namespaceEvent
-	policyEvent
-)
-
-type eventKey struct {
-	kind eventKind
-	key  string
-}
-
-type pendingChanges struct {
-	wake    chan struct{}
-	mu      sync.Mutex
-	changes map[eventKey]any // immutable informer objects; nil marks a deletion
-}
-
-func (p *pendingChanges) record(key eventKey, obj any) {
-	p.mu.Lock()
-	if p.changes == nil {
-		p.changes = make(map[eventKey]any)
-	}
-	p.changes[key] = obj
-	p.mu.Unlock()
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (p *pendingChanges) empty() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.changes) == 0
-}
-
-func (p *pendingChanges) take() map[eventKey]any {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	changes := p.changes
-	p.changes = nil
-	return changes
-}
-
-func watchChanges[T any](informer cache.SharedIndexInformer, pending *pendingChanges, kind eventKind, changed func(*T, *T) bool) (cache.ResourceEventHandlerRegistration, error) {
-	add := func(obj any) {
-		if key, err := cache.MetaNamespaceKeyFunc(obj); err == nil {
-			pending.record(eventKey{kind, key}, obj)
+func watchChanges[T any](informer cache.SharedIndexInformer, wake chan<- struct{}, changed func(*T, *T) bool) (cache.ResourceEventHandlerRegistration, error) {
+	trigger := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
 		}
 	}
 	return informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: add,
+		AddFunc: func(_ any) { trigger() },
 		UpdateFunc: func(old, next any) {
 			if changed(old.(*T), next.(*T)) {
-				add(next)
+				trigger()
 			}
 		},
-		DeleteFunc: func(obj any) {
-			if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
-				pending.record(eventKey{kind, key}, nil)
-			}
-		},
+		DeleteFunc: func(_ any) { trigger() },
 	})
 }
 
@@ -93,18 +46,18 @@ func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <
 	pods := coreinformers.NewPodInformer(kube, "", 0, nil)
 	namespaces := coreinformers.NewNamespaceInformer(kube, 0, nil)
 	policies := networkinginformers.NewNetworkPolicyInformer(kube, "", 0, nil)
-	pending := &pendingChanges{wake: make(chan struct{}, 1)}
-	podHandler, err := watchChanges(pods, pending, podEvent, podPolicyChanged)
+	wake := make(chan struct{}, 1)
+	podHandler, err := watchChanges(pods, wake, podPolicyChanged)
 	if err != nil {
 		return err
 	}
-	nsHandler, err := watchChanges(namespaces, pending, namespaceEvent, func(old, next *core.Namespace) bool {
+	nsHandler, err := watchChanges(namespaces, wake, func(old, next *core.Namespace) bool {
 		return !maps.Equal(old.Labels, next.Labels)
 	})
 	if err != nil {
 		return err
 	}
-	policyHandler, err := watchChanges(policies, pending, policyEvent, func(old, next *networking.NetworkPolicy) bool {
+	policyHandler, err := watchChanges(policies, wake, func(old, next *networking.NetworkPolicy) bool {
 		return !reflect.DeepEqual(old.Spec, next.Spec)
 	})
 	if err != nil {
@@ -138,9 +91,17 @@ func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <
 	case conf = <-activate:
 	}
 	startup, stopStartup := context.WithTimeout(ctx, 30*time.Second)
-	rules, err := newRuleset(node, conf)
+	c, err := newController(node, conf)
 	if err == nil {
-		err = rules.reconcile(startup, pending)
+		c.podLister = corelisters.NewPodLister(pods.GetIndexer())
+		c.namespaceLister = corelisters.NewNamespaceLister(namespaces.GetIndexer())
+		c.policyLister = networkinglisters.NewNetworkPolicyLister(policies.GetIndexer())
+		// Initial notifications are covered by the first snapshot.
+		select {
+		case <-wake:
+		default:
+		}
+		err = c.reconcile(startup, true)
 	}
 	if err == nil {
 		err = startup.Err()
@@ -158,13 +119,15 @@ func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		changed := false
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-pending.wake:
+		case <-wake:
+			changed = true
 		case <-ticker.C:
 		}
-		if err := rules.reconcile(ctx, pending); err != nil && ctx.Err() == nil {
+		if err := c.reconcile(ctx, changed); err != nil && ctx.Err() == nil {
 			klog.FromContext(ctx).Error(err, "Sync NetworkPolicy")
 		}
 	}

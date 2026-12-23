@@ -86,7 +86,7 @@ flowchart LR
 | `agent` | Standalone 启停、父接口发现、地址和 NAT、外部网络资源保护 |
 | `datapath` | IPvLAN L3S、Node 路由收敛、真实 TCP 出站 SNAT、SIGKILL 恢复、CNI/IPAM 生命周期与回滚 |
 | `hooks` | Netfilter 挂点与绕过路径、TCP DNAT、Hairpin SNAT、nftables 命中计数 |
-| `policy` | 策略默认开启与基础执行、nftables 增量更新和漂移修复、CNI ADD 后首条受控流量、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
+| `policy` | 策略默认开启与基础执行、nftables 增量更新和漂移修复、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
 
 API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
 
