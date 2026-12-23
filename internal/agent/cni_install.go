@@ -20,17 +20,14 @@ const requiredCNIVersion = "1.0.0"
 
 var requiredCNIPlugins = [...]string{"ipvlan", "host-local"}
 
-type cniPaths struct {
+type CNIInstaller struct {
 	xnetSource, pluginDir, binDir, configSrc, configDst string
+	xnetInstalled, configInstalled                      bool
 }
 
-func (p cniPaths) xnetTarget() string { return filepath.Join(p.binDir, "xnet") }
+func (p CNIInstaller) xnetTarget() string { return filepath.Join(p.binDir, "xnet") }
 
-func (n *NodeNetwork) prepareCNI(ctx context.Context) error {
-	if n.cni == nil {
-		return nil
-	}
-	p := *n.cni
+func (p *CNIInstaller) Prepare(ctx context.Context) error {
 	for _, name := range requiredCNIPlugins {
 		if err := ensureCNIPlugin(ctx, filepath.Join(p.pluginDir, name), filepath.Join(p.binDir, name)); err != nil {
 			return fmt.Errorf("ensure CNI plugin %s: %w", name, err)
@@ -42,22 +39,39 @@ func (n *NodeNetwork) prepareCNI(ctx context.Context) error {
 	if err := copyFileAtomic(p.xnetSource, p.xnetTarget(), 0755); err != nil {
 		return fmt.Errorf("install XNet CNI binary at %s: %w", p.xnetTarget(), err)
 	}
-	n.xnetInstalled = true
+	p.xnetInstalled = true
 	klog.InfoS("Installed XNet CNI binary", "path", p.xnetTarget())
 	return nil
 }
 
-func (n *NodeNetwork) publishCNIConfig() error {
+func (n *NodeNetwork) prepareCNI(ctx context.Context) error {
 	if n.cni == nil {
 		return nil
 	}
-	p := n.cni
+	return n.cni.Prepare(ctx)
+}
+
+func (p *CNIInstaller) Publish() error {
 	if err := copyFileAtomic(p.configSrc, p.configDst, 0644); err != nil {
 		return fmt.Errorf("publish CNI configuration at %s: %w", p.configDst, err)
 	}
-	n.configInstalled = true
+	p.configInstalled = true
 	klog.InfoS("Published CNI configuration", "path", p.configDst)
 	return nil
+}
+
+func (p *CNIInstaller) CleanupConfig() error {
+	if !p.configInstalled {
+		return nil
+	}
+	return removePublishedFile(p.configDst, &p.configInstalled)
+}
+
+func (p *CNIInstaller) CleanupBinary() error {
+	if !p.xnetInstalled {
+		return nil
+	}
+	return removePublishedFile(p.xnetTarget(), &p.xnetInstalled)
 }
 
 func ensureCNIPlugin(ctx context.Context, src, dst string) error {

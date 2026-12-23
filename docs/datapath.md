@@ -31,7 +31,7 @@ flowchart LR
 
 Pod `eth0` 的地址掩码是 **NodeCIDR** 的掩码。委托创建接口后，XNet 配置 `default dev eth0 scope link`，没有 `via`。IPvLAN 在子接口发送后由内核分发或在宿主机路由表选路，Pod 不需要为虚拟网关维护静态邻居；underlay 仍会正常解析对端节点的 MAC。
 
-节点的 IPv4 `main` 表中，XNet 为每个有效远端 NodeCIDR 安装一条经父接口到对端 InternalIP 的路由。路由协议号 `200` 用于标记所有权，不是 fwmark。非本项目路由不会被替换；冲突、重叠网段或不可达下一跳应先修复。节点 A 示例：
+节点启动时从一次 Node Lister 快照完整构造期望路由；远端增删、CIDR 或所选 IPv4 InternalIP 变化只触发新快照，不保存逐事件的旧/新 Peer。main 表 protocol 200 的 XNet 路由按差异更新，相同项不写入，丢失或漂移项在 30 秒校准或失败后约 5 秒重试时修复。无变化轮次只读取和规划，不写路由。运行期远端非法网段或外部冲突会暂时阻止整批更新，保留规划成功前的现有状态并在重试时重新读取内核；部分 Netlink 写入失败则不保证完整保留旧集合，下轮根据实际内核状态重新收敛。
 
 ```text
 172.24.0.0/24 dev xnet proto kernel scope link src 172.24.0.1

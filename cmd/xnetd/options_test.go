@@ -16,7 +16,7 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.Config.MasterInterface != "eth0" || opts.SubnetFile != "/tmp/custom.json" {
+	if opts.MasterInterface != "eth0" || opts.SubnetFile != "/tmp/custom.json" {
 		t.Fatalf("explicit flags not parsed: %+v", opts)
 	}
 
@@ -24,7 +24,7 @@ func TestParseOptionsKeepsFlagsLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if defaults.SubnetFile != subnet.DefaultFile || defaults.Config.MasterInterface != "" || !defaults.NetworkPolicy {
+	if defaults.SubnetFile != subnet.DefaultFile || defaults.MasterInterface != "" || !defaults.NetworkPolicy {
 		t.Fatalf("unexpected defaults: %+v", defaults)
 	}
 }
@@ -90,7 +90,7 @@ func TestPolicyDefaultsByMode(t *testing.T) {
 					return
 				}
 				want := mode == "kubernetes" && policy != "false"
-				if err != nil || opts.NetworkPolicy != want || (opts.Config.PolicyDir != "") != want {
+				if err != nil || opts.NetworkPolicy != want || (opts.Config().PolicyDir != "") != want {
 					t.Fatalf("unexpected policy configuration: %+v, %v", opts, err)
 				}
 			})

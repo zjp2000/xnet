@@ -19,7 +19,7 @@ XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Hel
 
 ## 监听、身份与编译
 
-`policy.Run` 使用 client-go Informer 监听全集群的 Pod、Namespace 和 NetworkPolicy，过滤无关更新，通过容量为 1 的 channel 合并事件。先等待三个事件处理器同步及本机数据面初始化，再执行首次协调；规则应用成功后才通知 Agent Ready。
+策略启用时，Node 网络初始化和首次路由协调成功后启动 `policy.Run`；Node 协调器不等策略缓存，可以继续校验本地状态并协调远端路由。Agent 只有在三个策略 Informer 同步、首次规则应用全部成功且收到一次性 ready 后，才再读最新 Node 快照、复核路由并发布 subnet 与 conflist。关闭策略时不启动策略协程，首轮路由和本地状态复核通过后即可发布。
 
 控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮打开并校验 Endpoint netns，然后从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），构建只读 Snapshot。Compiler 只编译生效的策略片段、复用策略组并建立本地 PodBinding；Selector 解析不依赖 nftables 地址方向，Membership 注册共享 Set 并分别计算宿主机与本机成员。最后由 Renderer 生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
 

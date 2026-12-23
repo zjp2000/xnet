@@ -16,7 +16,6 @@ import (
 	clientfeaturestesting "k8s.io/client-go/features/testing"
 
 	"github.com/zjp2000/xnet/internal/agent"
-	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
@@ -37,13 +36,12 @@ func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 			// Linux cannot have an interface with this name, so the test cannot mutate it.
 			opts := agent.Options{
 				Kubeconfig: filepath.Join(t.TempDir(), "no-kubeconfig"),
-				Config:     subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service},
-				SubnetFile: path, RequestedNodeCIDR: "172.24.7.0/24",
+				PodCIDR:    tt.pod, ServiceCIDR: tt.service, NodeCIDR: "172.24.7.0/24", SubnetFile: path,
 			}
-			opts.Config.MasterInterface = strings.Repeat("x", 256)
+			opts.MasterInterface = strings.Repeat("x", 256)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			if err := agent.Run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("run error = %v, want %q", err, tt.wantErr)
 			}
 			data, err := os.ReadFile(path)
@@ -133,8 +131,8 @@ current-context: test
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			opts := agent.Options{Kubeconfig: config, SubnetFile: filepath.Join(dir, "subnet.json")}
-			opts.Config.MasterInterface = "eth0"
-			err := run(ctx, opts)
+			opts.MasterInterface = "eth0"
+			err := agent.Run(ctx, opts)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("run error = %v, want %q", err, tc.want)
 			}

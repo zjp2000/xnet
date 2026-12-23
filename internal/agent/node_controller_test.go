@@ -3,17 +3,15 @@ package agent
 import (
 	"context"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/subnet"
@@ -23,211 +21,248 @@ func testNode(name, cidr string) *core.Node {
 	return &core.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: core.NodeSpec{PodCIDR: cidr}}
 }
 
+func TestNodeEventsWakeWithoutBlockingAndFilterNoise(t *testing.T) {
+	wake := make(chan struct{}, 1)
+	h := nodeEventHandler("local", wake)
+	for range 1000 {
+		h.AddFunc(testNode("remote", "172.24.1.0/24"))
+	}
+	if len(wake) != 1 {
+		t.Fatalf("coalesced Add notifications = %d", len(wake))
+	}
+	<-wake
+	h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "remote"})
+	if len(wake) != 1 {
+		t.Fatal("key-only deletion tombstone did not wake reconciler")
+	}
+	<-wake
+	old := testNode("remote", "172.24.1.0/24")
+	old.UID = "same"
+	old.Status.Addresses = []core.NodeAddress{{Type: core.NodeExternalIP, Address: "203.0.113.1"}, {Type: core.NodeInternalIP, Address: "2001:db8::1"}, {Type: core.NodeInternalIP, Address: "192.0.2.1"}}
+	next := old.DeepCopy()
+	next.ResourceVersion = "new"
+	next.Labels = map[string]string{"unrelated": "value"}
+	next.Status.Addresses[0].Address = "203.0.113.2"
+	next.Status.Addresses[1].Address = "2001:db8::2"
+	h.UpdateFunc(old, next)
+	if len(wake) != 0 {
+		t.Fatal("irrelevant update woke reconciler")
+	}
+	next.Status.Addresses[2].Address = "192.0.2.2"
+	h.UpdateFunc(old, next)
+	if len(wake) != 1 {
+		t.Fatal("selected IPv4 InternalIP update did not wake reconciler")
+	}
+	<-wake
+	next.UID = "replacement"
+	h.UpdateFunc(old, next)
+	if len(wake) != 1 {
+		t.Fatal("same-name recreation did not wake reconciler")
+	}
+}
+
 func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	local := testNode("local", "172.24.0.0/24")
 	remote := testNode("remote", "172.24.1.0/24")
-	remote.Status.Addresses = []core.NodeAddress{
-		{Type: core.NodeExternalIP, Address: "203.0.113.1"},
-		{Type: core.NodeInternalIP, Address: "2001:db8::1"},
-		{Type: core.NodeInternalIP, Address: "192.0.2.102"},
-	}
+	remote.Status.Addresses = []core.NodeAddress{{Type: core.NodeExternalIP, Address: "203.0.113.1"}, {Type: core.NodeInternalIP, Address: "2001:db8::1"}, {Type: core.NodeInternalIP, Address: "192.0.2.102"}}
 	kube := fake.NewSimpleClientset(local, remote, testNode("pending", ""), testNode("no-address", "172.24.2.0/24"))
-	nodesAPI := kube.CoreV1().Nodes()
-	watching := make(chan struct{})
-	kube.PrependWatchReactor("nodes", func(action k8stesting.Action) (bool, watch.Interface, error) {
-		w, err := kube.Tracker().Watch(core.SchemeGroupVersion.WithResource("nodes"), "")
-		close(watching)
-		return true, w, err
-	})
-
-	dir := t.TempDir()
-	paths := testCNIPaths(t)
-	dst := paths.configDst
-	n := &NodeNetwork{
-		conf:       subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", MasterInterface: "eth0"},
-		subnetFile: filepath.Join(dir, "subnet.json"),
-		cni:        paths,
-	}
+	n := &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/21", NodeCIDR: local.Spec.PodCIDR}}
 	c := NewNodeController(local.Name, n)
-	c.initialize = func(cidr string) error {
-		n.conf.NodeCIDR, n.configured = cidr, true
+	calls := make(chan []datapath.HostGWPeer, 16)
+	c.syncRoutes = func(_ subnet.Config, peers []datapath.HostGWPeer) error {
+		calls <- append([]datapath.HostGWPeer(nil), peers...)
 		return nil
 	}
-	initial := make(chan []datapath.HostGWPeer, 1)
-	c.syncHostGWRoutes = func(_ subnet.Config, peers []datapath.HostGWPeer) error {
+	if err := c.Start(ctx, kube); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); <-c.done }()
+	if err := c.SyncRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-calls; len(got) != 1 || got[0].CIDR != remote.Spec.PodCIDR || !got[0].IP.Equal(net.ParseIP("192.0.2.102")) {
+		t.Fatalf("initial peer snapshot = %v", got)
+	}
+	for {
 		select {
-		case initial <- peers:
-		case <-ctx.Done():
+		case <-c.wake:
+		default:
+			goto drained
 		}
-		return nil
 	}
-	type delta struct{ old, next datapath.HostGWPeer }
-	deltas := make(chan delta)
-	c.updateHostGWRoute = func(_ subnet.Config, old, next datapath.HostGWPeer) error {
-		select {
-		case deltas <- delta{old, next}:
-		case <-ctx.Done():
-		}
-		return nil
-	}
-	startedPolicy := make(chan struct{})
-	done := make(chan struct{})
-	var runErr error
-	go func() {
-		defer close(done)
-		runErr = c.Run(ctx, kube, func(subnet.Config) { close(startedPolicy) })
-	}()
-	defer func() { cancel(); <-done }()
-
-	wait := func(ch <-chan struct{}) {
+drained:
+	api := kube.CoreV1().Nodes()
+	waitCache := func(check func() bool) {
 		t.Helper()
-		select {
-		case <-ch:
-		case <-done:
-			t.Fatalf("informer stopped: %v", runErr)
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for informer")
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if check() {
+				return
+			}
+			select {
+			case <-deadline.C:
+				t.Fatal("Node informer did not apply update")
+			case <-ticker.C:
+			}
 		}
 	}
-	wait(watching)
-	wait(startedPolicy)
-	// Initialization has the binary and both dependencies even though policy is not ready yet.
-	for _, path := range []string{paths.xnetTarget(), filepath.Join(paths.binDir, "ipvlan"), filepath.Join(paths.binDir, "host-local")} {
-		if _, err := os.Stat(path); err != nil {
+	create := testNode("new", "172.24.3.0/24")
+	create.Status.Addresses = remote.Status.Addresses
+	if _, err := api.Create(ctx, create, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.wake:
+	case <-ctx.Done():
+		t.Fatal("Add did not wake reconciler")
+	}
+	if err := c.SyncRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-calls; len(got) != 2 {
+		t.Fatalf("Add snapshot = %v", got)
+	}
+	// A burst may trigger several rounds, but every round reads the latest cache state.
+	for i := 4; i < 8; i++ {
+		create = create.DeepCopy()
+		create.Spec.PodCIDR = net.IPv4(172, 24, byte(i), 0).String() + "/24"
+		if _, err := api.Update(ctx, create, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	peer := hostGWPeer(remote)
-	select {
-	case got := <-initial:
-		if len(got) != 1 || got[0].CIDR != remote.Spec.PodCIDR || !got[0].IP.Equal(net.ParseIP("192.0.2.102")) {
-			t.Fatalf("initial peers = %v", got)
-		}
-	default:
-		t.Fatal("policy started before the initial route sync")
+	waitCache(func() bool {
+		node, err := c.lister.Get("new")
+		return err == nil && node.Spec.PodCIDR == create.Spec.PodCIDR
+	})
+	if err := c.SyncRoutes(); err != nil {
+		t.Fatal(err)
 	}
-	for _, path := range []string{n.subnetFile, dst} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("before policy ready: %s: expected no file, got %v", path, err)
-		}
+	got := <-calls
+	if len(got) != 2 {
+		t.Fatalf("burst snapshot count=%d peers=%v", len(got), got)
 	}
-
-	checkDelta := func(old, next datapath.HostGWPeer) {
-		t.Helper()
-		select {
-		case got := <-deltas:
-			if got.old.CIDR != old.CIDR || !got.old.IP.Equal(old.IP) || got.next.CIDR != next.CIDR || !got.next.IP.Equal(next.IP) {
-				t.Fatalf("delta = %+v, want old=%+v next=%+v", got, old, next)
-			}
-		case <-done:
-			t.Fatalf("informer stopped: %v", runErr)
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for route change")
+	var latest datapath.HostGWPeer
+	for _, peer := range got {
+		if peer.CIDR == create.Spec.PodCIDR {
+			latest = peer
 		}
 	}
-	add := testNode("new", "172.24.3.0/24")
-	add.Status.Addresses = remote.Status.Addresses
-	empty := datapath.HostGWPeer{}
-	if _, err := nodesAPI.Create(ctx, add, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(empty, hostGWPeer(add))
-
-	// Status/metadata that do not change the selected route must not touch the datapath.
-	next := remote.DeepCopy()
-	next.Labels = map[string]string{"example.com/tag": "yes"}
-	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	next.Status.Addresses[2].Address = "192.0.2.103"
-	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(peer, hostGWPeer(next))
-	peer = hostGWPeer(next)
-	next.Spec.PodCIDR = "172.24.4.0/24"
-	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(peer, hostGWPeer(next))
-	peer = hostGWPeer(next)
-	next.Status.Addresses = next.Status.Addresses[:2]
-	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(peer, empty)
-	if err := nodesAPI.Delete(ctx, add.Name, metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(hostGWPeer(add), empty)
-
-	c.MarkPolicyReady()
-	for _, path := range []string{n.subnetFile, dst} {
-		for {
-			if _, err := os.Stat(path); err == nil {
-				break
-			} else if !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			select {
-			case <-done:
-				t.Fatalf("informer stopped: %v", runErr)
-			case <-ctx.Done():
-				t.Fatalf("after policy ready: %s was not published", path)
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-	}
-	select {
-	case got := <-initial:
-		t.Fatalf("unexpected full route sync: %v", got)
-	default:
-	}
-
-	overlap := testNode("overlap", "172.24.5.0/24")
-	overlap.Status.Addresses = remote.Status.Addresses
-	next.Status.Addresses = remote.Status.Addresses
-	next.Spec.PodCIDR = "172.24.4.0/23"
-	if _, err := nodesAPI.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	checkDelta(empty, hostGWPeer(next))
-	if _, err := nodesAPI.Create(ctx, overlap, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-deltas:
-		t.Fatalf("attempted to apply an overlapping route: %+v", got)
-	case <-done:
-		if runErr == nil || !strings.Contains(runErr.Error(), "overlapping node CIDRs") {
-			t.Fatalf("run error = %v, want overlapping node CIDRs", runErr)
-		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for informer to reject an overlapping peer")
+	if latest.CIDR == "" {
+		t.Fatalf("snapshot omitted latest Node CIDR %s: %v", create.Spec.PodCIDR, got)
 	}
 }
 
 func TestNodeControllerStopsOnInvalidLocalState(t *testing.T) {
-	for _, tc := range []struct{ name, cidr, want string }{
-		{"lost CIDR", "", "lost its PodCIDR"},
-		{"changed CIDR", "172.24.1.0/24", "local node PodCIDR changed"},
-		{"deleted", "", `node "local" not found or deleted`},
+	for _, tc := range []struct {
+		name string
+		node *core.Node
+		want string
+	}{
+		{"deleted", nil, `node "local" not found`},
+		{"lost CIDR", testNode("local", ""), "local node lost its PodCIDR"},
+		{"changed CIDR", testNode("local", "172.24.1.0/24"), "local node PodCIDR changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			kube := fake.NewSimpleClientset()
-			if tc.name != "deleted" {
-				if _, err := kube.CoreV1().Nodes().Create(ctx, testNode("local", tc.cidr), metav1.CreateOptions{}); err != nil {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if tc.node != nil {
+				if err := indexer.Add(tc.node); err != nil {
 					t.Fatal(err)
 				}
 			}
-			c := NewNodeController("local", &NodeNetwork{configured: true, conf: subnet.Config{NodeCIDR: "172.24.0.0/24"}})
-			if err := c.Run(ctx, kube, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("run error = %v, want %q", err, tc.want)
+			c := &NodeController{
+				local: "local", network: &NodeNetwork{configured: true, conf: subnet.Config{NodeCIDR: "172.24.0.0/24"}},
+				lister: corelisters.NewNodeLister(indexer),
+				syncRoutes: func(subnet.Config, []datapath.HostGWPeer) error {
+					t.Fatal("route sync after invalid local state")
+					return nil
+				},
+			}
+			ready := make(chan struct{})
+			close(ready)
+			err := runLoopWithIntervals(t.Context(), c, c.network, ready, nil, time.Hour, time.Hour)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("controller run = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestNodeControllerReportsInvalidRemoteCIDRWithoutAddress(t *testing.T) {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, node := range []*core.Node{testNode("local", "172.24.0.0/24"), testNode("remote", "bad")} {
+		if err := indexer.Add(node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &NodeController{local: "local", network: &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/16", NodeCIDR: "172.24.0.0/24"}}, lister: corelisters.NewNodeLister(indexer), syncRoutes: func(subnet.Config, []datapath.HostGWPeer) error {
+		t.Fatal("invalid remote reached datapath")
+		return nil
+	}}
+	if err := c.SyncRoutes(); err == nil || !strings.Contains(err.Error(), "remote nodeCIDR") {
+		t.Fatalf("invalid remote CIDR error = %v", err)
+	}
+}
+
+func TestNodeControllerWaitsForCIDRAndRejectsInvalidLocalState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	local := testNode("local", "")
+	kube := fake.NewSimpleClientset(local)
+	n := &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/21"}}
+	c := NewNodeController("local", n)
+	initialized := make(chan string, 1)
+	c.initialize = func(cidr string) error { initialized <- cidr; n.conf.NodeCIDR, n.configured = cidr, true; return nil }
+	if err := c.Start(ctx, kube); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); <-c.done }()
+	done := make(chan error, 1)
+	go func() { done <- c.Initialize(ctx) }()
+	select {
+	case cidr := <-initialized:
+		t.Fatalf("initialized empty CIDR %q", cidr)
+	default:
+	}
+	if _, err := kube.CoreV1().Nodes().Update(ctx, testNode("local", "172.24.0.0/24"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case cidr := <-initialized:
+		if cidr != "172.24.0.0/24" {
+			t.Fatalf("initialized %q", cidr)
+		}
+	case <-ctx.Done():
+		t.Fatal("CIDR update was not observed")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("initialize did not return")
+	}
+	changed := testNode("local", "172.24.1.0/24")
+	if _, err := kube.CoreV1().Nodes().Update(ctx, changed, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		if err := c.checkLocal(); err != nil {
+			if got := err.Error(); !strings.Contains(got, "local node PodCIDR changed") {
+				t.Fatalf("local-state error = %v", err)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("invalid local CIDR was not detected")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

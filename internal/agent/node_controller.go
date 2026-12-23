@@ -4,216 +4,173 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
-	"net/netip"
-	"slices"
-	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// NodeController watches all Nodes and maintains peer routes.
+// NodeController owns the Node informer and the latest cache-derived route snapshot.
 type NodeController struct {
-	local             string
-	network           *NodeNetwork
-	policyReady       chan struct{}
-	initialize        func(string) error
-	syncHostGWRoutes  func(subnet.Config, []datapath.HostGWPeer) error
-	updateHostGWRoute func(subnet.Config, datapath.HostGWPeer, datapath.HostGWPeer) error
+	local      string
+	network    *NodeNetwork
+	wake       chan struct{}
+	lister     corelisters.NodeLister
+	syncRoutes func(subnet.Config, []datapath.HostGWPeer) error
+	initialize func(string) error
+	done       chan struct{}
 }
 
 func NewNodeController(nodeName string, network *NodeNetwork) *NodeController {
-	return &NodeController{
-		local: nodeName, network: network, policyReady: make(chan struct{}),
-		initialize: network.initialize, syncHostGWRoutes: datapath.SyncHostGWRoutes,
-		updateHostGWRoute: datapath.UpdateHostGWRoute,
-	}
+	return &NodeController{local: nodeName, network: network, wake: make(chan struct{}, 1), syncRoutes: datapath.SyncHostGWRoutes, initialize: network.initialize}
 }
 
-// MarkPolicyReady is called once after the initial policy sync.
-func (c *NodeController) MarkPolicyReady() { close(c.policyReady) }
-
-type nodeChange struct {
-	name string
-	node *core.Node // nil for a delete
-}
-
-// Run processes changes serially, and stops the informer before returning for host cleanup.
-func (c *NodeController) Run(ctx context.Context, kube kubernetes.Interface, startPolicy func(subnet.Config)) error {
-	if ctx.Err() != nil {
-		return nil
-	}
-	n := c.network
-	var policyReady <-chan struct{}
-	if startPolicy != nil {
-		policyReady = c.policyReady
-	}
-	if startPolicy != nil || n.cni != nil {
-		// Do not serve old CNI configuration while preparing plugins or policy.
-		if err := removeFile(n.subnetFile); err != nil {
-			return err
-		}
-	}
-	if err := n.prepareCNI(ctx); err != nil {
-		if errors.Is(err, ctx.Err()) {
-			return nil
-		}
-		return err
-	}
-	informer := coreinformers.NewNodeInformer(kube, 0, nil)
-	ctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
-	changes := make(chan nodeChange)
-	send := func(name string, node *core.Node) {
+func nodeEventHandler(local string, wake chan<- struct{}) cache.ResourceEventHandlerFuncs {
+	trigger := func() {
 		select {
-		case changes <- nodeChange{name, node}:
-		case <-ctx.Done():
+		case wake <- struct{}{}:
+		default:
 		}
 	}
-	handler, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			node := obj.(*core.Node)
-			send(node.Name, node)
-		},
+	selectedIP := func(node *core.Node) net.IP { return hostGWPeer(node).IP }
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { trigger() },
+		DeleteFunc: func(any) { trigger() },
 		UpdateFunc: func(oldObj, newObj any) {
-			old, node := oldObj.(*core.Node), newObj.(*core.Node)
-			if old.UID != node.UID || old.Spec.PodCIDR != node.Spec.PodCIDR ||
-				(node.Name != c.local && !slices.Equal(old.Status.Addresses, node.Status.Addresses)) {
-				send(node.Name, node)
+			old, next := oldObj.(*core.Node), newObj.(*core.Node)
+			if old.UID != next.UID || old.Spec.PodCIDR != next.Spec.PodCIDR || (next.Name != local && !selectedIP(old).Equal(selectedIP(next))) {
+				trigger()
 			}
 		},
-		DeleteFunc: func(obj any) {
-			// A relist can report a deletion as a tombstone containing only the key.
-			if name, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
-				send(name, nil)
-			}
-		},
-	})
+	}
+}
+
+// Start registers the one Node handler before starting its informer and waits only for its cache.
+func (c *NodeController) Start(ctx context.Context, kube kubernetes.Interface) error {
+	informer := coreinformers.NewNodeInformer(kube, 0, nil)
+	handler, err := informer.AddEventHandler(nodeEventHandler(c.local, c.wake))
 	if err != nil {
 		return err
 	}
-	wg.Go(func() { informer.RunWithContext(ctx) })
-	syncCtx, stopSync := context.WithTimeout(ctx, 2*time.Minute)
-	defer stopSync()
-	synced := make(chan bool, 1)
-	wg.Go(func() { synced <- cache.WaitForCacheSync(syncCtx.Done(), handler.HasSynced) })
+	c.done = make(chan struct{})
+	go func() { defer close(c.done); informer.RunWithContext(ctx) }()
+	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), handler.HasSynced) {
+		if ctx.Err() != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return ctx.Err()
+		}
+		return fmt.Errorf("sync Node informer: %w", syncCtx.Err())
+	}
+	c.lister = corelisters.NewNodeLister(informer.GetIndexer())
+	return nil
+}
 
-	// Consume the initial events while waiting for the handler (not just the store) to sync.
-	peers := make(map[string]datapath.HostGWPeer)
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return nil
-		case ok := <-synced:
-			if !ok {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("sync Node informer: %w", syncCtx.Err())
-			}
-			synced = nil
-			stopSync()
-		case <-policyReady:
-			policyReady = nil
-		case change := <-changes:
-			if change.name != c.local {
-				if ctx.Err() == nil {
-					if err := c.syncPeer(peers, change); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-		}
-		if synced == nil && ctx.Err() == nil {
-			// Check the current local state before publishing, even if a delete is queued.
-			obj, exists, err := informer.GetStore().GetByKey(c.local)
-			if err != nil {
-				return err
-			}
-			var local *core.Node
-			if exists {
-				local = obj.(*core.Node)
-			}
-			if err := c.syncLocal(ctx, local, peers, startPolicy, policyReady == nil); err != nil {
-				return err
-			}
-		}
+func (c *NodeController) localNode() (*core.Node, error) {
+	if c.lister == nil {
+		return nil, errors.New("Node informer cache is not synchronized")
+	}
+	node, err := c.lister.Get(c.local)
+	if err != nil {
+		return nil, fmt.Errorf("node %q not found: %w", c.local, err)
+	}
+	return node, nil
+}
+
+func (c *NodeController) checkLocal() error {
+	node, err := c.localNode()
+	if err != nil {
+		return err
+	}
+	if !c.network.configured {
+		return nil
+	}
+	if node.Spec.PodCIDR == "" {
+		return errors.New("local node lost its PodCIDR")
+	}
+	if node.Spec.PodCIDR != c.network.conf.NodeCIDR {
+		return fmt.Errorf("local node PodCIDR changed from %q to %q; drain the node before changing its PodCIDR", c.network.conf.NodeCIDR, node.Spec.PodCIDR)
 	}
 	return nil
 }
 
-func (c *NodeController) syncLocal(ctx context.Context, local *core.Node, peers map[string]datapath.HostGWPeer, startPolicy func(subnet.Config), policyReady bool) error {
-	n := c.network
-	if local == nil {
-		return fmt.Errorf("node %q not found or deleted", c.local)
-	}
-	cidr := local.Spec.PodCIDR
-	if n.configured {
-		switch {
-		case cidr == "":
-			return errors.New("local node lost its PodCIDR")
-		case cidr != n.conf.NodeCIDR:
-			return fmt.Errorf("local node PodCIDR changed from %q to %q; drain the node before changing its PodCIDR", n.conf.NodeCIDR, cidr)
-		}
-	} else {
-		if cidr == "" {
-			return removeFile(n.subnetFile)
-		}
-		if err := c.initialize(cidr); err != nil {
+// Initialize waits for PodCIDR allocation without imposing the informer sync deadline.
+func (c *NodeController) Initialize(ctx context.Context) error {
+	for {
+		node, err := c.localNode()
+		if err != nil {
 			return err
 		}
-		if err := c.syncHostGWRoutes(n.conf, slices.Collect(maps.Values(peers))); err != nil {
-			return err
+		if node.Spec.PodCIDR != "" {
+			return c.initialize(node.Spec.PodCIDR)
 		}
-		if startPolicy != nil {
-			startPolicy(n.conf)
-			return nil
+		select {
+		case <-ctx.Done():
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return ctx.Err()
+		case <-c.wake:
 		}
 	}
-	if n.published || !policyReady || ctx.Err() != nil {
-		return nil
-	}
-	return n.publish()
 }
 
-func (c *NodeController) syncPeer(peers map[string]datapath.HostGWPeer, change nodeChange) error {
-	old, next := peers[change.name], hostGWPeer(change.node)
-	if old.CIDR == next.CIDR && old.IP.Equal(next.IP) {
-		return nil
+func (c *NodeController) SyncRoutes() error {
+	nodes, err := c.lister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("list Nodes from informer cache: %w", err)
 	}
-	if c.network.configured {
-		// Check intended peer ranges even if a peer's route has disappeared from the kernel.
-		if dst, err := netip.ParsePrefix(next.CIDR); err == nil && old.CIDR != next.CIDR {
-			for name, peer := range peers {
-				if name != change.name {
-					prefix, _ := netip.ParsePrefix(peer.CIDR) // Already validated before applying.
-					if dst.Overlaps(prefix) {
-						return fmt.Errorf("overlapping node CIDRs %s (%s) and %s (%s)", dst, change.name, prefix, name)
-					}
-				}
+	podNet, err := subnet.ParseIPv4CIDR("podCIDR", c.network.conf.PodCIDR)
+	if err != nil {
+		return err
+	}
+	localNet, err := subnet.ParseIPv4CIDR("nodeCIDR", c.network.conf.NodeCIDR)
+	if err != nil {
+		return err
+	}
+	podBits, _ := podNet.Mask.Size()
+	type nodeRange struct {
+		name    string
+		network *net.IPNet
+	}
+	ranges := []nodeRange{{name: c.local, network: localNet}}
+	peers := make([]datapath.HostGWPeer, 0, len(nodes))
+	for _, node := range nodes {
+		if node.Name == c.local || node.Spec.PodCIDR == "" {
+			continue
+		}
+		cidr, err := subnet.ParseIPv4CIDR("remote nodeCIDR", node.Spec.PodCIDR)
+		if err != nil {
+			return fmt.Errorf("node %q: %w", node.Name, err)
+		}
+		bits, _ := cidr.Mask.Size()
+		if bits < podBits || !podNet.Contains(cidr.IP) {
+			return fmt.Errorf("remote nodeCIDR %s is outside podCIDR %s", cidr, podNet)
+		}
+		for _, previous := range ranges {
+			if previous.network.Contains(cidr.IP) || cidr.Contains(previous.network.IP) {
+				return fmt.Errorf("overlapping node CIDRs %s (%s) and %s (%s)", cidr, node.Name, previous.network, previous.name)
 			}
 		}
-		if err := c.updateHostGWRoute(c.network.conf, old, next); err != nil {
-			return fmt.Errorf("update host-gw route for node %q: %w", change.name, err)
+		ranges = append(ranges, nodeRange{name: node.Name, network: cidr})
+		peer := hostGWPeer(node)
+		if peer.CIDR != "" && peer.IP != nil {
+			peers = append(peers, peer)
 		}
 	}
-	if next.CIDR == "" {
-		delete(peers, change.name)
-	} else {
-		peers[change.name] = next
+	if err := c.syncRoutes(c.network.conf, peers); err != nil {
+		return fmt.Errorf("sync host-gw routes: %w", err)
 	}
 	return nil
 }

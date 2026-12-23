@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-	"k8s.io/client-go/kubernetes/fake"
 )
 
 const versionStub = `#!/bin/sh
@@ -22,10 +21,10 @@ printf 'diagnostic on stderr\n' >&2
 printf '%s\n' '{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}'
 `
 
-func testCNIPaths(t *testing.T) *cniPaths {
+func testCNIPaths(t *testing.T) *CNIInstaller {
 	t.Helper()
 	image, bin, config := t.TempDir(), t.TempDir(), t.TempDir()
-	p := &cniPaths{
+	p := &CNIInstaller{
 		xnetSource: filepath.Join(image, "xnet"), pluginDir: image, binDir: bin,
 		configSrc: filepath.Join(image, "cni-conf.json"), configDst: filepath.Join(config, "10-xnet.conflist"),
 	}
@@ -309,16 +308,17 @@ func TestCNIStartupFailureKeepsOldConfig(t *testing.T) {
 				want = "install XNet CNI binary"
 			}
 			n := &NodeNetwork{cni: p, subnetFile: filepath.Join(t.TempDir(), "subnet.json")}
-			c := NewNodeController("local", n)
-			c.initialize = func(string) error {
-				if failure != "node initialization" {
-					t.Error("initialized node before successful CNI preparation")
+			var err error
+			if failure == "node initialization" {
+				err = n.prepareCNI(t.Context())
+				if err == nil {
+					err = errors.New("failed to initialize node")
 				}
-				return errors.New("failed to initialize node")
+			} else {
+				err = n.prepareCNI(t.Context())
 			}
-			err := c.Run(t.Context(), fake.NewSimpleClientset(testNode("local", "172.24.0.0/24")), nil)
-			if err == nil || !strings.Contains(err.Error(), want) || n.published {
-				t.Fatalf("startup: published = %t, error = %v; want %q", n.published, err, want)
+			if err == nil || !strings.Contains(err.Error(), want) || n.subnetPublished || n.cni.configInstalled {
+				t.Fatalf("startup: published = %t, error = %v; want %q", n.subnetPublished || n.cni.configInstalled, err, want)
 			}
 			if err := n.Cleanup(); err != nil {
 				t.Fatal(err)
@@ -365,8 +365,9 @@ func TestCNIPublicationAndCleanup(t *testing.T) {
 			}
 			err := n.publish()
 			success := tc.wantErr == ""
-			if (err == nil) != success || (!success && !strings.Contains(err.Error(), tc.wantErr)) || n.published != success {
-				t.Fatalf("publish: published = %t, error = %v; want %q", n.published, err, tc.wantErr)
+			published := n.subnetPublished && (n.cni == nil || n.cni.configInstalled)
+			if (err == nil) != success || (!success && !strings.Contains(err.Error(), tc.wantErr)) || published != success {
+				t.Fatalf("publish: published = %t, error = %v; want %q", published, err, tc.wantErr)
 			}
 			if success {
 				_ = statFile(t, n.subnetFile)

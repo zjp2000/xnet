@@ -4,29 +4,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/zjp2000/xnet/internal/subnet"
 )
 
 func TestValidateAndDefault(t *testing.T) {
 	for _, tt := range []struct {
-		name, pod, node, service string
+		name, pod, service, node string
 		policy                   bool
 		wantErr                  string
 	}{
 		{"kubernetes", "", "", "", false, ""},
 		{"kubernetes policy", "", "", "", true, ""},
-		{"standalone", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", false, ""},
-		{"standalone policy", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", true, "NetworkPolicy requires Kubernetes configuration"},
-		{"missing node CIDR", "172.24.0.0/16", "", "10.96.0.0/12", false, "requires ServiceCIDR and NodeCIDR"},
-		{"missing service CIDR", "172.24.0.0/16", "172.24.1.0/24", "", false, "requires ServiceCIDR and NodeCIDR"},
+		{"standalone", "172.24.0.0/16", "10.96.0.0/12", "172.24.1.0/24", false, ""},
+		{"standalone policy", "172.24.0.0/16", "10.96.0.0/12", "172.24.1.0/24", true, "NetworkPolicy requires Kubernetes"},
+		{"pod only", "172.24.0.0/16", "", "", false, "must be supplied together"},
+		{"service only", "", "10.96.0.0/12", "", false, "must be supplied together"},
+		{"node only", "", "", "172.24.1.0/24", false, "must be supplied together"},
+		{"pod and node", "172.24.0.0/16", "", "172.24.1.0/24", false, "must be supplied together"},
+		{"pod and service", "172.24.0.0/16", "10.96.0.0/12", "", false, "must be supplied together"},
+		{"service and node", "", "10.96.0.0/12", "172.24.1.0/24", false, "must be supplied together"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := Options{
-				Config:            subnet.Config{PodCIDR: tt.pod, ServiceCIDR: tt.service, MasterInterface: "eth0", PolicyDir: "/ignored"},
-				SubnetFile:        filepath.Join(t.TempDir(), "subnet.json"),
-				RequestedNodeCIDR: tt.node, NetworkPolicy: tt.policy,
-			}
+			subnetFile := filepath.Join(t.TempDir(), "subnet.json")
+			opts := Options{PodCIDR: tt.pod, ServiceCIDR: tt.service, NodeCIDR: tt.node, MasterInterface: "eth0", SubnetFile: subnetFile, NetworkPolicy: tt.policy}
 			err := opts.ValidateAndDefault()
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -39,11 +38,20 @@ func TestValidateAndDefault(t *testing.T) {
 			}
 			wantDir := ""
 			if tt.policy {
-				wantDir = opts.SubnetFile + ".policy"
+				wantDir = subnetFile + ".policy"
 			}
-			if opts.Config.MasterInterface != "eth0" || opts.Config.PolicyDir != wantDir {
-				t.Fatalf("unexpected config: %+v", opts.Config)
+			if opts.MasterInterface != "eth0" || opts.Config().PolicyDir != wantDir {
+				t.Fatalf("unexpected config: %+v", opts.Config())
 			}
 		})
+	}
+}
+
+func TestValidateRejectsInvalidStandaloneCIDRs(t *testing.T) {
+	for _, cidr := range []string{"bad", "::/64"} {
+		opts := Options{PodCIDR: cidr, ServiceCIDR: "10.96.0.0/12", NodeCIDR: "172.24.1.0/24", MasterInterface: "eth0"}
+		if err := opts.ValidateAndDefault(); err == nil {
+			t.Fatalf("accepted pod CIDR %q", cidr)
+		}
 	}
 }

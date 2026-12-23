@@ -24,32 +24,39 @@ flowchart LR
 
 ## Agent 生命周期
 
-`xnetd` 用 `parseOptions` 解析启动模式，再由 `run` 调用 `Options.ValidateAndDefault`。未指定父接口时从 IPv4 默认路由查找。显式给出 `-pod-cidr` 时进入 Standalone，必须同时给出服务和本节点网段，不启动 Informer。
+`xnetd` 在调用 Kubernetes 或接触主机前先校验三个 CIDR 输入：全部未给定走 Kubernetes，`pod-cidr`、`service-cidr`、`node-cidr` 三项齐全走 Standalone，提供一项或两项直接报错。Standalone 关闭策略；显式请求策略会被拒绝。未指定父接口时从 IPv4 默认路由查找。
 
 ```mermaid
 flowchart TD
-    Start["parseOptions → ValidateAndDefault"] --> Mode{显式 PodCIDR?}
-    Mode -->|是| Standalone["RunStandalone：校验 CIDR、初始化本机数据面（默认不安装 CNI）"]
-    Mode -->|否| Cluster["读取 kubeadm-config → NodeController.Run"]
-    Cluster --> Prepare["Helm 部署：校验 / 补装依赖，原子安装 xnet"]
-    Prepare --> Sync["初始 Node 事件同步 → initialize → SyncHostGWRoutes"]
-    Sync --> Policy{策略开启?}
-    Policy -->|是| Reconcile["runWithPolicy → policy.Run → 初次 reconcile"]
-    Reconcile --> Signal[MarkPolicyReady]
-    Signal --> Publish["原子发布 subnet.json；启用安装时最后原子发布 conflist"]
-    Policy -->|否| Publish
+    Start["parseOptions → agent.Run → ValidateAndDefault"] --> Mode{CIDR 输入模式}
+    Mode -->|全空| Kube["Kubernetes Client → kubeadm-config → Node Informer"]
+    Mode -->|三项齐全| Standalone["准备插件 → 本机网络初始化 → 空 Peer 路由协调"]
+    Mode -->|不完整| Error["启动失败，不调用 Kubernetes、不改主机"]
+    Kube --> Prepare["撤下旧 subnet（策略或安装开启）→ 准备插件"]
+    Prepare --> Cache["等待 Node handler 缓存同步（最多 2 分钟）"]
+    Cache --> CIDR["等待本机 PodCIDR（无两分钟超时）"]
+    CIDR --> Routes["初始化设备 / NAT → 全量路由协调"]
+    Routes --> Policy{策略开启?}
+    Policy -->|是| PolicyRun["受管理的 policy.Run；Node 协调同时运行"]
+    PolicyRun --> Ready["首次策略应用成功后关闭 ready"]
+    Ready --> Recheck["读取最新 Node 快照并复核路由"]
+    Policy -->|否| RecheckLocal["复核上下文和本地 Node"]
+    Recheck --> Publish["写 subnet；按安装开关原子发布 conflist"]
+    RecheckLocal --> Publish
     Standalone --> Publish
-    Publish --> Ready["继续处理事件 / 等待信号"]
-    Ready --> Cleanup["停控制器 → NodeNetwork.Cleanup"]
+    Publish --> Stable["Node 事件 + 30 秒校准；失败约 5 秒重试"]
+    Stable --> Cleanup["取消并等待后台任务 → 按归属清理资源"]
 ```
 
-`NodeController` 初次同步时收集各节点的 PodCIDR 和首个 IPv4 InternalIP。本节点有 PodCIDR 后初始化接口、NAT，再对齐远端路由。远端 Node 增删或修改提交给 `UpdateHostGWRoute`；本节点 CIDR 在线变化或 Node 被删除时，Agent 报错退出，不在使用中的网段上重建。路由冲突或权限错误会报出原因，DaemonSet 可重新启动进程。
+Node Informer handler 只过滤和发送容量为 1 的唤醒通知。首次缓存同步后和每次协调时均从 Lister 读取最新快照；远端缺 PodCIDR 或 IPv4 InternalIP 暂不生成路由，非法 CIDR、重叠网段及外部主表路由冲突会使整轮规划零写入。路由按 main 表 protocol 200 管理，差异协调只增删变化项，不先清空再重建。每 30 秒校准内核状态；失败保留进程与已发布配置，约 5 秒后重读内核重算。持续远端冲突会阻止整批本轮更新，解除后再全量收敛。初始化/首轮失败不发布；本地 PodCIDR 初始化后消失或变化则退出，不热切换。
+
+规划需对本地和远端 CIDR 做范围检查，对 10、100、1000 个远端节点的纯内存工作按全量快照执行；这是预期的规模成本，基准不包含 Netlink。Agent 的单一事件循环独占设备、路由和文件写入；策略协程只持有配置副本。策略的 Informer 预热现在从本机网络初始化和首次路由成功后开始，因此网络就绪更早，但策略缓存预热不再与网络初始化并行。
 
 Agent 仅在启动时校验依赖：对宿主机已有的普通可执行插件文件发送 CNI `VERSION`，要求支持 1.0.0。缺失时从镜像的 `/opt/xnet/cni` 复制并校验，再原子发布且不覆盖已有文件。不兼容、无法执行或超时均停止初始化。两个依赖就绪后才原子替换 XNet 二进制。
 
 路由就绪后以原子替换发布 `subnet.json`；启用策略时还须等到策略初次同步且宿主机规则下发成功。最后原子发布 conflist，避免运行时先看到新配置、而插件或节点状态还未就绪。
 
-收到退出信号后 Agent 停止控制器，先撤下本实例发布的 conflist，再清理子网状态、接口和当前版本的 NAT/路由，最后删除本实例安装的 XNet 二进制。共享插件与 nftables 策略表保留。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
+收到退出信号或首个致命错误后，Agent 取消共享上下文，等待 Node Informer 与 Policy 协程完全退出，再按资源归属撤下本实例已发布的 conflist 和 subnet，清理设备、iptables 与已接管的 Host-GW 路由，最后删除本实例安装的 XNet 二进制。逐项清理即使有失败仍继续并汇总错误。共享插件与 nftables 策略表保留。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
 
 ## CNI ADD 与回滚
 

@@ -14,8 +14,13 @@ import (
 
 func parseOptions(args []string) (agent.Options, error) {
 	var opts agent.Options
-	conf := &opts.Config
 	flags := flag.NewFlagSet("xnetd", flag.ContinueOnError)
+
+	flags.StringVar(&opts.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
+	flags.StringVar(&opts.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
+	flags.StringVar(&opts.NodeCIDR, "node-cidr", "", "node CIDR")
+	flags.BoolVar(&opts.NetworkPolicy, "network-policy", true, "experimental IPv4 nftables NetworkPolicy (default on in Kubernetes, off in Standalone)")
+
 	// Expose verbosity without enabling log file options.
 	klogFlags := flag.NewFlagSet("klog", flag.ContinueOnError)
 	klog.InitFlags(klogFlags)
@@ -24,12 +29,7 @@ func parseOptions(args []string) (agent.Options, error) {
 
 	flags.StringVar(&opts.Kubeconfig, "kubeconfig-file", "", "(optional) absolute path to the kubeconfig file")
 	flags.StringVar(&opts.SubnetFile, "subnet-file", subnet.DefaultFile, "subnet file, default is "+subnet.DefaultFile)
-	flags.StringVar(&conf.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
-	flags.StringVar(&conf.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
-	flags.StringVar(&opts.RequestedNodeCIDR, "node-cidr", "", "node CIDR")
-	flags.BoolVar(&opts.NetworkPolicy, "network-policy", true, "experimental IPv4 nftables NetworkPolicy (default on in Kubernetes, off in Standalone)")
-
-	flags.StringVar(&conf.MasterInterface, "master-interface", "", "parent network interface (defaults to the default route interface)")
+	flags.StringVar(&opts.MasterInterface, "master-interface", "", "parent network interface (defaults to the default route interface)")
 
 	if err := flags.Parse(args); err != nil {
 		return agent.Options{}, err

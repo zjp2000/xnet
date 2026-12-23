@@ -30,9 +30,13 @@ import (
 func TestPolicyDoesNotSignalReadyOnStartupFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	config := make(chan subnet.Config, 1)
-	config <- subnet.Config{PodCIDR: "not a CIDR"}
-	err := Run(ctx, fake.NewSimpleClientset(), "node", config, func() { t.Error("policy must not signal readiness") })
+	ready := make(chan struct{})
+	err := Run(ctx, fake.NewSimpleClientset(), "node", subnet.Config{PodCIDR: "not a CIDR"}, ready)
+	select {
+	case <-ready:
+		t.Fatal("policy must not signal readiness")
+	default:
+	}
 	if err == nil || !strings.Contains(err.Error(), "initialize NetworkPolicy") {
 		t.Fatalf("expected initialization failure, got %v", err)
 	}
@@ -322,8 +326,9 @@ func TestPolicyStopsOnContextCancellation(t *testing.T) {
 		return false, nil, nil
 	})
 	done := make(chan error, 1)
+	ready := make(chan struct{})
 	go func() {
-		done <- Run(ctx, client, "local", make(chan subnet.Config), func() { t.Error("unexpected Ready") })
+		done <- Run(ctx, client, "local", subnet.Config{PodCIDR: "172.24.0.0/16", NodeCIDR: "172.24.1.0/24", ServiceCIDR: "10.96.0.0/12"}, ready)
 	}()
 	timeout := time.After(5 * time.Second)
 	for range 3 {

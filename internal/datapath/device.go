@@ -43,20 +43,24 @@ func addDevice(master netlink.Link) error {
 
 // UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和 snat 转发规则。
 // 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
-func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (err error) {
+func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool, err error) {
 	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
-		return fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
+		return false, fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
+	}
+	routesManaged = true
+	if err := CleanHostGWRoutes(); err != nil {
+		return routesManaged, fmt.Errorf("clean previous host-gw routes: %w", err)
 	}
 	ipt, err := iptables.New()
 	if err != nil {
-		return fmt.Errorf("open iptables: %w", err)
+		return routesManaged, fmt.Errorf("open iptables: %w", err)
 	}
 	if err := ip.EnableIP4Forward(); err != nil {
-		return fmt.Errorf("enable IPv4 forwarding: %w", err)
+		return routesManaged, fmt.Errorf("enable IPv4 forwarding: %w", err)
 	}
 	if err := cleanDevice(); err != nil {
-		return err
+		return routesManaged, err
 	}
 	// 后续步骤失败时，清理残留接口和规则，但不恢复旧配置。
 	defer func() {
@@ -66,24 +70,23 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (err error) {
 	}()
 
 	if err := addDevice(master); err != nil {
-		return fmt.Errorf("create %s device: %w", deviceName, err)
+		return routesManaged, fmt.Errorf("create %s device: %w", deviceName, err)
 	}
 	link, err := netlink.LinkByName(deviceName)
 	if err != nil {
-		return fmt.Errorf("find new %s device: %w", deviceName, err)
+		return routesManaged, fmt.Errorf("find new %s device: %w", deviceName, err)
 	}
 	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: nodeAddr}); err != nil {
-		return fmt.Errorf("set %s address to %s: %w", deviceName, nodeAddr, err)
+		return routesManaged, fmt.Errorf("set %s address to %s: %w", deviceName, nodeAddr, err)
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
-		return fmt.Errorf("bring %s up: %w", deviceName, err)
+		return routesManaged, fmt.Errorf("bring %s up: %w", deviceName, err)
 	}
 	if err := updateIptables(ipt, conf); err != nil {
-		return fmt.Errorf("configure XNet iptables rules: %w", err)
+		return routesManaged, fmt.Errorf("configure XNet iptables rules: %w", err)
 	}
-	return nil
+	return routesManaged, nil
 }
-
 func Clean() error {
 	return errors.Join(cleanDevice(), cleanIptables())
 }

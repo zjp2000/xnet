@@ -42,7 +42,7 @@ func watchChanges[T any](informer cache.SharedIndexInformer, wake chan<- struct{
 
 // Run waits for the local datapath and all three informer handlers before installing policy.
 // Rules survive exit; deleting them at restart would open traffic.
-func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <-chan subnet.Config, onReady func()) error {
+func Run(ctx context.Context, kube kubernetes.Interface, node string, conf subnet.Config, ready chan<- struct{}) error {
 	pods := coreinformers.NewPodInformer(kube, "", 0, nil)
 	namespaces := coreinformers.NewNamespaceInformer(kube, 0, nil)
 	policies := networkinginformers.NewNetworkPolicyInformer(kube, "", 0, nil)
@@ -84,11 +84,8 @@ func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <
 		return fmt.Errorf("sync NetworkPolicy informers: %w", syncErr)
 	}
 
-	var conf subnet.Config
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return nil
-	case conf = <-activate:
 	}
 	startup, stopStartup := context.WithTimeout(ctx, 30*time.Second)
 	c, err := newController(node, conf)
@@ -113,7 +110,7 @@ func Run(ctx context.Context, kube kubernetes.Interface, node string, activate <
 	if err != nil {
 		return fmt.Errorf("initialize NetworkPolicy: %w", err)
 	}
-	onReady()
+	close(ready)
 
 	// shortcut: poll the local CNI registry; switch to a file watch if attach latency or node density warrants it.
 	ticker := time.NewTicker(time.Second)

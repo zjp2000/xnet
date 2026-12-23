@@ -7,7 +7,7 @@ XNet 是一个基于 **IPvLAN L3S** 的 Kubernetes CNI 网络插件。它用 Hos
 ## 核心特性
 
 - 只使用 IPvLAN L3S；Pod 地址由标准 `host-local` 插件从本节点 PodCIDR 分配。
-- 监听 Node，按 NodeCIDR 和节点 IPv4 InternalIP 增量协调 Host-GW 路由。
+- 监听 Node，从已同步缓存的全量快照规划 Host-GW 路由，周期校准并在失败后重试。
 - 支持经父接口出站的 SNAT，以及本地 ClusterIP 后端的回流 SNAT；Service DNAT 仍由 kube-proxy 完成。
 - 策略启用时，CNI 等到宿主机和 Pod 两侧的规则安装成功才完成 ADD。
 - Agent 监听并过滤、合并 Pod、Namespace 和 NetworkPolicy 事件，按 Informer 本地缓存和 Endpoint 登记全量计算期望策略，仅增量下发变化的 nftables 对象；定期检查并修复规则漂移。
@@ -65,6 +65,8 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 | `make test-e2e` | Linux、Docker、kind、kubectl、Helm | 真实 Kubernetes 部署、Pod 网络、Service 和 NetworkPolicy 语义 |
 
 详细依赖、测试套件、配置和故障排查见[开发与测试指南](docs/development.md)。
+
+`xnetd` 的显式 CIDR 必须全部不传或同时提供 `--pod-cidr`、`--service-cidr`、`--node-cidr`；只提供其中一项或两项会在访问 Kubernetes 或修改主机前报错。三项齐全进入 Standalone 且关闭策略；显式 `--network-policy=true` 与 Standalone 不兼容。
 
 ## 已知限制
 

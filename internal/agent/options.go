@@ -11,46 +11,67 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// Options configures the node agent.
+// Options keeps CLI inputs separate from the resolved subnet.Config shared with CNI and policy.
 type Options struct {
-	Config            subnet.Config
-	Kubeconfig        string
-	SubnetFile        string
-	RequestedNodeCIDR string
-	NetworkPolicy     bool
-	InstallCNI        bool
+	PodCIDR, ServiceCIDR, NodeCIDR          string
+	Kubeconfig, SubnetFile, MasterInterface string
+	NetworkPolicy, InstallCNI               bool
+	policyDir                               string
+	standalone                              bool
 }
 
-// Standalone reports whether the Pod network comes from explicit CIDRs.
-func (opts Options) Standalone() bool { return opts.Config.PodCIDR != "" }
+func (opts Options) Standalone() bool {
+	return opts.PodCIDR != "" && opts.ServiceCIDR != "" && opts.NodeCIDR != ""
+}
 
-// ValidateAndDefault checks the options and fills in missing defaults.
 func (opts *Options) ValidateAndDefault() error {
-	conf := &opts.Config
-	if opts.Standalone() && (conf.ServiceCIDR == "" || opts.RequestedNodeCIDR == "") {
-		return fmt.Errorf("user-defined pod network requires ServiceCIDR and NodeCIDR")
+	count := 0
+	for _, value := range []string{opts.PodCIDR, opts.ServiceCIDR, opts.NodeCIDR} {
+		if value != "" {
+			count++
+		}
+	}
+	if count != 0 && count != 3 {
+		return fmt.Errorf("pod-cidr, service-cidr, and node-cidr must be supplied together")
+	}
+	opts.standalone = count == 3
+	if opts.standalone && opts.NetworkPolicy {
+		return fmt.Errorf("NetworkPolicy requires Kubernetes configuration, not explicit CIDRs")
+	}
+	if opts.standalone {
+		conf := opts.Config()
+		if _, _, _, err := subnet.NetworkInfo(&conf); err != nil {
+			return err
+		}
+		if _, err := subnet.ParseIPv4CIDR("serviceCIDR", conf.ServiceCIDR); err != nil {
+			return err
+		}
 	}
 	if opts.Kubeconfig == "" {
 		opts.Kubeconfig = filepath.Join(homedir.HomeDir(), ".kube", "config")
 	}
-	conf.PolicyDir = ""
 	if opts.NetworkPolicy {
-		if opts.Standalone() {
-			return fmt.Errorf("NetworkPolicy requires Kubernetes configuration, not explicit CIDRs")
-		}
 		path, err := filepath.Abs(opts.SubnetFile)
 		if err != nil {
 			return err
 		}
-		conf.PolicyDir = path + ".policy"
+		opts.policyDir = path + ".policy"
 	}
-	if conf.MasterInterface == "" {
+	if opts.MasterInterface == "" {
 		master, err := datapath.GetDefaultGatewayInterface()
 		if err != nil {
 			return fmt.Errorf("must specify master interface, use 'master-interface'")
 		}
-		conf.MasterInterface = master
+		opts.MasterInterface = master
 		klog.InfoS("Using default gateway interface as CNI master", "master", master)
 	}
 	return nil
+}
+
+func (opts Options) Config() subnet.Config {
+	conf := subnet.Config{PodCIDR: opts.PodCIDR, ServiceCIDR: opts.ServiceCIDR, NodeCIDR: opts.NodeCIDR, MasterInterface: opts.MasterInterface}
+	if opts.NetworkPolicy {
+		conf.PolicyDir = opts.policyDir
+	}
+	return conf
 }
