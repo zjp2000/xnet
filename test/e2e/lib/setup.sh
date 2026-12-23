@@ -310,21 +310,10 @@ verify_cluster() {
 }
 
 baseline_pods_ready() {
-    k -n "$test_ns" get pods -l "xnet.io/test-run=$run_id" -o json |
-        jq -ers --arg a "$node_a" --arg b "$node_b" '
-        (if length == 1 then .[0].items else [] end // []) as $pods |
-        {"server-a":$a,"server-b":$b,"client-a":$a,"client-b":$b} | to_entries |
-        map(.key as $name | .value as $node |
-            ([$pods[] | select(.metadata.name == $name)][0]) as $pod |
-            if $pod == null then "\($name): missing"
-            else
-                ($pod.spec.nodeName // "") as $actual |
-                ($pod.status.podIP // "") as $ip |
-                ([$pod.status.conditions[]? | select(.type == "Ready") | .status][0] // "<missing>") as $ready |
-                select($pod.metadata.deletionTimestamp != null or $actual != $node or $ip == "" or $ready != "True") |
-                "\($name): node=\($actual) (expected \($node)) Ready=\($ready) IP=\($ip) deleting=\($pod.metadata.deletionTimestamp != null)"
-            end) |
-        if length == 0 then true else (join("\n") + "\n" | halt_error(1)) end'
+    pod_ready "$test_ns" server-a "$node_a" &&
+    pod_ready "$test_ns" server-b "$node_b" &&
+    pod_ready "$test_ns" client-a "$node_a" &&
+    pod_ready "$test_ns" client-b "$node_b"
 }
 
 setup_test_resources() {

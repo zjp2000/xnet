@@ -1,48 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-interrupt_probe() {
-    if (( starting_probe_command )); then probe_term=1; else exit 143; fi
-}
-
 policy_paths() {
-    local a_expect=$1 b_expect=$2 start=$SECONDS i group_dir starting_probe=0 pending_signal=0 failed=0
-    local -a paths=(pod-local pod-remote svc-local svc-remote) urls=("$a_url" "$b_url" "$policy_local_url" "$policy_remote_url")
-    local -a expected=("$a_expect" "$b_expect" "$a_expect" "$b_expect") status=()
-    policy_group=$((policy_group + 1))
-    group_dir=$work/policy-$policy_group
-    for i in "${!paths[@]}"; do mkdir -p -- "$group_dir/${paths[i]}"; done
-    for i in "${!paths[@]}"; do
-        starting_probe=1
-        (
-            trap - ERR INT HUP
-            trap stop_command EXIT
-            command_pid='' starting_probe_command=0 probe_term=0
-            trap interrupt_probe TERM
-            probe_dir=$group_dir/${paths[i]}
-            expect_http "$test_ns" client-a "${urls[i]}" "${expected[i]}"
-        ) >"$group_dir/${paths[i]}/probe.log" 2>&1 &
-        policy_pids[i]=$!
-        starting_probe=0
-        if (( pending_signal )); then interrupt "$pending_signal"; fi
-    done
-    for i in "${!paths[@]}"; do
-        if wait "${policy_pids[i]}"; then status[i]=0; else status[i]=$?; failed=1; fi
-        unset 'policy_pids[i]'
-    done
-    if (( timing )); then
-        printf '[TIME] policy_group=%s local=%s remote=%s elapsed=%ss\n' \
-            "$policy_group" "$a_expect" "$b_expect" "$((SECONDS - start))" >&2
-    fi
-    if (( failed )); then
-        for i in "${!paths[@]}"; do
-            (( status[i] != 0 )) || continue
-            printf '[FAIL] policy_group=%s path=%s url=%s expected=%s exit=%s\n' \
-                "$policy_group" "${paths[i]}" "${urls[i]}" "${expected[i]}" "${status[i]}" >&2
-            cat "$group_dir/${paths[i]}/probe.log" >&2 || true
-        done
-        fail "策略探测组 $policy_group 失败"
-    fi
+    local a_expect=$1 b_expect=$2
+    expect_http "$test_ns" client-a "$a_url" "$a_expect"
+    expect_http "$test_ns" client-a "$b_url" "$b_expect"
+    expect_http "$test_ns" client-a "$policy_local_url" "$a_expect"
+    expect_http "$test_ns" client-a "$policy_remote_url" "$b_expect"
 }
 
 startup_probe_blocked() {
@@ -59,7 +23,7 @@ startup_probe_blocked() {
 }
 
 policy() {
-    local old_uid new_uid policy_local_url policy_remote_url pod_cidr policy_group=0
+    local old_uid new_uid policy_local_url policy_remote_url pod_cidr
     create_service policy-local '{"xnet.io/pod":"server-a"}'
     create_service policy-remote '{"xnet.io/pod":"server-b"}'
     await 30 '本地策略 Service EndpointSlice' endpoints_are policy-local '["server-a"]'

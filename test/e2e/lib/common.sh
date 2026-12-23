@@ -40,22 +40,11 @@ k() {
     [[ -s $KUBECONFIG ]] || return 1
     local -a cmd=(timeout -k 2s "${limit}s" kubectl --kubeconfig="$KUBECONFIG" --context="$kind_context"
         --request-timeout="${request_limit}s" "$@")
-    if [[ -n ${probe_dir:-} ]]; then
-        local rc=0
-        starting_probe_command=1
-        "${cmd[@]}" &
-        command_pid=$!
-        starting_probe_command=0
-        if (( probe_term )); then exit 143; fi
-        wait "$command_pid" || rc=$?
-        command_pid=''
-        return "$rc"
-    fi
     "${cmd[@]}"
 }
 
 await() {
-    local seconds=$1 what=$2 start=$SECONDS wait_deadline attempt_log=${probe_dir:-$work}/last-attempt.log
+    local seconds=$1 what=$2 start=$SECONDS wait_deadline attempt_log=$work/last-attempt.log
     shift 2
     wait_deadline=$((SECONDS + seconds))
     while true; do
@@ -76,7 +65,33 @@ create_namespace() {
 }
 
 pod_ready() {
-    k -n "$1" get pod "$2" -o json | jq -e 'any(.status.conditions[]?; .type == "Ready" and .status == "True")'
+    local ns=$1 pod=$2 expected_node=${3-} json fields actual_run actual_node ready ip deleting
+    if ! json=$(k -n "$ns" get pod "$pod" -o json); then
+        printf 'Pod %s/%s API 获取失败\n' "$ns" "$pod" >&2
+        return 1
+    fi
+    [[ -n $json ]] || { printf 'Pod %s/%s API 返回空响应\n' "$ns" "$pod" >&2; return 1; }
+    if [[ -z ${3+x} ]]; then
+        jq -e 'any(.status.conditions[]?; .type == "Ready" and .status == "True")' <<<"$json" >/dev/null || return 1
+        return 0
+    fi
+    if ! fields=$(jq -er '
+        [(.metadata.labels["xnet.io/test-run"] // "<missing>"),
+         (.spec.nodeName // ""),
+         ([.status.conditions[]? | select(.type == "Ready") | .status][0] // "<missing>"),
+         (.status.podIP // ""),
+         (.metadata.deletionTimestamp // "")] | @tsv' <<<"$json"); then
+        printf 'Pod %s/%s JSON 解析失败\n' "$ns" "$pod" >&2
+        return 1
+    fi
+    IFS=$'\t' read -r actual_run actual_node ready ip deleting <<<"$fields" || {
+        printf 'Pod %s/%s 状态解析失败\n' "$ns" "$pod" >&2
+        return 1
+    }
+    [[ $actual_run == "$run_id" && -z $deleting && $actual_node == "$expected_node" && -n $ip && $ready == True ]] && return 0
+    printf 'Pod %s/%s 未就绪：run_id=%s (expected %s) node=%s (expected %s) Ready=%s IP=%s deleting=%s\n' \
+        "$ns" "$pod" "$actual_run" "$run_id" "$actual_node" "$expected_node" "$ready" "$ip" "${deleting:-<none>}" >&2
+    return 1
 }
 
 pod_ip() { k -n "$1" get pod "$2" -o json | jq -er '.status.podIP'; }
@@ -125,8 +140,7 @@ submit_pod() {
 
 wait_pod_ready() {
     local ns=$1 pod=$2 node=$3
-    await 120 "$ns/$pod Ready" pod_ready "$ns" "$pod"
-    k -n "$ns" get pod "$pod" -o json | jq -e --arg node "$node" '.spec.nodeName == $node' >/dev/null
+    await 120 "$ns/$pod Ready" pod_ready "$ns" "$pod" "$node"
 }
 
 create_pod() {
@@ -136,8 +150,7 @@ create_pod() {
 
 # Curl's own status is logged in-band. An exec, DNS, HTTP or refusal error must not count as policy blocking.
 request() {
-    local ns=$1 pod=$2 url=$3 expected=$4 output rc=0 dir=${probe_dir:-$work}
-    # Keep k in this shell so a policy worker can stop and reap its timeout.
+    local ns=$1 pod=$2 url=$3 expected=$4 output rc=0 dir=$work
     # shellcheck disable=SC2016
     k -n "$ns" exec "$pod" -- sh -c '
         response=$(mktemp /tmp/xnet-response.XXXXXXXX) || exit 1

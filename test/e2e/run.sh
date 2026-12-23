@@ -13,9 +13,9 @@ source ./policy.sh
 source ./lifecycle.sh
 
 init_state() {
-    work='' artifacts='' artifacts_id='' log_pid='' command_pid='' probe_dir=''
+    work='' artifacts='' artifacts_id='' log_pid='' command_pid=''
     cluster_attempted=0 nodes_recorded=0 image_attempted=0 image_id='' echo_attempted=0
-    owned_ids=() policy_pids=()
+    owned_ids=()
     declare -gA node_ids=() node_ips=()
     phase=initialization
     run_started=$SECONDS stage_started=$SECONDS timing=1

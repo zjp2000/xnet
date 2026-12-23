@@ -11,18 +11,9 @@ stop_command() {
 
 interrupt() {
     local rc=$1
-    # Defer only until the newly launched worker PID is registered.
-    if (( ${starting_probe:-0} )); then pending_signal=$rc; return; fi
     trap '' INT TERM HUP
     stop_command
     exit "$rc"
-}
-
-stop_policy_probes() {
-    local pid
-    for pid in "${policy_pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
-    for pid in "${policy_pids[@]}"; do wait "$pid" || true; done
-    policy_pids=()
 }
 
 remove_container() {
@@ -70,7 +61,6 @@ finish() {
     set +e
     local cleanup_started=$SECONDS diagnostics_elapsed=0 diagnostics_started
     if (( ${timing:-0} )); then stage_elapsed; fi
-    stop_policy_probes
     # A signal or partial create may have prevented the normal ownership snapshot.
     if (( cluster_attempted && ! nodes_recorded )); then record_nodes || cleanup_rc=1; fi
     if [[ -n $work && -f $work/kubeconfig ]]; then chmod 600 "$work/kubeconfig" || cleanup_rc=1; fi
