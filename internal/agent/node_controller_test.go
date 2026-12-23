@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -38,12 +40,13 @@ func TestNodeEventsWakeWithoutBlockingAndFilterNoise(t *testing.T) {
 	<-wake
 	old := testNode("remote", "172.24.1.0/24")
 	old.UID = "same"
-	old.Status.Addresses = []core.NodeAddress{{Type: core.NodeExternalIP, Address: "203.0.113.1"}, {Type: core.NodeInternalIP, Address: "2001:db8::1"}, {Type: core.NodeInternalIP, Address: "192.0.2.1"}}
+	old.Status.Addresses = []core.NodeAddress{{Type: core.NodeExternalIP, Address: "203.0.113.1"}, {Type: core.NodeInternalIP, Address: "2001:db8::1"}, {Type: core.NodeInternalIP, Address: "192.0.2.1"}, {Type: core.NodeInternalIP, Address: "192.0.2.14"}}
 	next := old.DeepCopy()
 	next.ResourceVersion = "new"
 	next.Labels = map[string]string{"unrelated": "value"}
 	next.Status.Addresses[0].Address = "203.0.113.2"
 	next.Status.Addresses[1].Address = "2001:db8::2"
+	next.Status.Addresses[3].Address = "192.0.2.15"
 	h.UpdateFunc(old, next)
 	if len(wake) != 0 {
 		t.Fatal("irrelevant update woke reconciler")
@@ -54,6 +57,7 @@ func TestNodeEventsWakeWithoutBlockingAndFilterNoise(t *testing.T) {
 		t.Fatal("selected IPv4 InternalIP update did not wake reconciler")
 	}
 	<-wake
+	next = old.DeepCopy()
 	next.UID = "replacement"
 	h.UpdateFunc(old, next)
 	if len(wake) != 1 {
@@ -71,7 +75,10 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	n := &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/21", NodeCIDR: local.Spec.PodCIDR}}
 	c := NewNodeController(local.Name, n)
 	calls := make(chan []datapath.HostGWPeer, 16)
-	c.syncRoutes = func(_ subnet.Config, peers []datapath.HostGWPeer) error {
+	c.syncRoutes = func(_ subnet.Config, local string, peers []datapath.HostGWPeer) error {
+		if local != "local" {
+			t.Fatal(local)
+		}
 		calls <- append([]datapath.HostGWPeer(nil), peers...)
 		return nil
 	}
@@ -82,8 +89,13 @@ func TestNodeInformerUpdatesOnePeer(t *testing.T) {
 	if err := c.SyncRoutes(); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-calls; len(got) != 1 || got[0].CIDR != remote.Spec.PodCIDR || !got[0].IP.Equal(net.ParseIP("192.0.2.102")) {
-		t.Fatalf("initial peer snapshot = %v", got)
+	gotByName := make(map[string]datapath.HostGWPeer)
+	for _, peer := range <-calls {
+		gotByName[peer.Name] = peer
+	}
+	if len(gotByName) != 2 || gotByName["remote"].CIDR != remote.Spec.PodCIDR || !gotByName["remote"].IP.Equal(net.ParseIP("192.0.2.102")) ||
+		gotByName["no-address"].CIDR != "172.24.2.0/24" || gotByName["no-address"].IP != nil {
+		t.Fatalf("initial peer snapshot = %v", gotByName)
 	}
 	for {
 		select {
@@ -111,6 +123,29 @@ drained:
 			}
 		}
 	}
+	changed := remote.DeepCopy()
+	changed.Status.Addresses[2].Address = "192.0.2.110"
+	if _, err := api.UpdateStatus(ctx, changed, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.wake:
+	case <-ctx.Done():
+		t.Fatal("InternalIP update did not wake reconciler")
+	}
+	if err := c.SyncRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, peer := range <-calls {
+		if peer.Name == remote.Name && peer.IP.Equal(net.ParseIP("192.0.2.110")) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("route snapshot omitted the updated InternalIP")
+	}
+
 	create := testNode("new", "172.24.3.0/24")
 	create.Status.Addresses = remote.Status.Addresses
 	if _, err := api.Create(ctx, create, metav1.CreateOptions{}); err != nil {
@@ -124,7 +159,7 @@ drained:
 	if err := c.SyncRoutes(); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-calls; len(got) != 2 {
+	if got := <-calls; len(got) != 3 {
 		t.Fatalf("Add snapshot = %v", got)
 	}
 	// A burst may trigger several rounds, but every round reads the latest cache state.
@@ -143,7 +178,7 @@ drained:
 		t.Fatal(err)
 	}
 	got := <-calls
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("burst snapshot count=%d peers=%v", len(got), got)
 	}
 	var latest datapath.HostGWPeer
@@ -177,10 +212,13 @@ func TestNodeControllerStopsOnInvalidLocalState(t *testing.T) {
 			c := &NodeController{
 				local: "local", network: &NodeNetwork{configured: true, conf: subnet.Config{NodeCIDR: "172.24.0.0/24"}},
 				lister: corelisters.NewNodeLister(indexer),
-				syncRoutes: func(subnet.Config, []datapath.HostGWPeer) error {
+				syncRoutes: func(subnet.Config, string, []datapath.HostGWPeer) error {
 					t.Fatal("route sync after invalid local state")
 					return nil
 				},
+			}
+			if err := c.SyncRoutes(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("first sync = %v, want %q", err, tc.want)
 			}
 			ready := make(chan struct{})
 			close(ready)
@@ -192,19 +230,27 @@ func TestNodeControllerStopsOnInvalidLocalState(t *testing.T) {
 	}
 }
 
-func TestNodeControllerReportsInvalidRemoteCIDRWithoutAddress(t *testing.T) {
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	for _, node := range []*core.Node{testNode("local", "172.24.0.0/24"), testNode("remote", "bad")} {
-		if err := indexer.Add(node); err != nil {
-			t.Fatal(err)
-		}
+type failedNodeLister struct {
+	corelisters.NodeLister
+	err error
+}
+
+func (l failedNodeLister) List(labels.Selector) ([]*core.Node, error) { return nil, l.err }
+
+func TestNodeControllerPropagatesListAndDatapathErrors(t *testing.T) {
+	failure := errors.New("injected failure")
+	c := &NodeController{lister: failedNodeLister{err: failure}}
+	if err := c.SyncRoutes(); !errors.Is(err, failure) || !strings.Contains(err.Error(), "list Nodes") {
+		t.Fatalf("list error = %v", err)
 	}
-	c := &NodeController{local: "local", network: &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/16", NodeCIDR: "172.24.0.0/24"}}, lister: corelisters.NewNodeLister(indexer), syncRoutes: func(subnet.Config, []datapath.HostGWPeer) error {
-		t.Fatal("invalid remote reached datapath")
-		return nil
-	}}
-	if err := c.SyncRoutes(); err == nil || !strings.Contains(err.Error(), "remote nodeCIDR") {
-		t.Fatalf("invalid remote CIDR error = %v", err)
+	c = runtimeController(t, &NodeNetwork{}, func(_ subnet.Config, _ string, peers []datapath.HostGWPeer) error {
+		if len(peers) != 0 {
+			t.Fatalf("expected legal empty snapshot, got %v", peers)
+		}
+		return failure
+	})
+	if err := c.SyncRoutes(); !errors.Is(err, failure) || !strings.Contains(err.Error(), "sync host-gw routes") {
+		t.Fatalf("datapath error = %v", err)
 	}
 }
 

@@ -31,7 +31,13 @@ flowchart LR
 
 Pod `eth0` 的地址掩码是 **NodeCIDR** 的掩码。委托创建接口后，XNet 配置 `default dev eth0 scope link`，没有 `via`。IPvLAN 在子接口发送后由内核分发或在宿主机路由表选路，Pod 不需要为虚拟网关维护静态邻居；underlay 仍会正常解析对端节点的 MAC。
 
-节点启动时从一次 Node Lister 快照完整构造期望路由；远端增删、CIDR 或所选 IPv4 InternalIP 变化只触发新快照，不保存逐事件的旧/新 Peer。main 表 protocol 200 的 XNet 路由按差异更新，相同项不写入，丢失或漂移项在 30 秒校准或失败后约 5 秒重试时修复。无变化轮次只读取和规划，不写路由。运行期远端非法网段或外部冲突会暂时阻止整批更新，保留规划成功前的现有状态并在重试时重新读取内核；部分 Netlink 写入失败则不保证完整保留旧集合，下轮根据实际内核状态重新收敛。
+每轮从完整 Node 快照构造路由：先规范化本地及已分配的远端 CIDR，校验都在集群 PodCIDR 内且不重叠。按 Node 地址顺序选首个 IPv4 InternalIP，忽略 ExternalIP 和 IPv6。已分配 CIDR 但无 IPv4 InternalIP 的 Node 仍参与网段校验，但不生成路由；合法同步会撤销其旧路由。下一跳必须为集群 PodCIDR 外的 IPv4 单播地址（Go `IsGlobalUnicast`）。每轮按配置的父接口名重新读取 ifindex。
+
+**XNet 必须独占 IPv4 main 表 protocol 200**（不处理默认路由）；这是部署约定，不是内核提供的所有权认证。不会按 PodCIDR 认领其他协议的路由。外部同前缀或位于期望网段内的更具体路由使整轮规划报错、零写入；外部默认路由、更宽覆盖路由和无关路由保留。其他表和 IPv6 不在管理范围。
+
+同步读取内核并只写差异，稳态及接管正确路由时零写入。先按原始条目删除确实过期或需重建的路由，再替换、最后新增。同前缀唯一的普通 metric 0 单路径受管项，仅网关或出口变化时使用 `RouteReplace`；不满足条件且能安全区分的项精确删除后重建，否则报错保留现场。IPv4 FIB dump 不支持内核端按目的前缀过滤，XNet 在替换阶段共用一次新的 main 表快照，按替换前缀核对原条目仍唯一且未变化。复查与写入间仍有竞争窗口，`RouteReplace` 不是按协议号条件替换；**这些前缀不得有并发写入者**。多条写入无全局事务，不回滚已成功项。运行中约 5 秒后从最新状态重试，且每 30 秒检查手动删路由等漂移。
+
+普通退出、初始化失败、策略失败不会主动清空远端路由；重启接管不是无损重启。退役节点按[安全停用步骤](network-policy.md#安全停用步骤)运行显式清理。
 
 ```text
 172.24.0.0/24 dev xnet proto kernel scope link src 172.24.0.1
@@ -76,7 +82,9 @@ XNet 独占 `ip xnet_nat`。无论策略是否开启，均在宿主机安装一�
 
 ```bash
 sudo ip -d addr show dev xnet
-sudo ip -4 route show proto 200
+sudo ip -4 route show table main proto 200
+sudo ip -4 route show table main match 172.24.1.0/24
+sudo ip -4 route show table main root 172.24.1.0/24
 sudo ip -4 route get 172.24.1.2
 sudo nft list table ip xnet_nat
 sudo nft list table ip kube-proxy
@@ -87,5 +95,6 @@ sudo nsenter --net="$NETNS" -- ip neigh show
 ```
 
 - 同节点不通先查 L3S、地址和 Pod 侧策略；跨节点再查双向 Host-GW 路由和宿主机策略。Service 单独不通时，核对 kube-proxy 的 DNAT 与 EndpointSlice，再查回流 SNAT 计数。
+- 遇到路由冲突先检查同前缀与更具体条目的协议、网关、设备、metric 和归属；确认没有并发路由管理器。不要用批量清表解决冲突。检查 Node 的 PodCIDR 和 InternalIP，再观察下一轮重试。
 - 父接口与真正外部出口不同，不会命中 XNet 的出口规则；需要环境本身提供 SNAT 或上游回程路由。
 - 集成测试用独立的 `ip xnet_test_service` 表模拟 OUTPUT DNAT，不等价于 kube-proxy 调度；[kind E2E](development.md#kind-e2e) 使用真实 nftables kube-proxy。

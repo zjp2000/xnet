@@ -24,7 +24,7 @@ type NodeController struct {
 	network    *NodeNetwork
 	wake       chan struct{}
 	lister     corelisters.NodeLister
-	syncRoutes func(subnet.Config, []datapath.HostGWPeer) error
+	syncRoutes func(subnet.Config, string, []datapath.HostGWPeer) error
 	initialize func(context.Context, string) error
 	done       chan struct{}
 }
@@ -40,13 +40,12 @@ func nodeEventHandler(local string, wake chan<- struct{}) cache.ResourceEventHan
 		default:
 		}
 	}
-	selectedIP := func(node *core.Node) net.IP { return hostGWPeer(node).IP }
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { trigger() },
 		DeleteFunc: func(any) { trigger() },
 		UpdateFunc: func(oldObj, newObj any) {
 			old, next := oldObj.(*core.Node), newObj.(*core.Node)
-			if old.UID != next.UID || old.Spec.PodCIDR != next.Spec.PodCIDR || (next.Name != local && !selectedIP(old).Equal(selectedIP(next))) {
+			if old.UID != next.UID || old.Spec.PodCIDR != next.Spec.PodCIDR || (next.Name != local && next.Spec.PodCIDR != "" && !ipv4InternalIP(old).Equal(ipv4InternalIP(next))) {
 				trigger()
 			}
 		},
@@ -93,6 +92,13 @@ func (c *NodeController) checkLocal() error {
 	if err != nil {
 		return err
 	}
+	return c.validateLocal(node)
+}
+
+func (c *NodeController) validateLocal(node *core.Node) error {
+	if node == nil {
+		return fmt.Errorf("node %q not found in informer snapshot", c.local)
+	}
 	if !c.network.configured {
 		return nil
 	}
@@ -126,62 +132,41 @@ func (c *NodeController) Initialize(ctx context.Context) error {
 	}
 }
 
+type localNodeStateError struct{ error }
+
 func (c *NodeController) SyncRoutes() error {
+	if c.lister == nil {
+		return localNodeStateError{errors.New("Node informer cache is not synchronized")}
+	}
 	nodes, err := c.lister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("list Nodes from informer cache: %w", err)
 	}
-	podNet, err := subnet.ParseIPv4CIDR("podCIDR", c.network.conf.PodCIDR)
-	if err != nil {
-		return err
-	}
-	localNet, err := subnet.ParseIPv4CIDR("nodeCIDR", c.network.conf.NodeCIDR)
-	if err != nil {
-		return err
-	}
-	podBits, _ := podNet.Mask.Size()
-	type nodeRange struct {
-		name    string
-		network *net.IPNet
-	}
-	ranges := []nodeRange{{name: c.local, network: localNet}}
+	var local *core.Node
 	peers := make([]datapath.HostGWPeer, 0, len(nodes))
 	for _, node := range nodes {
-		if node.Name == c.local || node.Spec.PodCIDR == "" {
-			continue
-		}
-		cidr, err := subnet.ParseIPv4CIDR("remote nodeCIDR", node.Spec.PodCIDR)
-		if err != nil {
-			return fmt.Errorf("node %q: %w", node.Name, err)
-		}
-		bits, _ := cidr.Mask.Size()
-		if bits < podBits || !podNet.Contains(cidr.IP) {
-			return fmt.Errorf("remote nodeCIDR %s is outside podCIDR %s", cidr, podNet)
-		}
-		for _, previous := range ranges {
-			if previous.network.Contains(cidr.IP) || cidr.Contains(previous.network.IP) {
-				return fmt.Errorf("overlapping node CIDRs %s (%s) and %s (%s)", cidr, node.Name, previous.network, previous.name)
-			}
-		}
-		ranges = append(ranges, nodeRange{name: node.Name, network: cidr})
-		peer := hostGWPeer(node)
-		if peer.CIDR != "" && peer.IP != nil {
-			peers = append(peers, peer)
+		if node.Name == c.local {
+			local = node
+		} else if node.Spec.PodCIDR != "" {
+			peers = append(peers, datapath.HostGWPeer{Name: node.Name, CIDR: node.Spec.PodCIDR, IP: ipv4InternalIP(node)})
 		}
 	}
-	if err := c.syncRoutes(c.network.conf, peers); err != nil {
+	if err := c.validateLocal(local); err != nil {
+		return localNodeStateError{err}
+	}
+	if err := c.syncRoutes(c.network.conf, c.local, peers); err != nil {
 		return fmt.Errorf("sync host-gw routes: %w", err)
 	}
 	return nil
 }
 
-func hostGWPeer(node *core.Node) datapath.HostGWPeer {
-	if node != nil && node.Spec.PodCIDR != "" {
-		for _, addr := range node.Status.Addresses {
-			if ip := net.ParseIP(addr.Address).To4(); addr.Type == core.NodeInternalIP && ip != nil {
-				return datapath.HostGWPeer{CIDR: node.Spec.PodCIDR, IP: ip}
+func ipv4InternalIP(node *core.Node) net.IP {
+	for _, addr := range node.Status.Addresses {
+		if addr.Type == core.NodeInternalIP {
+			if ip := net.ParseIP(addr.Address).To4(); ip != nil {
+				return ip
 			}
 		}
 	}
-	return datapath.HostGWPeer{}
+	return nil
 }

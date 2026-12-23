@@ -260,7 +260,8 @@ wait_dial 172.24.0.3 8081 allow
 update_policies 14 <<<"$deny_policy"
 wait_dial 172.24.0.3 8081 drop
 stop_process "${agent_pids[a]}"
-assert_agent_clean a
+assert_agent_resources_removed a
+assert_peer_route_retained a
 table_shape "$a" ip xnet_test_foreign | diff -u "$work/foreign.before" -
 ip netns exec "$a" nft list table inet xnet_policy >/dev/null
 dial 172.24.0.3 8081 drop
@@ -282,7 +283,7 @@ for node in a b; do
     records=$(find "$work/$node.json.policy" -maxdepth 1 -type f -print)
     [[ -z $records ]] || fail 'DEL 或回滚后残留 Endpoint 记录'
 done
-stop_agents_and_assert_clean
+stop_agents_and_cleanup_routes
 clear_service_dnat
 table_shape "$a" ip xnet_test_foreign | diff -u "$work/foreign.before" -
 for node in a b; do

@@ -51,7 +51,7 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 
 推送和部署必须显式指定 `IMAGE`；部署和卸载必须显式指定 `K8S_CONTEXT`。新安装只使用基础数据面时，部署可传 `NETWORK_POLICY=false`。部署不会构建或推送镜像，也不允许原地切换现有 Release 的策略模式。
 
-**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。卸载撤下 XNet 的 CNI 二进制、配置和自有 NAT 表，保留共享的 `ipvlan`、`host-local` 及其他插件。
+**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成。正常退出会撤下 XNet 的 CNI 二进制、配置、设备和自有 NAT 表，保留共享插件、Host-GW 路由和策略表。`make uninstall` 只完成 Helm 阶段：确认 Agent 都已停止后，按[安全停用步骤](docs/network-policy.md#安全停用步骤)在每个目标节点运行同版本 `xnetd cleanup-routes` 并单独处理策略表；只运行 Helm 会留下路由。
 
 ## 开发与测试
 

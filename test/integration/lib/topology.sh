@@ -126,27 +126,54 @@ assert_policy_disabled() {
     assert_no_table "${!node}" inet xnet_policy
 }
 
-assert_agent_clean() {
-    local node=$1 routes
+assert_agent_resources_removed() {
+    local node=$1
     [[ ! -e $work/$node.json ]] || fail 'Agent 退出后残留 subnet.json'
-    routes=$(ip -n "${!node}" route show proto 200)
-    [[ -z $routes ]] || fail 'Agent 退出后残留 Host-GW 路由'
     if ip -n "${!node}" link show dev xnet >/dev/null 2>&1; then fail 'Agent 退出后残留 xnet 接口'; fi
     assert_no_table "${!node}" ip xnet_nat
 }
 
-stop_agents_and_assert_clean() {
+assert_peer_route_retained() {
+    local node=$1
+    case $node in
+        a) route_present "$a" 172.24.1.0/24 192.0.2.102 ;;
+        b) route_present "$b" 172.24.0.0/24 192.0.2.101 ;;
+    esac
+}
+
+clean_and_assert_host_gw_removed() {
+    local ns=$1
+    for _ in 1 2; do
+        timeout 10 ip netns exec "$ns" "$bin_dir/xnetd" cleanup-routes
+        ip -n "$ns" -j -4 route show table main proto 200 | jq -e 'all(.[]; .dst == "default")' >/dev/null
+        ip -n "$ns" -4 route show table main default | grep -F "default via $external_host dev lab-parent"
+    done
+    printf '%s: cleanup-routes 执行两次，非默认受管路由已清除\n' "$ns"
+}
+
+stop_agents_and_cleanup_routes() {
+    local node
     stop_process "${agent_pids[a]}"
     stop_process "${agent_pids[b]}"
-    assert_agent_clean a
-    assert_agent_clean b
+    for node in a b; do
+        assert_agent_resources_removed "$node"
+        assert_peer_route_retained "$node"
+        clean_and_assert_host_gw_removed "${!node}"
+    done
 }
 
 route_present() {
-    ip -n "$1" route show proto 200 exact "$2" | grep -F "via $3 dev lab-parent"
+    ip -n "$1" -j -4 -N route show table main exact "$2" |
+        jq -er --arg dst "$2" --arg via "$3" '
+            [.[] | select((.protocol | tostring) == "200")] | select(length == 1) | .[0] |
+            select(.dst == $dst and .gateway == $via and .dev == "lab-parent" and (.metric // 0) == 0) |
+            "\(.dst) via \(.gateway) dev \(.dev) proto \(.protocol)"'
 }
 
-no_owned_route() { [[ -z $(ip -n "$1" route show proto 200 exact "$2") ]]; }
+no_owned_route() {
+    local routes
+    routes=$(ip -n "$1" -4 route show table main proto 200 exact "$2") && [[ -z $routes ]]
+}
 
 service_dnat() {
     # dstnat is -100; older nft rejects the symbolic priority on OUTPUT.

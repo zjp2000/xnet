@@ -43,30 +43,26 @@ func addDevice(master netlink.Link) error {
 
 // UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和 snat 转发规则。
 // 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
-func UpdateXNetDev(ctx context.Context, conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool, err error) {
+func UpdateXNetDev(ctx context.Context, conf subnet.Config, nodeAddr *net.IPNet) (err error) {
 	script, err := natBatch(conf)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return err
 	}
 	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
-		return false, fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
-	}
-	routesManaged = true
-	if err := CleanHostGWRoutes(); err != nil {
-		return routesManaged, fmt.Errorf("clean previous host-gw routes: %w", err)
+		return fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
 	}
 	if err := ip.EnableIP4Forward(); err != nil {
-		return routesManaged, fmt.Errorf("enable IPv4 forwarding: %w", err)
+		return fmt.Errorf("enable IPv4 forwarding: %w", err)
 	}
 	if err := cleanDevice(); err != nil {
-		return routesManaged, err
+		return err
 	}
 	if err := addDevice(master); err != nil {
-		return routesManaged, fmt.Errorf("create %s device: %w", deviceName, err)
+		return fmt.Errorf("create %s device: %w", deviceName, err)
 	}
 	// A failed NAT transaction leaves the previous table intact; only undo our new device.
 	defer func() {
@@ -76,16 +72,16 @@ func UpdateXNetDev(ctx context.Context, conf subnet.Config, nodeAddr *net.IPNet)
 	}()
 	link, err := netlink.LinkByName(deviceName)
 	if err != nil {
-		return routesManaged, fmt.Errorf("find new %s device: %w", deviceName, err)
+		return fmt.Errorf("find new %s device: %w", deviceName, err)
 	}
 	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: nodeAddr}); err != nil {
-		return routesManaged, fmt.Errorf("set %s address to %s: %w", deviceName, nodeAddr, err)
+		return fmt.Errorf("set %s address to %s: %w", deviceName, nodeAddr, err)
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
-		return routesManaged, fmt.Errorf("bring %s up: %w", deviceName, err)
+		return fmt.Errorf("bring %s up: %w", deviceName, err)
 	}
 	// Let the bounded transaction report whether it committed before deciding what to clean.
-	return routesManaged, applyNAT(context.WithoutCancel(ctx), "configure", script)
+	return applyNAT(context.WithoutCancel(ctx), "configure", script)
 }
 
 func Clean() error {

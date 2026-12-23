@@ -160,10 +160,10 @@ func runLoopWithIntervals(ctx context.Context, nodes *NodeController, network *N
 	}
 	published := network.subnetPublished
 	reconcile := func() error {
-		if err := nodes.checkLocal(); err != nil {
-			return err
-		}
 		if err := nodes.SyncRoutes(); err != nil {
+			if _, fatal := errors.AsType[localNodeStateError](err); fatal {
+				return err
+			}
 			if err.Error() != lastRouteErr {
 				klog.ErrorS(err, "Host-gw route reconciliation failed")
 				lastRouteErr = err.Error()

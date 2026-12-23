@@ -1,212 +1,280 @@
 package datapath
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
-	"sort"
+	"net/netip"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-// XNet reserves protocol 200 in the main routing table to recognize host-gw routes after restart.
+// XNet exclusively owns protocol 200 in IPv4 main, except for default routes.
 const hostGWProtocol netlink.RouteProtocol = 200
 
-type HostGWPeer struct {
-	CIDR string
-	IP   net.IP
+func (r hostGWRoute) netlinkRoute() netlink.Route {
+	return netlink.Route{
+		Dst: &net.IPNet{IP: r.dst.Addr().AsSlice(), Mask: net.CIDRMask(r.dst.Bits(), 32)},
+		Gw:  r.gw.AsSlice(), LinkIndex: r.link, Protocol: hostGWProtocol,
+		Table: unix.RT_TABLE_MAIN, Family: unix.AF_INET, Type: unix.RTN_UNICAST,
+	}
 }
 
-func ipv4Number(ip net.IP) uint32 {
-	ip = ip.To4()
-	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
-}
-
-func hostGWRoutes(conf subnet.Config, linkIndex int, peers []HostGWPeer) ([]netlink.Route, error) {
-	podNet, err := subnet.ParseIPv4CIDR("podCIDR", conf.PodCIDR)
-	if err != nil {
-		return nil, err
-	}
-	localNet, err := subnet.ParseIPv4CIDR("nodeCIDR", conf.NodeCIDR)
-	if err != nil {
-		return nil, err
-	}
-	podBits, _ := podNet.Mask.Size()
-	type peerRoute struct {
-		network    *net.IPNet
-		start, end uint32
-		ip         net.IP
-		local      bool
-	}
-	networks := make([]peerRoute, 0, len(peers)+1)
-	localStart := ipv4Number(localNet.IP)
-	localMask := ipv4Number(net.IP(localNet.Mask))
-	networks = append(networks, peerRoute{network: localNet, start: localStart, end: localStart | ^localMask, local: true})
-	for _, peer := range peers {
-		dst, err := subnet.ParseIPv4CIDR("remote nodeCIDR", peer.CIDR)
-		if err != nil {
-			return nil, err
-		}
-		bits, _ := dst.Mask.Size()
-		if bits < podBits || !podNet.Contains(dst.IP) {
-			return nil, fmt.Errorf("remote nodeCIDR %s is outside podCIDR %s", dst, podNet)
-		}
-		gw := peer.IP.To4()
-		if gw == nil || !gw.IsGlobalUnicast() || podNet.Contains(gw) {
-			return nil, fmt.Errorf("invalid host-gw next hop %s for %s", peer.IP, dst)
-		}
-		start, mask := ipv4Number(dst.IP), ipv4Number(net.IP(dst.Mask))
-		networks = append(networks, peerRoute{network: dst, start: start, end: start | ^mask, ip: gw})
-	}
-	sort.Slice(networks, func(i, j int) bool { return networks[i].start < networks[j].start })
-	for i := 1; i < len(networks); i++ {
-		if networks[i].start <= networks[i-1].end {
-			return nil, fmt.Errorf("overlapping node CIDRs %s and %s", networks[i-1].network, networks[i].network)
-		}
-	}
-	routes := make([]netlink.Route, 0, len(peers))
-	for _, peer := range networks {
-		if peer.local {
-			continue
-		}
-		routes = append(routes, netlink.Route{Dst: peer.network, Gw: peer.ip, LinkIndex: linkIndex, Protocol: hostGWProtocol, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Family: unix.AF_INET})
-	}
-	return routes, nil
-}
-
-type hostGWRouteKey struct {
-	start uint32
-	bits  uint8
-}
-
-func hostGWRouteKeyFor(route netlink.Route) hostGWRouteKey {
-	bits, _ := route.Dst.Mask.Size()
-	return hostGWRouteKey{routeStart(route), uint8(bits)}
-}
-
-func planHostGWRoutes(current, desired []netlink.Route) (add, remove []netlink.Route, err error) {
-	wants := make(map[hostGWRouteKey]netlink.Route, len(desired))
-	ordered := desired
-	for i := 1; i < len(desired); i++ {
-		if routeStart(desired[i-1]) > routeStart(desired[i]) {
-			ordered = append([]netlink.Route(nil), desired...)
-			sort.Slice(ordered, func(i, j int) bool { return routeStart(ordered[i]) < routeStart(ordered[j]) })
-			break
-		}
-	}
-	for _, route := range ordered {
-		if route.Dst == nil {
-			return nil, nil, errors.New("desired host-gw route has empty destination")
-		}
-		if _, bits := route.Dst.Mask.Size(); bits != 32 || len(route.Dst.IP.To4()) != net.IPv4len {
-			return nil, nil, fmt.Errorf("invalid host-gw route destination %v", route.Dst)
-		}
-		wants[hostGWRouteKeyFor(route)] = route
-	}
-	for _, route := range current {
-		if route.Dst == nil {
-			continue
-		}
-		_, maskBits := route.Dst.Mask.Size()
-		if maskBits != 32 || len(route.Dst.IP.To4()) != net.IPv4len {
-			continue
-		}
-		if route.Protocol != hostGWProtocol {
-			if routeConflicts(route, ordered) {
-				return nil, nil, fmt.Errorf("host-gw route conflicts with existing route %s (protocol %d)", route.Dst, route.Protocol)
-			}
-			continue
-		}
-		key := hostGWRouteKeyFor(route)
-		want, ok := wants[key]
-		if ok && route.LinkIndex == want.LinkIndex && route.Gw.Equal(want.Gw) && route.Priority == 0 && route.Scope == want.Scope && route.Type == want.Type && len(route.MultiPath) == 0 {
-			delete(wants, key)
-			continue
-		}
-		remove = append(remove, route)
-	}
-	for _, route := range ordered {
-		if _, ok := wants[hostGWRouteKeyFor(route)]; ok {
-			add = append(add, route)
-		}
-	}
-	return add, remove, nil
-}
-
-func routeStart(route netlink.Route) uint32 {
-	if route.Dst == nil || len(route.Dst.IP.To4()) != net.IPv4len {
-		return 0
-	}
-	return ipv4Number(route.Dst.IP.Mask(route.Dst.Mask))
-}
-
-func routeConflicts(route netlink.Route, desired []netlink.Route) bool {
-	if route.Dst == nil {
-		return false
-	}
-	bits, maskBits := route.Dst.Mask.Size()
-	if maskBits != 32 || len(desired) == 0 {
-		return false
-	}
-	ip := routeStart(route)
-	i := sort.Search(len(desired), func(i int) bool { return routeStart(desired[i]) > ip })
-	if i > 0 {
-		want := desired[i-1]
-		wantBits, _ := want.Dst.Mask.Size()
-		if bits >= wantBits && want.Dst.Contains(route.Dst.IP) {
-			return true
-		}
-	}
-	return false
-}
-
-func desiredHostGWRoutes(conf subnet.Config, peers []HostGWPeer) ([]netlink.Route, error) {
+func SyncHostGWRoutes(conf subnet.Config, local string, peers []HostGWPeer) error {
 	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
-		return nil, fmt.Errorf("find host-gw master %q: %w", conf.MasterInterface, err)
+		return fmt.Errorf("find host-gw master %q: %w", conf.MasterInterface, err)
 	}
-	return hostGWRoutes(conf, master.Attrs().Index, peers)
-}
-
-func SyncHostGWRoutes(conf subnet.Config, peers []HostGWPeer) error {
-	desired, err := desiredHostGWRoutes(conf, peers)
+	desired, err := hostGWRoutes(conf, local, master.Attrs().Index, peers)
 	if err != nil {
 		return err
 	}
-	return syncHostGWRoutes(desired)
+	return syncHostGWRoutes(desired, listMainRoutes, netlink.RouteDel, netlink.RouteReplace, netlink.RouteAdd)
 }
 
-func CleanHostGWRoutes() error { return syncHostGWRoutes(nil) }
+func CleanHostGWRoutes() error { return cleanHostGWRoutes(listMainRoutes, netlink.RouteDel) }
 
-func syncHostGWRoutes(desired []netlink.Route) error {
-	current, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
-	if err != nil {
-		return fmt.Errorf("list main routing table: %w", err)
-	}
-	add, remove, err := planHostGWRoutes(current, desired)
+type routeReader func() ([]netlink.Route, error)
+type routeWriter func(*netlink.Route) error
+
+func cleanHostGWRoutes(read routeReader, del routeWriter) error {
+	plan, err := readHostGWPlan(read, nil)
 	if err != nil {
 		return err
 	}
-	return applyHostGWRoutes(add, remove, netlink.RouteDel, netlink.RouteAdd)
+	deleteErr := applyHostGWRoutes(plan, read, del, nil, nil)
+	plan, err = readHostGWPlan(read, nil)
+	if err != nil {
+		return errors.Join(deleteErr, fmt.Errorf("verify host-gw cleanup: %w", err))
+	}
+	if len(plan.delete) > 0 {
+		return errors.Join(deleteErr, fmt.Errorf("verify host-gw cleanup: %d managed route(s) remain, including %s", len(plan.delete), plan.delete[0].Dst))
+	}
+	return deleteErr
 }
 
-func applyHostGWRoutes(add, remove []netlink.Route, del, addRoute func(*netlink.Route) error) error {
+func syncHostGWRoutes(desired []hostGWRoute, read routeReader, del, replace, add routeWriter) error {
+	plan, err := readHostGWPlan(read, desired)
+	if err != nil {
+		return err
+	}
+	return applyHostGWRoutes(plan, read, del, replace, add)
+}
+
+func readHostGWPlan(read routeReader, desired []hostGWRoute) (routePlan, error) {
+	current, err := read()
+	if err != nil {
+		return routePlan{}, err
+	}
+	return planHostGWRoutes(current, desired)
+}
+
+func applyHostGWRoutes(plan routePlan, read routeReader, del, replace, add routeWriter) error {
 	var deleteErr error
-	for _, route := range remove {
-		if err := del(&route); err != nil && !errors.Is(err, unix.ESRCH) {
-			deleteErr = errors.Join(deleteErr, fmt.Errorf("delete host-gw route %s: %w", route, err))
+	for _, route := range plan.delete {
+		if err := del(route); err != nil && !errors.Is(err, unix.ESRCH) {
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("delete host-gw route %s (metric %d, scope %d, type %d): %w", route, route.Priority, route.Scope, route.Type, err))
 		}
 	}
 	if deleteErr != nil {
 		return deleteErr
 	}
-	for _, route := range add {
-		if err := addRoute(&route); err != nil {
-			return fmt.Errorf("add host-gw route %s: %w", route, err)
+	if len(plan.replace) > 0 {
+		if err := recheckReplacements(plan.replace, read); err != nil {
+			return err
+		}
+	}
+	for _, op := range plan.replace {
+		route := op.new.netlinkRoute()
+		if err := replace(&route); err != nil {
+			return fmt.Errorf("replace host-gw route %s via %s ifindex %d: %w", op.new.dst, op.new.gw, op.new.link, err)
+		}
+	}
+	for _, op := range plan.add {
+		route := op.netlinkRoute()
+		if err := add(&route); err != nil {
+			return fmt.Errorf("add host-gw route %s via %s ifindex %d: %w", op.dst, op.gw, op.link, err)
 		}
 	}
 	return nil
+}
+
+func recheckReplacements(ops []routeReplacement, read routeReader) error {
+	// IPv4 FIB dumps cannot filter on destination; FIB_MATCH returns only the
+	// winning alias. Recheck every exact prefix in one fresh main-table dump.
+	current, err := read()
+	if err != nil {
+		return fmt.Errorf("recheck host-gw replacements: %w", err)
+	}
+	old := make(map[netip.Prefix]*netlink.Route, len(ops))
+	for _, op := range ops {
+		old[op.new.dst] = op.old
+	}
+	for i := range current {
+		r := &current[i]
+		p, err := managedPrefix(r)
+		if err != nil {
+			return err
+		}
+		if want, ok := old[p]; ok {
+			if want == nil || r.Protocol != hostGWProtocol || !ordinaryHostGW(r) || !r.Equal(*want) {
+				return fmt.Errorf("recheck host-gw replacement for %s: route no longer uniquely matches the plan", p)
+			}
+			old[p] = nil
+		}
+	}
+	for _, op := range ops {
+		if old[op.new.dst] != nil {
+			return fmt.Errorf("recheck host-gw replacement for %s: planned route disappeared", op.new.dst)
+		}
+	}
+	return nil
+}
+
+func listMainRoutes() ([]netlink.Route, error) {
+	const operation = "list IPv4 main routing table"
+	socket, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	defer socket.Close()
+	if err := socket.SetSendTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	if err := socket.SetReceiveTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	if err := unix.SetsockoptInt(socket.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1); err != nil {
+		return nil, fmt.Errorf("%s: enable kernel table filtering: %w", operation, err)
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: socket}}
+	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: unix.AF_INET, Table: unix.RT_TABLE_MAIN}})
+	var routes []netlink.Route
+	var decodeErr error
+	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(msg []byte) bool {
+		route, err := decodeMainRoute(msg)
+		if err != nil {
+			decodeErr = err
+			return false
+		}
+		if route.Dst != nil {
+			routes = append(routes, route)
+		}
+		return true
+	})
+	// A fresh namespace may not have an IPv4 main FIB yet.
+	if errors.Is(err, unix.ENOENT) && len(routes) == 0 && decodeErr == nil {
+		return nil, nil
+	}
+	if err := errors.Join(err, decodeErr); err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return routes, nil
+}
+
+// netlink v1.3.1 drops attributes such as RTA_NH_ID and some encapsulations.
+// Retain every supported delete selector; reject managed records we can't round-trip.
+func decodeMainRoute(msg []byte) (netlink.Route, error) {
+	if len(msg) < unix.SizeofRtMsg {
+		return netlink.Route{}, errors.New("short route message")
+	}
+	h := nl.DeserializeRtMsg(msg)
+	if h.Family != unix.AF_INET || h.Table != unix.RT_TABLE_MAIN || h.Dst_len == 0 || h.Flags&unix.RTM_F_CLONED != 0 {
+		return netlink.Route{}, nil
+	}
+	r := netlink.Route{Table: int(h.Table), Family: int(h.Family), Protocol: netlink.RouteProtocol(h.Protocol),
+		Type: int(h.Type), Scope: netlink.Scope(h.Scope), Tos: int(h.Tos), Flags: int(h.Flags)}
+	attrs, err := nl.ParseRouteAttr(msg[h.Len():])
+	if err != nil {
+		return r, err
+	}
+	var unsupported uint16
+	for _, attr := range attrs {
+		switch attr.Attr.Type {
+		case unix.RTA_DST:
+			r.Dst = &net.IPNet{IP: attr.Value, Mask: net.CIDRMask(int(h.Dst_len), 32)}
+		case unix.RTA_TABLE:
+			if len(attr.Value) != 4 || binary.NativeEndian.Uint32(attr.Value) != unix.RT_TABLE_MAIN {
+				return netlink.Route{}, nil
+			}
+		default:
+			if r.Protocol != hostGWProtocol {
+				continue
+			}
+			switch attr.Attr.Type {
+			case unix.RTA_GATEWAY:
+				r.Gw = attr.Value
+			case unix.RTA_PREFSRC:
+				r.Src = attr.Value
+			case unix.RTA_OIF, unix.RTA_PRIORITY, unix.RTA_FLOW:
+				if len(attr.Value) != 4 {
+					unsupported = attr.Attr.Type
+					continue
+				}
+				value := int(binary.NativeEndian.Uint32(attr.Value))
+				switch attr.Attr.Type {
+				case unix.RTA_OIF:
+					r.LinkIndex = value
+				case unix.RTA_PRIORITY:
+					r.Priority = value
+				case unix.RTA_FLOW:
+					r.Realm = value
+				}
+			case unix.RTA_MULTIPATH:
+				r.MultiPath, err = decodeRouteHops(attr.Value)
+				if err != nil {
+					return r, fmt.Errorf("managed host-gw route %v/%d: %w", r.Dst, h.Dst_len, err)
+				}
+			default:
+				unsupported = attr.Attr.Type
+			}
+		}
+	}
+	if r.Dst == nil || r.Dst.Mask == nil || len(r.Dst.IP) != net.IPv4len {
+		return r, fmt.Errorf("invalid IPv4 destination for route %s/%d (protocol %d)", r.Dst, h.Dst_len, r.Protocol)
+	}
+	if r.Protocol == hostGWProtocol {
+		if unsupported != 0 || h.Src_len != 0 || r.Priority < 0 || r.Realm < 0 || r.LinkIndex < 0 ||
+			(r.Gw != nil && len(r.Gw) != net.IPv4len) || (r.Src != nil && len(r.Src) != net.IPv4len) ||
+			(len(r.MultiPath) > 0 && (r.Gw != nil || r.LinkIndex != 0)) ||
+			(r.Type == unix.RTN_UNICAST && r.LinkIndex == 0 && len(r.MultiPath) == 0) {
+			return r, fmt.Errorf("cannot safely identify managed host-gw route %s (attribute %d)", r.Dst, unsupported)
+		}
+	}
+	return r, nil
+}
+
+func decodeRouteHops(data []byte) ([]*netlink.NexthopInfo, error) {
+	var hops []*netlink.NexthopInfo
+	for len(data) >= unix.SizeofRtNexthop {
+		h := nl.DeserializeRtNexthop(data)
+		size := int(h.RtNexthop.Len)
+		if size < unix.SizeofRtNexthop || size > len(data) || size%4 != 0 || h.Ifindex <= 0 {
+			break
+		}
+		hop := &netlink.NexthopInfo{LinkIndex: int(h.Ifindex), Hops: int(h.Hops), Flags: int(h.Flags)}
+		attrs, err := nl.ParseRouteAttr(data[unix.SizeofRtNexthop:size])
+		if err != nil {
+			return nil, err
+		}
+		for _, attr := range attrs {
+			if attr.Attr.Type != unix.RTA_GATEWAY || len(attr.Value) != net.IPv4len {
+				return nil, fmt.Errorf("unsupported multipath attribute %d", attr.Attr.Type)
+			}
+			hop.Gw = attr.Value
+		}
+		hops = append(hops, hop)
+		data = data[size:]
+	}
+	if len(data) != 0 || len(hops) == 0 {
+		return nil, errors.New("invalid multipath nexthops")
+	}
+	return hops, nil
 }

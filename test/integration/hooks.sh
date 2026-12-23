@@ -61,5 +61,5 @@ ip -n "$ext" route add 172.24.0.0/24 via 192.0.2.101
 probe "$a" input 'ip saddr 192.0.2.1 ip daddr 172.24.0.3 tcp dport 8081' 172.24.0.3 8081 "$ext"
 clear_service_dnat
 remove_baseline_pods
-stop_agents_and_assert_clean
+stop_agents_and_cleanup_routes
 printf '通过：IPvLAN L3S 的 nftables 策略挂点验证\n'

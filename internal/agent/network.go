@@ -14,10 +14,10 @@ import (
 
 // NodeNetwork owns local networking and the files published to CNI.
 type NodeNetwork struct {
-	conf                                       subnet.Config
-	subnetFile                                 string
-	cni                                        *CNIInstaller
-	configured, routesManaged, subnetPublished bool
+	conf                        subnet.Config
+	subnetFile                  string
+	cni                         *CNIInstaller
+	configured, subnetPublished bool
 }
 
 func NewNodeNetwork(conf subnet.Config, subnetFile string, installCNI bool) *NodeNetwork {
@@ -40,8 +40,7 @@ func (n *NodeNetwork) initialize(ctx context.Context, nodeCIDR string) error {
 	if err := removeFile(n.subnetFile); err != nil {
 		return err
 	}
-	n.routesManaged, err = datapath.UpdateXNetDev(ctx, n.conf, nodeAddr)
-	if err != nil {
+	if err := datapath.UpdateXNetDev(ctx, n.conf, nodeAddr); err != nil {
 		return err
 	}
 	n.configured = true
@@ -72,9 +71,6 @@ func (n *NodeNetwork) Cleanup() (err error) {
 	}
 	if n.configured {
 		err = errors.Join(err, datapath.Clean())
-	}
-	if n.routesManaged {
-		err = errors.Join(err, datapath.CleanHostGWRoutes())
 	}
 	if n.cni != nil {
 		err = errors.Join(err, n.cni.CleanupBinary())

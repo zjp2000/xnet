@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,6 +19,24 @@ import (
 
 	"github.com/zjp2000/xnet/internal/agent"
 )
+
+func TestCleanupRoutesCommand(t *testing.T) {
+	t.Setenv("XNET_INSTALL_CNI", "invalid so startup parsing must not run")
+	for _, tc := range []struct {
+		args        []string
+		err         error
+		code, calls int
+	}{
+		{nil, nil, 0, 1}, {nil, errors.New("list failed"), 1, 1},
+		{[]string{"--help"}, nil, 0, 0}, {[]string{"extra"}, nil, 2, 0},
+		{[]string{"--help", "extra"}, nil, 2, 0}, {[]string{"-kubeconfig-file=/tmp/unused"}, nil, 2, 0},
+	} {
+		calls := 0
+		if got := run(slices.Concat([]string{"cleanup-routes"}, tc.args), func() error { calls++; return tc.err }); got != tc.code || calls != tc.calls {
+			t.Errorf("args %v: exit %d calls %d, want %d/%d", tc.args, got, calls, tc.code, tc.calls)
+		}
+	}
+}
 
 func writeTestKubeconfig(t *testing.T, server string) string {
 	t.Helper()

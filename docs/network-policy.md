@@ -79,7 +79,7 @@ Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重�
 3. Agent 校验 Pod 身份与安全配置，安装 Pod 侧和主机侧规则，再确认本次票据。CNI 只有匹配到确认才返回成功。
 4. 未确认、被拒绝、或等待超时（15 秒）会使 ADD 失败，并按[回滚顺序](architecture.md#cni-add-与回滚)清理。不就绪不会静默切为无策略。
 
-Integration 检查新 Pod 首次流量和命中的拒绝计数器；Kubernetes E2E 只能从容器入口起持续探测，不能观察 CNI ADD 内的全部窗口。API 短暂断连时沿用最后成功应用的规则；Agent 正常停止或崩溃也不主动清空规则。已有 Pod 可能因路由或 NAT 退出清理而中断，不能把保留策略理解为保证网络不中断。
+Integration 检查新 Pod 首次流量和命中的拒绝计数器；Kubernetes E2E 只能从容器入口起持续探测，不能观察 CNI ADD 内的全部窗口。API 短暂断连时沿用最后成功应用的规则；Agent 正常停止或崩溃也不主动清空规则。Agent 不会因退出主动清空 Host-GW 路由，但设备、NAT 清理或父接口变化仍可能中断已有 Pod 的通信。
 
 ## 策略示例
 
@@ -117,7 +117,21 @@ sudo nsenter --net="$NETNS" -- nft -a list table inet xnet_policy
 
 ### 安全停用步骤
 
-1. 停止向相关节点调度工作负载，停止或迁出使用 XNet 的 Pod（包括节点上依赖 XNet 的系统 Pod）。等待 kubelet 完成 DEL，核对 Endpoint、委托缓存和对应 IPAM 租约已撤下。不要先删除 CNI 文件。
-2. 执行 `make uninstall K8S_CONTEXT=xnet-test`（非默认 Release 或 Namespace 时传 `HELM_RELEASE`、`NAMESPACE`），确认 Agent 都已正常退出。核对节点不存在 XNet 的 CNI 配置、接口、路由和 `ip xnet_nat` 表；离线或强制终止过的节点必须单独检查。
-3. 策略会保留宿主机表。确认本机无业务 Pod、Agent 已停后，在相关节点检查并仅删除 `sudo nft delete table inet xnet_policy` 对应的自有表。登记目录为空时可用 `rmdir` 删除；非空时先查明相应 DEL 状态，不清空全局 ruleset 或 IPAM 目录。
-4. 如需更改开关，确认停用完成后以目标配置重新部署，再创建 Pod。不要在既有工作负载运行时切换。
+1. 记录所有运行过 XNet 的节点和镜像（建议记录镜像摘要），在节点预留同版本 `xnetd` 或缓存镜像。停止向相关节点调度，回收或迁出使用 XNet 的 Pod（包括系统 Pod），确认 kubelet 已完成 CNI DEL、Endpoint 和委托缓存已撤下、IPAM 租约已释放。不要先删 CNI 文件。
+2. 执行 `make uninstall K8S_CONTEXT=xnet-test`（非默认 Release 或 Namespace 时传 `HELM_RELEASE`、`NAMESPACE`），确认每个目标节点的 Agent 都已停止，不会重写路由。**这只完成 Helm 阶段**，也不要依赖 SIGTERM 或仅执行 `helm uninstall` 来回收路由。把不可达或无法确认停止的节点列为待处理。
+3. 在**每个目标节点的宿主机网络命名空间**执行 `sudo ip -4 route show table main proto 200`，确认协议号由 XNet 独占；归属有疑问时停止自动清理并人工核对。确认后选用以下一个命令。不要在管理机直接运行：
+
+   ```bash
+   # 节点上事先保留的同版本二进制
+   sudo /path/to/xnetd cleanup-routes
+
+   # 支持 Docker 的节点：使用已缓存的同版本镜像，不拉取镜像
+   sudo docker run --rm --pull=never --network host --cap-drop ALL --cap-add NET_ADMIN \
+     --entrypoint /bin/xnetd "$XNET_IMAGE" cleanup-routes
+
+   sudo ip -4 route show table main proto 200
+   ```
+
+   命令无需 kubeconfig、默认网关、节点名或 CNI 配置，只删除并复查本命名空间 IPv4 main 表的非默认 protocol 200 路由。其他路由和设备、NAT、CNI、策略都不动。查询失败、存在无法安全识别的条目或清理后仍残留时返回非零；记录未完成节点，排除问题后可重复执行。**不要执行 `ip route flush table main`。**
+4. 核对节点的 XNet 接口、CNI 文件和 `ip xnet_nat` 表，强制终止或离线的节点单独检查。确认无业务 Pod 且 Agent 已停止后，检查并仅用 `sudo nft delete table inet xnet_policy` 删除自有策略表。登记目录为空时可用 `rmdir` 删除；非空先查 DEL 状态，不清空全局 ruleset 或 IPAM 目录。共享插件和 kube-proxy 保留。
+5. 如需更改开关，停用完成后按目标配置重新部署，再创建 Pod。旧版 Agent 退出可能仍会清路由；升级混跑或回退前先在隔离环境验证相应版本的行为，不要把回退当作无中断操作。

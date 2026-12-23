@@ -51,5 +51,6 @@ case $1 in
     uninstall)
         echo '请确认已停止依赖 XNet 的 Pod 并完成 CNI DEL；策略停用步骤见 docs/network-policy.md。' >&2
         helm uninstall "$HELM_RELEASE" "${scope[@]}" --cascade foreground --wait --timeout "$HELM_TIMEOUT"
+        echo 'Helm 阶段完成。确认 Agent 停止后，仍须按 docs/network-policy.md 在每个目标节点运行 xnetd cleanup-routes 并单独清理策略表。' >&2
         ;;
 esac

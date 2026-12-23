@@ -26,7 +26,7 @@ flowchart LR
 
 ## Agent 生命周期
 
-`xnetd` 只通过 Kubernetes 启动。从 `kube-system/kubeadm-config` 读取 PodCIDR、ServiceCIDR，并按 `NODE_NAME`（未设置则用当前主机名）查找 Node，读取 `spec.podCIDR`。未指定父接口时从 IPv4 默认路由查找。
+`xnetd` 的 Agent 模式依赖 Kubernetes；独立的 `cleanup-routes` 命令不访问 API。从 `kube-system/kubeadm-config` 读取 PodCIDR、ServiceCIDR，并按 `NODE_NAME`（未设置则用当前主机名）查找 Node，读取 `spec.podCIDR`。未指定父接口时从 IPv4 默认路由查找。
 
 ```mermaid
 flowchart TD
@@ -46,15 +46,15 @@ flowchart TD
     Stable --> Cleanup["取消并等待后台任务 → 按归属清理资源"]
 ```
 
-Node Informer handler 只过滤和发送容量为 1 的唤醒通知。首次缓存同步后和每次协调时均从 Lister 读取最新快照；远端缺 PodCIDR 或 IPv4 InternalIP 暂不生成路由，非法 CIDR、重叠网段及外部主表路由冲突会使整轮规划零写入。路由按 main 表 protocol 200 管理，差异协调只增删变化项，不先清空再重建。每 30 秒校准内核状态；失败保留进程与已发布配置，约 5 秒后重读内核重算。持续远端冲突会阻止整批本轮更新，解除后再全量收敛。初始化/首轮失败不发布；本地 PodCIDR 初始化后消失或变化则退出，不热切换。
+Node Informer handler 只过滤和发送容量为 1 的唤醒通知。每轮从 Lister 读取完整快照，将其交给数据面一次性解析、排序和校验；同一份快照也核对本地 Node 与已配置的 PodCIDR。空 CIDR 的远端跳过，有 CIDR 但未选到 IPv4 InternalIP 的远端仍参与网段校验，其旧受管路由在合法同步中撤销。非法 CIDR、重叠、非法下一跳或外部冲突会使规划零写入。首轮成功才进入后续发布流程；首轮失败按原路径退出，已做的写入不回滚。运行时远端错误约 5 秒后重读内核重算；没有 Node 事件时也每 30 秒校准。本地 Node 或 PodCIDR 丢失、CIDR 变化则退出，不热切换。
 
-规划需对本地和远端 CIDR 做范围检查，对 10、100、1000 个远端节点的纯内存工作按全量快照执行；这是预期的规模成本，基准不包含 Netlink。Agent 的单一事件循环独占设备、路由和文件写入；策略协程只持有配置副本。策略的 Informer 预热现在从本机网络初始化和首次路由成功后开始，因此网络就绪更早，但策略缓存预热不再与网络初始化并行。
+Agent 的单一事件循环负责路由写入，不保存路由缓存或失败计划。策略协程只持有配置副本；策略 Informer 从本机网络初始化和首次路由成功后才开始预热。内核归属、替换条件和排障见[数据面](datapath.md)，内存基准见[开发指南](development.md#host-gw-基准)。
 
 Agent 仅在启动时校验依赖：对宿主机已有的普通可执行插件文件发送 CNI `VERSION`，要求支持 1.0.0。缺失时从镜像的 `/opt/xnet/cni` 复制并校验，再原子发布且不覆盖已有文件。不兼容、无法执行或超时均停止初始化。两个依赖就绪后才原子替换 XNet 二进制。
 
 设备、地址、NAT 和首次路由都就绪后，以原子替换发布 `subnet.json`；启用策略时还须等到策略初次同步且宿主机规则下发成功。最后按安装开关原子发布 conflist，避免运行时先看到新配置、而插件或节点状态还未就绪。NAT 批次失败时不发布配置，撤销本次创建的设备，但不删除事务前已有的 NAT 表。
 
-收到退出信号或首个致命错误后，Agent 取消共享上下文，等待 Node Informer 与 Policy 协程完全退出，再按资源归属撤下本实例已发布的 conflist 和 subnet，清理设备、`ip xnet_nat` 和已接管的 Host-GW 路由，最后删除本实例安装的 XNet 二进制。逐项清理即使有失败仍继续并汇总错误。共享插件与 nftables 策略表保留；XNet 不操作 `ip kube-proxy`。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
+收到退出信号或首个致命错误后，Agent 取消上下文，等 Node Informer 与 Policy 协程退出，再按归属撤下本实例发布的 conflist 和 subnet，清理设备与 `ip xnet_nat`，最后删除本实例安装的 XNet 二进制；清理错误仍会汇总。共享插件、nftables 策略表及 Host-GW 路由不清空，XNet 不操作 `ip kube-proxy`。SIGKILL 会跳过上述清理。新 Agent 首轮接管正确路由、修复漂移并撤销已确认过期的路由。设备重建、NAT 清理、父接口变化仍可能中断通信；长期离线的 Agent 留下的路由可能过时。Helm 卸载后须[逐节点显式清理](network-policy.md#安全停用步骤)。
 
 ## CNI ADD 与回滚
 

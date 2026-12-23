@@ -29,7 +29,7 @@ run_case() {
 
 stop_case() {
     stop_process "${agent_pids[a]}"
-    assert_agent_clean a
+    assert_agent_resources_removed a
     assert_foreign
 }
 
@@ -113,11 +113,52 @@ ip netns exec "$a" nft delete table inet xnet_policy
 rmdir "$work/a.json.policy"
 run_case
 stop_case
-# A route conflict is discovered after NAT was committed: now cleanup must remove the table.
+# Reject invalid remote data (including a missing InternalIP) without losing old routes.
+cp -- "$work/nodes.with-peer" "$work/nodes.json"
+ip -n "$a" -4 route add 172.24.1.0/24 via 192.0.2.102 dev lab-parent proto 200
+ip -n "$a" -4 route add 172.24.2.0/24 proto 200 \
+    nexthop via 192.0.2.102 dev lab-parent weight 1 nexthop via 192.0.2.1 dev lab-parent weight 2
+ip -n "$a" -4 route add 172.24.3.0/24 via 192.0.2.102 dev lab-parent proto 200 metric 7
+ip -n "$a" -4 route show table main proto 200 >"$work/owned.before"
+jq '(.items[] | select(.metadata.name == "b")) |= (.spec.podCIDR = "bad" | .status.addresses = [])' \
+    "$work/nodes.with-peer" >"$work/nodes.new"
+mv -- "$work/nodes.new" "$work/nodes.json"
+reject 'nodeCIDR must be an IPv4 CIDR'
+assert_agent_resources_removed a
+ip -n "$a" -4 route show table main proto 200 | diff -u "$work/owned.before" -
+
+# Conflicts must prevent every route write, even deletion of stale entries.
 mv -- "$work/nodes.with-peer" "$work/nodes.json"
-ip -n "$a" route add 172.24.1.0/24 via 192.0.2.1 proto static
+ip -n "$a" -4 route add 172.24.1.0/24 via 192.0.2.1 proto static metric 99
 reject 'host-gw route conflicts with existing route'
-assert_agent_clean a
-ip -n "$a" route show proto static exact 172.24.1.0/24 | grep -F 'via 192.0.2.1 dev lab-parent'
+assert_agent_resources_removed a
+ip -n "$a" -4 route show table main proto 200 | diff -u "$work/owned.before" -
+ip -n "$a" -4 route show proto static exact 172.24.1.0/24 | grep -F 'via 192.0.2.1 dev lab-parent'
+ip -n "$a" -4 route del 172.24.1.0/24 via 192.0.2.1 proto static metric 99
+
+run_case -master-interface=lab-parent
+assert_peer_route_retained a
+no_owned_route "$a" 172.24.2.0/24
+no_owned_route "$a" 172.24.3.0/24
+stop_case
+printf 'TERM 后：'
+assert_peer_route_retained a
+run_case
+assert_peer_route_retained a
+stop_case
+
+# The live kernel must replace an incorrect same-prefix gateway; unit tests count writes.
+ip -n "$a" -4 route replace 172.24.1.0/24 via 192.0.2.1 dev lab-parent proto 200
+route_present "$a" 172.24.1.0/24 192.0.2.1
+run_case
+printf '修复错误下一跳：'
+assert_peer_route_retained a
+stop_case
+
+ip -n "$a" -4 route add table 123 172.24.8.0/24 via 192.0.2.1 dev lab-parent proto 200
+ip -n "$a" -4 route add default via 192.0.2.1 dev lab-parent proto 200 metric 99
+clean_and_assert_host_gw_removed "$a"
+ip -n "$a" -4 route show table 123 proto 200 exact 172.24.8.0/24 | grep -F 'via 192.0.2.1 dev lab-parent'
+ip -n "$a" -4 route show table main proto 200 exact 0.0.0.0/0 | grep -F 'default via 192.0.2.1 dev lab-parent metric 99'
 assert_foreign
-printf '通过：Kubernetes 启停、父接口发现、外部资源保护、策略切换、原子 NAT 和失败恢复\n'
+printf '通过：Kubernetes 启停、路由接管与显式清理、外部资源保护、策略切换、原子 NAT 和失败恢复\n'

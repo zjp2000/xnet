@@ -76,7 +76,7 @@ deploy: ## Helm 安装或升级（必须指定 IMAGE、K8S_CONTEXT，会修改�
 	@$(require-image)
 	bash hack/helm-release.sh deploy
 
-uninstall: ## Helm 卸载（必须指定 K8S_CONTEXT；请先按文档停用，修改集群）
+uninstall: ## 仅 Helm 卸载（需 K8S_CONTEXT；按文档停用后，仍须逐节点清理路由和策略）
 	bash hack/helm-release.sh uninstall
 
 help: ## 列出可用命令

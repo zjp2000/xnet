@@ -54,7 +54,15 @@ wait_until 10 'Node 删除路由' no_owned_route "$a" 172.24.3.0/24
 nat_after=$(nat_packets "$a")
 [[ $nat_before == "$nat_after" ]] || fail 'Node 事件重建了 NAT 规则'
 
+ip -n "$a" -4 route del 172.24.1.0/24 via 192.0.2.102 dev lab-parent proto 200
+wait_until 75 '无 Node 事件的周期修复' route_present "$a" 172.24.1.0/24 192.0.2.102
+printf '无 Node 事件的周期修复：'
+assert_peer_route_retained a
+check_ping "$pa" 172.24.1.2
+
 stop_process "${agent_pids[a]}" KILL 137
+printf 'KILL 后：'
+assert_peer_route_retained a
 start_agent a -network-policy=false
 route_present "$a" 172.24.1.0/24 192.0.2.102
 ip -n "$a" -j -4 addr show dev xnet | jq -e '.[0].addr_info | length == 1 and .[0].local == "172.24.0.1"' >/dev/null
@@ -103,5 +111,5 @@ done
 
 remove_baseline_pods
 assert_rollback
-stop_agents_and_assert_clean
+stop_agents_and_cleanup_routes
 printf '通过：IPvLAN L3S、Host-GW、SNAT、异常恢复及 CNI 生命周期\n'
