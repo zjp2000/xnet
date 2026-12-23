@@ -6,7 +6,15 @@ set -euo pipefail
 peer_cgi='addr=${REMOTE_ADDR#\[}; addr=${addr%\]}; printf "Content-Type: text/plain\r\n\r\n%s\n" "${addr#::ffff:}"'
 
 fail() { printf '[FAIL] %s: %s\n' "$phase" "$*" >&2; exit 1; }
-stage() { phase=$*; printf '\n[E2E] %s\n' "$phase"; }
+stage_elapsed() {
+    if (( timing )); then printf '[TIME] stage="%s" elapsed=%ss\n' "$phase" "$((SECONDS - stage_started))" >&2; fi
+}
+
+stage() {
+    stage_elapsed
+    phase=$* stage_started=$SECONDS
+    printf '\n[E2E] %s\n' "$phase"
+}
 
 # Wait in the shell so INT/TERM/HUP can stop a long-running subprocess before cleanup.
 run_timed() {
@@ -30,18 +38,30 @@ k() {
         if (( limit < request_limit )); then request_limit=$limit; fi
     fi
     [[ -s $KUBECONFIG ]] || return 1
-    timeout -k 2s "${limit}s" kubectl --kubeconfig="$KUBECONFIG" --context="$kind_context" \
-        --request-timeout="${request_limit}s" "$@"
+    local -a cmd=(timeout -k 2s "${limit}s" kubectl --kubeconfig="$KUBECONFIG" --context="$kind_context"
+        --request-timeout="${request_limit}s" "$@")
+    if [[ -n ${probe_dir:-} ]]; then
+        local rc=0
+        starting_probe_command=1
+        "${cmd[@]}" &
+        command_pid=$!
+        starting_probe_command=0
+        if (( probe_term )); then exit 143; fi
+        wait "$command_pid" || rc=$?
+        command_pid=''
+        return "$rc"
+    fi
+    "${cmd[@]}"
 }
 
 await() {
-    local seconds=$1 what=$2 start=$SECONDS wait_deadline
+    local seconds=$1 what=$2 start=$SECONDS wait_deadline attempt_log=${probe_dir:-$work}/last-attempt.log
     shift 2
     wait_deadline=$((SECONDS + seconds))
     while true; do
-        if "$@" >"$work/last-attempt.log" 2>&1; then return 0; fi
+        if "$@" >"$attempt_log" 2>&1; then return 0; fi
         if (( SECONDS + 1 >= wait_deadline )); then
-            tail -n 15 "$work/last-attempt.log" >&2
+            tail -n 15 "$attempt_log" >&2
             fail "等待 $what 超时（$((SECONDS-start))s）"
         fi
         sleep 0.5
@@ -61,7 +81,7 @@ pod_ready() {
 
 pod_ip() { k -n "$1" get pod "$2" -o json | jq -er '.status.podIP'; }
 
-create_pod() {
+submit_pod() {
     local ns=$1 pod=$2 node=$3 role=$4 kind=$5 target=${6:-} port=${7:-8081}
     local image command net=false ports='[]' readiness='null'
     case $kind in
@@ -101,25 +121,42 @@ create_pod() {
             .spec.containers[0] |= (.image = $image | .imagePullPolicy = "IfNotPresent" | .command = ["sh","-ec",$command,"--",$target] |
                 .ports = $ports | if $probe == null then . else .readinessProbe = $probe | .command += [$pod,$cgi] end) |
             if $kind == "first" then .spec.initContainers = [(.spec.containers[0] | .name = "init-probe" | .command += ["3"])] else . end' | k -n "$ns" create -f -
+}
+
+wait_pod_ready() {
+    local ns=$1 pod=$2 node=$3
     await 120 "$ns/$pod Ready" pod_ready "$ns" "$pod"
     k -n "$ns" get pod "$pod" -o json | jq -e --arg node "$node" '.spec.nodeName == $node' >/dev/null
 }
 
+create_pod() {
+    submit_pod "$@"
+    wait_pod_ready "$1" "$2" "$3"
+}
+
 # Curl's own status is logged in-band. An exec, DNS, HTTP or refusal error must not count as policy blocking.
 request() {
-    local ns=$1 pod=$2 url=$3 expected=$4 output
-    # The remote shell expands $1 and curl's result on the test Pod.
+    local ns=$1 pod=$2 url=$3 expected=$4 output rc=0 dir=${probe_dir:-$work}
+    # Keep k in this shell so a policy worker can stop and reap its timeout.
     # shellcheck disable=SC2016
-    output=$(k -n "$ns" exec "$pod" -- sh -c '
+    k -n "$ns" exec "$pod" -- sh -c '
+        response=$(mktemp /tmp/xnet-response.XXXXXXXX) || exit 1
+        trap "rm -f -- \"\$response\"" EXIT
         rc=0
-        timing=$(curl --noproxy "*" --connect-timeout 1 --max-time 3 -fsS -o /tmp/xnet-response -w "%{time_connect}" "$1") || rc=$?
+        timing=$(curl --noproxy "*" --connect-timeout 1 --max-time 3 -fsS -o "$response" -w "%{time_connect}" "$1") || rc=$?
         printf "%s:%s\n" "$rc" "$timing"
-        if [ "$rc" -eq 0 ]; then cat /tmp/xnet-response; fi
-    ' -- "$url" 2>"$work/request-error.log") || { cat "$work/request-error.log" >&2; return 1; }
+        if [ "$rc" -eq 0 ]; then cat "$response"; fi
+    ' -- "$url" >"$dir/request-output.log" 2>"$dir/request-error.log" || rc=$?
+    output=$(<"$dir/request-output.log")
+    if (( rc != 0 )); then
+        cat "$dir/request-error.log" >&2
+        printf 'kubectl exec rc=%s, curl rc:time=%s\n' "$rc" "${output%%$'\n'*}" >&2
+        return 1
+    fi
     if [[ $expected == drop ]]; then
-        [[ $output == 28:0.000000 ]] || { cat "$work/request-error.log" >&2; printf '预期 TCP 建连超时，实际 rc:time=%s\n' "${output%%$'\n'*}" >&2; return 1; }
+        [[ $output == 28:0.000000 ]] || { cat "$dir/request-error.log" >&2; printf '预期 TCP 建连超时，实际 rc:time=%s\n' "${output%%$'\n'*}" >&2; return 1; }
     elif [[ ${output%%$'\n'*} != 0:* || ${output#*$'\n'} != "$expected" ]]; then
-        cat "$work/request-error.log" >&2
+        cat "$dir/request-error.log" >&2
         printf '预期后端 %s，实际 rc/响应：%s\n' "$expected" "$output" >&2
         return 1
     fi

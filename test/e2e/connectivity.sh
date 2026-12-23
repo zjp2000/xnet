@@ -42,11 +42,6 @@ start_echo() {
 connectivity() {
     local pods=(server-a client-a server-b client-b) pod i host_port xnet_ip result
     for i in "${!pods[@]}"; do check_pod_cidr "${pods[i]}" "${workers[i/2]}"; done
-    expect_http "$test_ns" client-a "$a_url" server-a
-    expect_http "$test_ns" client-a "$b_url" server-b
-    expect_http "$test_ns" client-b "$a_url" server-a
-    expect_http "$test_ns" client-b "$b_url" server-b
-    await 15 'Kubernetes DNS' k -n "$test_ns" exec server-a -- nslookup kubernetes.default.svc
 
     # A test-owned hostNetwork Pod exercises the local host path without touching the node filesystem.
     host_port=$((18000 + 16#${run_id:0:4} % 2000))

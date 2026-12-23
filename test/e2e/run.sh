@@ -13,11 +13,12 @@ source ./policy.sh
 source ./lifecycle.sh
 
 init_state() {
-    work='' artifacts='' artifacts_id='' log_pid='' command_pid=''
+    work='' artifacts='' artifacts_id='' log_pid='' command_pid='' probe_dir=''
     cluster_attempted=0 nodes_recorded=0 image_attempted=0 image_id='' echo_attempted=0
-    owned_ids=()
+    owned_ids=() policy_pids=()
     declare -gA node_ids=() node_ips=()
     phase=initialization
+    run_started=$SECONDS stage_started=$SECONDS timing=1
     keep=${KEEP_CLUSTER-0}
 }
 
@@ -69,12 +70,13 @@ init_context() {
 }
 
 run_suites() {
-    local name
+    local i name
     local -a selected=("$suite")
     if [[ $suite == all ]]; then selected=(connectivity service policy lifecycle); fi
-    for name in "${selected[@]}"; do
+    for i in "${!selected[@]}"; do
+        name=${selected[i]}
         stage "Running $name tests"
-        refresh_endpoints
+        if (( i > 0 )); then refresh_endpoints; fi
         "$name"
     done
 }

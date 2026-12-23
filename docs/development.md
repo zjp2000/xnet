@@ -150,6 +150,8 @@ make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 
 默认按 `connectivity → service → policy → lifecycle` 串行运行，只创建一次集群。独立 kubeconfig、唯一集群名称和镜像标签与普通部署无关，不使用 `K8S_CONTEXT` 或 `IMAGE`。SNAT 测试从 Pod 请求 kind Docker bridge 上的临时 HTTP CGI 回显容器，校验实际 TCP 对端是对应 Worker 的 eth0 IPv4，不访问公网、不发布宿主机端口。
 
+`[TIME]` 记录各阶段和策略探测组（`local` / `remote` 为预期结果）的秒级耗时；策略组只并行同一策略状态的四条路径，每条阻断路径仍连续验证四次。失败时另列诊断耗时，最后在终端输出清理和总耗时。比较性能时先预热，在同一宿主机、相同镜像配置下用 `time make test-e2e` 串行运行至少三次并取中位数；若要保留成功日志，将终端输出保存到仓库外（用 `tee` 时启用 `pipefail`）。
+
 E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前日志）、kube-proxy 模式和各节点代理日志、节点 `nft -a list ruleset` 和相关表，以及 Pod netns 的规则与路由。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
 
 `KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。若 lifecycle 已正常完成，留下的集群中 XNet 已卸载。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。

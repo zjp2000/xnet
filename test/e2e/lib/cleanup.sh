@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-interrupt() {
-    local rc=$1
-    trap '' INT TERM HUP
+stop_command() {
     if [[ -n $command_pid ]]; then
         kill -TERM "$command_pid" 2>/dev/null || true
         wait "$command_pid" || true
         command_pid=''
     fi
+}
+
+interrupt() {
+    local rc=$1
+    # Defer only until the newly launched worker PID is registered.
+    if (( ${starting_probe:-0} )); then pending_signal=$rc; return; fi
+    trap '' INT TERM HUP
+    stop_command
     exit "$rc"
+}
+
+stop_policy_probes() {
+    local pid
+    for pid in "${policy_pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${policy_pids[@]}"; do wait "$pid" || true; done
+    policy_pids=()
 }
 
 remove_container() {
@@ -55,13 +68,19 @@ finish() {
     trap - EXIT ERR
     trap '' INT TERM HUP
     set +e
+    local cleanup_started=$SECONDS diagnostics_elapsed=0 diagnostics_started
+    if (( ${timing:-0} )); then stage_elapsed; fi
+    stop_policy_probes
     # A signal or partial create may have prevented the normal ownership snapshot.
     if (( cluster_attempted && ! nodes_recorded )); then record_nodes || cleanup_rc=1; fi
     if [[ -n $work && -f $work/kubeconfig ]]; then chmod 600 "$work/kubeconfig" || cleanup_rc=1; fi
     if (( rc != 0 )); then
         printf '[FAIL] %s (exit %s)\n' "$phase" "$rc" >&2
         if (( cluster_attempted )) && current_artifacts; then
+            diagnostics_started=$SECONDS
             collect || printf '[E2E] 部分诊断信息未能采集\n' >&2
+            diagnostics_elapsed=$((SECONDS - diagnostics_started))
+            if (( ${timing:-0} )); then printf '[TIME] diagnostics=%ss\n' "$diagnostics_elapsed" >&2; fi
         fi
     fi
     if [[ $keep == 1 ]] && (( ${#owned_ids[@]} > 0 )); then
@@ -115,5 +134,9 @@ finish() {
         fi
     fi
     if (( rc != 0 )) && current_artifacts; then printf '[E2E] Artifacts: %s\n' "$artifacts"; fi
+    if (( ${timing:-0} )); then
+        printf '[TIME] cleanup=%ss total=%ss exit=%s\n' \
+            "$((SECONDS - cleanup_started - diagnostics_elapsed))" "$((SECONDS - run_started))" "$rc" >&2
+    fi
     exit "$rc"
 }

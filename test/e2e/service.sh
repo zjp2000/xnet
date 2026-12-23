@@ -14,7 +14,18 @@ mixed_backends() {
 }
 
 only_local_backend() {
-    for _ in {1..8}; do request "$test_ns" client-a http://service-mixed:8080/id server-a || return 1; done
+    # shellcheck disable=SC2016
+    k -n "$test_ns" exec client-a -- sh -ec '
+        i=1
+        while [ "$i" -le 8 ]; do
+            rc=0
+            response=$(curl --noproxy "*" -fsS --connect-timeout 1 --max-time 3 http://service-mixed:8080/id) || rc=$?
+            if [ "$rc" -ne 0 ] || [ "$response" != server-a ]; then
+                printf "本地后端检查 #%s: curl rc=%s, backend=%s\n" "$i" "$rc" "$response" >&2
+                exit 1
+            fi
+            i=$((i+1))
+        done'
 }
 
 local_nat_packets() {

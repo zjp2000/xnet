@@ -309,14 +309,37 @@ verify_cluster() {
     printf '[E2E] Cluster: %s; Workers: %s, %s\n' "$cluster_name" "$node_a" "$node_b"
 }
 
+baseline_pods_ready() {
+    k -n "$test_ns" get pods -l "xnet.io/test-run=$run_id" -o json |
+        jq -ers --arg a "$node_a" --arg b "$node_b" '
+        (if length == 1 then .[0].items else [] end // []) as $pods |
+        {"server-a":$a,"server-b":$b,"client-a":$a,"client-b":$b} | to_entries |
+        map(.key as $name | .value as $node |
+            ([$pods[] | select(.metadata.name == $name)][0]) as $pod |
+            if $pod == null then "\($name): missing"
+            else
+                ($pod.spec.nodeName // "") as $actual |
+                ($pod.status.podIP // "") as $ip |
+                ([$pod.status.conditions[]? | select(.type == "Ready") | .status][0] // "<missing>") as $ready |
+                select($pod.metadata.deletionTimestamp != null or $actual != $node or $ip == "" or $ready != "True") |
+                "\($name): node=\($actual) (expected \($node)) Ready=\($ready) IP=\($ip) deleting=\($pod.metadata.deletionTimestamp != null)"
+            end) |
+        if length == 0 then true else (join("\n") + "\n" | halt_error(1)) end'
+}
+
 setup_test_resources() {
     stage 'Creating baseline test resources'
     create_namespace "$test_ns"
-    create_pod "$test_ns" server-a "$node_a" server server
-    create_pod "$test_ns" server-b "$node_b" server server
-    create_pod "$test_ns" client-a "$node_a" client client
-    create_pod "$test_ns" client-b "$node_b" client client
+    submit_pod "$test_ns" server-a "$node_a" server server
+    submit_pod "$test_ns" server-b "$node_b" server server
+    submit_pod "$test_ns" client-a "$node_a" client client
+    submit_pod "$test_ns" client-b "$node_b" client client
+    await 120 '基础 Pod Ready' baseline_pods_ready
     refresh_endpoints
+    verify_baseline_connectivity
+}
+
+verify_baseline_connectivity() {
     expect_http "$test_ns" client-a "$a_url" server-a
     expect_http "$test_ns" client-a "$b_url" server-b
     expect_http "$test_ns" client-b "$a_url" server-a
