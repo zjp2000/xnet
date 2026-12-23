@@ -7,15 +7,17 @@ setup_topology() {
     a=$name-a; b=$name-b; ext=$name-ext
     pa=$name-pa; pa2=$name-pa2; pb=$name-pb; late=$name-late
     for ns in "$a" "$b" "$ext" "$pa" "$pa2" "$pb" "$late"; do new_ns "$ns"; done
+    local_service=172.23.0.10; remote_service=172.23.0.11
+    local_backend=172.24.0.3; remote_backend=172.24.1.2; external_host=192.0.2.1
     ip -n "$ext" link add br0 type bridge
-    ip -n "$ext" addr add 192.0.2.1/24 dev br0
+    ip -n "$ext" addr add "$external_host/24" dev br0
     ip -n "$ext" link set br0 up
     for node in a b; do
         ns=${!node}; host=101; [[ $node == b ]] && host=102
         ip -n "$ns" link add lab-parent type veth peer name "uplink-$node" netns "$ext"
         ip -n "$ns" addr add "192.0.2.$host/24" dev lab-parent
         ip -n "$ns" link set lab-parent up
-        ip -n "$ns" route add default via 192.0.2.1
+        ip -n "$ns" route add default via "$external_host"
         ip -n "$ext" link set "uplink-$node" master br0
         ip -n "$ext" link set "uplink-$node" up
     done
@@ -44,7 +46,7 @@ start_api() {
     ip netns exec "$ext" python3 -u "$repo/test/integration/fixtures/apiserver.py" "$work" >>"$work/apiserver.log" 2>&1 &
     api_pid=$!
     register_pid "$api_pid"
-    wait_until 10 'Kubernetes API fixture' ip netns exec "$ext" python3 -c 'import socket; socket.create_connection(("192.0.2.1",8080),0.2).close()'
+    wait_until 10 'Kubernetes API fixture' ip netns exec "$ext" python3 -c 'import socket, sys; socket.create_connection((sys.argv[1],8080),0.2).close()' "$external_host"
 }
 
 agent_ready() {
@@ -54,24 +56,58 @@ agent_ready() {
         .serviceCIDR == "172.23.0.0/24"' "$work/$node.json"
 }
 
+exec_agent() {
+    local node=$1
+    shift
+    exec ip netns exec "${!node}" env NODE_NAME="$node" NO_PROXY=192.0.2.1 no_proxy=192.0.2.1 "$bin_dir/xnetd" \
+        -kubeconfig-file="$work/kubeconfig" -subnet-file="$work/$node.json" "$@"
+}
+
 start_agent() {
     local node=$1
     shift
     if [[ -e $work/agent-$node.log ]]; then mv -- "$work/agent-$node.log" "$work/agent-$node.previous.log"; fi
-    ip netns exec "${!node}" env NODE_NAME="$node" NO_PROXY=192.0.2.1 no_proxy=192.0.2.1 "$bin_dir/xnetd" \
-        -master-interface=lab-parent "$@" \
-        -kubeconfig-file="$work/kubeconfig" -subnet-file="$work/$node.json" >>"$work/agent-$node.log" 2>&1 &
+    # exec keeps the tracked PID equal to the Agent's, not a wrapper waiting on it.
+    (exec_agent "$node" "$@") >>"$work/agent-$node.log" 2>&1 &
     local pid=$!
     agent_pids[$node]=$pid
     register_pid "$pid"
     wait_until 15 "Agent $node 发布 subnet.json" agent_ready "$node" "$pid"
-    ip -n "${!node}" -j -d link show dev xnet | jq -e '
-        .[0].linkinfo | .info_kind == "ipvlan" and .info_data.mode == "l3s"' >/dev/null
-    local direction
+    local prefix=172.24.0
+    [[ $node != b ]] || prefix=172.24.1
+    ip -n "${!node}" -j -d -4 addr show dev xnet | jq -e --arg addr "$prefix.1" '
+        .[0] | .linkinfo.info_kind == "ipvlan" and .linkinfo.info_data.mode == "l3s" and
+        any(.addr_info[]; .local == $addr and .prefixlen == 24)' >/dev/null
+    ip -n "${!node}" -j route show exact "$prefix.0/24" | jq -e --arg addr "$prefix.1" '
+        any(.[]; .dev == "xnet" and .scope == "link" and .prefsrc == $addr)' >/dev/null
+    assert_nat "${!node}"
+    local direction filters
     for direction in ingress egress; do
-        [[ -z $(ip netns exec "${!node}" tc filter show dev lab-parent "$direction") ]] || fail '不应安装 TC 重定向'
+        filters=$(ip netns exec "${!node}" tc filter show dev lab-parent "$direction")
+        [[ -z $filters ]] || fail '不应安装 TC 重定向'
     done
-    ip netns exec "${!node}" iptables -t nat -S PREROUTING | diff -u <(printf '%s\n' '-P PREROUTING ACCEPT') -
+}
+
+assert_nat() {
+    ip netns exec "$1" nft -j list table ip xnet_nat |
+        jq -e -L "$repo/test/lib" 'include "nat"; xnet_nat_ok' >/dev/null
+}
+
+nat_packets() {
+    ip netns exec "$1" nft -j list table ip xnet_nat |
+        jq -er -L "$repo/test/lib" 'include "nat"; xnet_nat_packets | select(length == 2) | @tsv'
+}
+
+add_foreign_table() {
+    ip netns exec "$1" nft -f - <<'NFT'
+add table ip xnet_test_foreign
+add chain ip xnet_test_foreign postrouting { type nat hook postrouting priority 120; policy accept; }
+add rule ip xnet_test_foreign postrouting ip daddr 198.51.100.77 counter masquerade comment "foreign-rule"
+NFT
+}
+
+table_shape() {
+    ip netns exec "$1" nft -j -s list table "$2" "$3" | jq -S 'del(.. | objects | .handle, .packets, .bytes)'
 }
 
 setup_datapath() {
@@ -87,18 +123,16 @@ assert_policy_disabled() {
     local node=$1
     jq -e 'has("policyDir") | not' "$work/$node.json" >/dev/null
     [[ ! -e $work/$node.json.policy ]] || fail "节点 $node 残留策略目录"
-    if ip netns exec "${!node}" nft list table inet xnet_policy >/dev/null 2>&1; then
-        fail "节点 $node 禁用策略时不应创建规则"
-    fi
+    assert_no_table "${!node}" inet xnet_policy
 }
 
 assert_agent_clean() {
-    local node=$1 rules
+    local node=$1 routes
     [[ ! -e $work/$node.json ]] || fail 'Agent 退出后残留 subnet.json'
-    [[ -z $(ip -n "${!node}" route show proto 200) ]] || fail 'Agent 退出后残留 Host-GW 路由'
+    routes=$(ip -n "${!node}" route show proto 200)
+    [[ -z $routes ]] || fail 'Agent 退出后残留 Host-GW 路由'
     if ip -n "${!node}" link show dev xnet >/dev/null 2>&1; then fail 'Agent 退出后残留 xnet 接口'; fi
-    rules=$(ip netns exec "${!node}" iptables -t nat -S)
-    if grep -Fq XNET-POSTROUTING <<<"$rules"; then fail 'Agent 退出后残留 XNet NAT 规则'; fi
+    assert_no_table "${!node}" ip xnet_nat
 }
 
 stop_agents_and_assert_clean() {
@@ -115,20 +149,54 @@ route_present() {
 no_owned_route() { [[ -z $(ip -n "$1" route show proto 200 exact "$2") ]]; }
 
 service_dnat() {
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.10 -p tcp --dport 8080 -j DNAT --to-destination 172.24.0.3:8081
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p tcp --dport 8080 -j DNAT --to-destination 172.24.1.2:8081
+    # dstnat is -100; older nft rejects the symbolic priority on OUTPUT.
+    ip netns exec "$a" nft -f - <<NFT
+add table ip xnet_test_service
+add chain ip xnet_test_service output { type nat hook output priority -100; policy accept; }
+add rule ip xnet_test_service output ip daddr $local_service tcp dport 8080 dnat to $local_backend:8081
+add rule ip xnet_test_service output ip daddr $remote_service tcp dport 8080 dnat to $remote_backend:8081
+NFT
+}
+
+clear_service_dnat() { ip netns exec "$a" nft delete table ip xnet_test_service; }
+
+# One fresh TCP connection checks the listener, peer address, and exact NAT deltas.
+check_nat_flow() {
+    local from=$1 dst=$2 port=$3 server=$4 peer=$5 want_egress=$6 want_local=$7 bind=${8:-}
+    local before after egress hairpin next_egress next_hairpin src_node=$a
+    [[ $from != "$pb" ]] || src_node=$b
+    before=$(nat_packets "$src_node")
+    IFS=$'\t' read -r egress hairpin <<<"$before"
+    ip netns exec "$from" python3 - "$dst" "$port" "$server $peer" "$bind" <<'PY'
+import socket, sys
+ip, port, expected, bind = sys.argv[1:]
+with socket.create_connection((ip, int(port)), timeout=2, source_address=(bind, 0) if bind else None) as conn:
+    with conn.makefile() as stream:
+        reply = stream.readline().strip()
+    if reply != expected:
+        sys.exit(f"{ip}:{port}: expected {expected!r}, got {reply!r}")
+PY
+    after=$(nat_packets "$src_node")
+    IFS=$'\t' read -r next_egress next_hairpin <<<"$after"
+    (( next_egress - egress == want_egress && next_hairpin - hairpin == want_local )) ||
+        fail "$dst:$port NAT 计数应增加 ($want_egress,$want_local)，实际 $before → $after"
+    printf '  %s:%s → %s，服务端看到 %s；XNet SNAT 增量 (%s,%s)\n' "$dst" "$port" "$server" "$peer" "$want_egress" "$want_local"
 }
 
 listen_tcp() {
     local ns=$1
-    ip netns exec "$ns" python3 -u - >>"$work/$ns.log" 2>&1 <<'PY' &
-import socket
+    ip netns exec "$ns" python3 -u - "$ns" >>"$work/$ns.log" 2>&1 <<'PY' &
+import socket, sys
 with socket.create_server(("0.0.0.0", 8081)) as server:
     print("ready:8081", flush=True)
     while True:
         conn, peer = server.accept()
         with conn:
             print(peer[0], flush=True)
+            try:
+                conn.sendall(f"{sys.argv[1]} {peer[0]}\n".encode())
+            except OSError:
+                pass  # Hook/policy probes may close immediately after connect.
 PY
     register_pid "$!"
     wait_until 10 "$ns TCP 监听端口 8081" grep -x 'ready:8081' "$work/$ns.log"

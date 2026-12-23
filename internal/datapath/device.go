@@ -1,13 +1,13 @@
 package datapath
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"syscall"
 
 	"github.com/containernetworking/plugins/pkg/ip"
-	"github.com/coreos/go-iptables/iptables"
 	"github.com/vishvananda/netlink"
 
 	"github.com/zjp2000/xnet/internal/subnet"
@@ -43,7 +43,14 @@ func addDevice(master netlink.Link) error {
 
 // UpdateXNetDev 根据已校验的配置重建宿主机上的 xnet 接口和 snat 转发规则。
 // 宿主机接口和 Pod 接口挂在同一个父接口上，但分处不同的网络命名空间。
-func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool, err error) {
+func UpdateXNetDev(ctx context.Context, conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool, err error) {
+	script, err := natBatch(conf)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	master, err := netlink.LinkByName(conf.MasterInterface)
 	if err != nil {
 		return false, fmt.Errorf("find master device %q: %w", conf.MasterInterface, err)
@@ -52,26 +59,21 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool,
 	if err := CleanHostGWRoutes(); err != nil {
 		return routesManaged, fmt.Errorf("clean previous host-gw routes: %w", err)
 	}
-	ipt, err := iptables.New()
-	if err != nil {
-		return routesManaged, fmt.Errorf("open iptables: %w", err)
-	}
 	if err := ip.EnableIP4Forward(); err != nil {
 		return routesManaged, fmt.Errorf("enable IPv4 forwarding: %w", err)
 	}
 	if err := cleanDevice(); err != nil {
 		return routesManaged, err
 	}
-	// 后续步骤失败时，清理残留接口和规则，但不恢复旧配置。
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, Clean())
-		}
-	}()
-
 	if err := addDevice(master); err != nil {
 		return routesManaged, fmt.Errorf("create %s device: %w", deviceName, err)
 	}
+	// A failed NAT transaction leaves the previous table intact; only undo our new device.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, cleanDevice())
+		}
+	}()
 	link, err := netlink.LinkByName(deviceName)
 	if err != nil {
 		return routesManaged, fmt.Errorf("find new %s device: %w", deviceName, err)
@@ -82,13 +84,12 @@ func UpdateXNetDev(conf subnet.Config, nodeAddr *net.IPNet) (routesManaged bool,
 	if err := netlink.LinkSetUp(link); err != nil {
 		return routesManaged, fmt.Errorf("bring %s up: %w", deviceName, err)
 	}
-	if err := updateIptables(ipt, conf); err != nil {
-		return routesManaged, fmt.Errorf("configure XNet iptables rules: %w", err)
-	}
-	return routesManaged, nil
+	// Let the bounded transaction report whether it committed before deciding what to clean.
+	return routesManaged, applyNAT(context.WithoutCancel(ctx), "configure", script)
 }
+
 func Clean() error {
-	return errors.Join(cleanDevice(), cleanIptables())
+	return errors.Join(cleanDevice(), applyNAT(context.Background(), "clean", deleteNATBatch))
 }
 
 func GetDefaultGatewayInterface() (string, error) {

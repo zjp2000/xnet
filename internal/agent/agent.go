@@ -9,7 +9,6 @@ import (
 
 	"k8s.io/klog/v2"
 
-	"github.com/zjp2000/xnet/internal/datapath"
 	"github.com/zjp2000/xnet/internal/kube"
 	"github.com/zjp2000/xnet/internal/policy"
 )
@@ -37,31 +36,6 @@ func Run(parent context.Context, opts Options) (err error) {
 		}
 		err = errors.Join(err, network.Cleanup())
 	}()
-
-	if opts.standalone {
-		if opts.InstallCNI {
-			if err := removeFile(opts.SubnetFile); err != nil {
-				return err
-			}
-		}
-		if err := network.prepareCNI(ctx); err != nil {
-			return err
-		}
-		if err := network.initialize(opts.NodeCIDR); err != nil {
-			return err
-		}
-		if err := datapath.SyncHostGWRoutes(network.conf, nil); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := network.publishContext(ctx); err != nil {
-			return err
-		}
-		<-ctx.Done()
-		return context.Cause(ctx)
-	}
 
 	client, err := kube.NewClient(opts.Kubeconfig, cancel)
 	if err != nil {

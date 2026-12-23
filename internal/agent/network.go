@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,7 +28,7 @@ func NewNodeNetwork(conf subnet.Config, subnetFile string, installCNI bool) *Nod
 	return n
 }
 
-func (n *NodeNetwork) initialize(nodeCIDR string) error {
+func (n *NodeNetwork) initialize(ctx context.Context, nodeCIDR string) error {
 	n.conf.NodeCIDR = nodeCIDR
 	_, _, nodeAddr, err := subnet.NetworkInfo(&n.conf)
 	if err != nil {
@@ -39,7 +40,7 @@ func (n *NodeNetwork) initialize(nodeCIDR string) error {
 	if err := removeFile(n.subnetFile); err != nil {
 		return err
 	}
-	n.routesManaged, err = datapath.UpdateXNetDev(n.conf, nodeAddr)
+	n.routesManaged, err = datapath.UpdateXNetDev(ctx, n.conf, nodeAddr)
 	if err != nil {
 		return err
 	}

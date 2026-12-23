@@ -16,10 +16,7 @@ func parseOptions(args []string) (agent.Options, error) {
 	var opts agent.Options
 	flags := flag.NewFlagSet("xnetd", flag.ContinueOnError)
 
-	flags.StringVar(&opts.PodCIDR, "pod-cidr", "", "cluster podCIDR, if not set, use kubeadm-config")
-	flags.StringVar(&opts.ServiceCIDR, "service-cidr", "", "cluster serviceCIDR")
-	flags.StringVar(&opts.NodeCIDR, "node-cidr", "", "node CIDR")
-	flags.BoolVar(&opts.NetworkPolicy, "network-policy", true, "experimental IPv4 nftables NetworkPolicy (default on in Kubernetes, off in Standalone)")
+	flags.BoolVar(&opts.NetworkPolicy, "network-policy", true, "experimental IPv4 nftables NetworkPolicy")
 
 	// Expose verbosity without enabling log file options.
 	klogFlags := flag.NewFlagSet("klog", flag.ContinueOnError)
@@ -40,15 +37,6 @@ func parseOptions(args []string) (agent.Options, error) {
 		if err != nil {
 			return agent.Options{}, fmt.Errorf("invalid XNET_INSTALL_CNI: %w", err)
 		}
-	}
-	policyExplicit := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "network-policy" {
-			policyExplicit = true
-		}
-	})
-	if opts.Standalone() && !policyExplicit {
-		opts.NetworkPolicy = false
 	}
 	return opts, nil
 }

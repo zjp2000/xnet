@@ -20,7 +20,7 @@ import yaml
 kind = yaml.safe_load(Path('test/e2e/kind.yaml').read_text())
 assert kind['kind'] == 'Cluster' and kind['apiVersion'] == 'kind.x-k8s.io/v1alpha4'
 networking = kind['networking']
-assert networking['disableDefaultCNI'] is True and networking['kubeProxyMode'] == 'iptables'
+assert networking['disableDefaultCNI'] is True and networking['kubeProxyMode'] == 'nftables'
 assert networking['ipFamily'] == 'ipv4'
 assert not IPv4Network(networking['podSubnet']).overlaps(IPv4Network(networking['serviceSubnet']))
 assert sorted(node['role'] for node in kind['nodes']) == ['control-plane', 'worker', 'worker']

@@ -7,9 +7,11 @@ XNet 用 IPvLAN L3S 和节点三层路由连接 IPv4 Pod：无需封装，但依
 ```mermaid
 flowchart LR
     API[Kubernetes API] --> N[Node Informer]
+    API --> Cluster[kubeadm-config]
+    Cluster --> A
     API --> P[Pod / Namespace / NetworkPolicy Informer]
     N --> A[NodeController]
-    A --> DP["xnet 接口、Host-GW、iptables"]
+    A --> DP["xnet 接口、Host-GW、ip xnet_nat"]
     A --> S[subnet.json]
     A --> F[10-xnet.conflist]
     CRI["容器运行时"] --> F --> C["xnet: cmdAdd / cmdDel"]
@@ -24,18 +26,15 @@ flowchart LR
 
 ## Agent 生命周期
 
-`xnetd` 在调用 Kubernetes 或接触主机前先校验三个 CIDR 输入：全部未给定走 Kubernetes，`pod-cidr`、`service-cidr`、`node-cidr` 三项齐全走 Standalone，提供一项或两项直接报错。Standalone 关闭策略；显式请求策略会被拒绝。未指定父接口时从 IPv4 默认路由查找。
+`xnetd` 只通过 Kubernetes 启动。从 `kube-system/kubeadm-config` 读取 PodCIDR、ServiceCIDR，并按 `NODE_NAME`（未设置则用当前主机名）查找 Node，读取 `spec.podCIDR`。未指定父接口时从 IPv4 默认路由查找。
 
 ```mermaid
 flowchart TD
-    Start["parseOptions → agent.Run → ValidateAndDefault"] --> Mode{CIDR 输入模式}
-    Mode -->|全空| Kube["Kubernetes Client → kubeadm-config → Node Informer"]
-    Mode -->|三项齐全| Standalone["准备插件 → 本机网络初始化 → 空 Peer 路由协调"]
-    Mode -->|不完整| Error["启动失败，不调用 Kubernetes、不改主机"]
+    Start["解析参数、确定父接口"] --> Kube["Kubernetes Client → kubeadm-config → 确定节点名"]
     Kube --> Prepare["撤下旧 subnet（策略或安装开启）→ 准备插件"]
     Prepare --> Cache["等待 Node handler 缓存同步（最多 2 分钟）"]
     Cache --> CIDR["等待本机 PodCIDR（无两分钟超时）"]
-    CIDR --> Routes["初始化设备 / NAT → 全量路由协调"]
+    CIDR --> Routes["校验 CIDR → 配置设备和地址 → 原子提交 NAT → 首次路由协调"]
     Routes --> Policy{策略开启?}
     Policy -->|是| PolicyRun["受管理的 policy.Run；Node 协调同时运行"]
     PolicyRun --> Ready["首次策略应用成功后关闭 ready"]
@@ -43,7 +42,6 @@ flowchart TD
     Policy -->|否| RecheckLocal["复核上下文和本地 Node"]
     Recheck --> Publish["写 subnet；按安装开关原子发布 conflist"]
     RecheckLocal --> Publish
-    Standalone --> Publish
     Publish --> Stable["Node 事件 + 30 秒校准；失败约 5 秒重试"]
     Stable --> Cleanup["取消并等待后台任务 → 按归属清理资源"]
 ```
@@ -54,9 +52,9 @@ Node Informer handler 只过滤和发送容量为 1 的唤醒通知。首次缓�
 
 Agent 仅在启动时校验依赖：对宿主机已有的普通可执行插件文件发送 CNI `VERSION`，要求支持 1.0.0。缺失时从镜像的 `/opt/xnet/cni` 复制并校验，再原子发布且不覆盖已有文件。不兼容、无法执行或超时均停止初始化。两个依赖就绪后才原子替换 XNet 二进制。
 
-路由就绪后以原子替换发布 `subnet.json`；启用策略时还须等到策略初次同步且宿主机规则下发成功。最后原子发布 conflist，避免运行时先看到新配置、而插件或节点状态还未就绪。
+设备、地址、NAT 和首次路由都就绪后，以原子替换发布 `subnet.json`；启用策略时还须等到策略初次同步且宿主机规则下发成功。最后按安装开关原子发布 conflist，避免运行时先看到新配置、而插件或节点状态还未就绪。NAT 批次失败时不发布配置，撤销本次创建的设备，但不删除事务前已有的 NAT 表。
 
-收到退出信号或首个致命错误后，Agent 取消共享上下文，等待 Node Informer 与 Policy 协程完全退出，再按资源归属撤下本实例已发布的 conflist 和 subnet，清理设备、iptables 与已接管的 Host-GW 路由，最后删除本实例安装的 XNet 二进制。逐项清理即使有失败仍继续并汇总错误。共享插件与 nftables 策略表保留。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
+收到退出信号或首个致命错误后，Agent 取消共享上下文，等待 Node Informer 与 Policy 协程完全退出，再按资源归属撤下本实例已发布的 conflist 和 subnet，清理设备、`ip xnet_nat` 和已接管的 Host-GW 路由，最后删除本实例安装的 XNet 二进制。逐项清理即使有失败仍继续并汇总错误。共享插件与 nftables 策略表保留；XNet 不操作 `ip kube-proxy`。进程被强制杀死时不会执行上述清理，重新启动时按当前 API 和本地状态重建。
 
 ## CNI ADD 与回滚
 

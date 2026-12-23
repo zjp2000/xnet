@@ -1,8 +1,8 @@
 # XNet
 
-XNet 是一个基于 **IPvLAN L3S** 的 Kubernetes CNI 网络插件。它用 Host-GW 路由实现无隧道的跨节点 Pod 通信，用 iptables 做必要的 SNAT，并在宿主机和 Pod 网络命名空间内用 nftables 执行 IPv4 NetworkPolicy。
+XNet 是一个基于 **IPvLAN L3S** 的 Kubernetes CNI 网络插件。它用 Host-GW 路由实现无隧道的跨节点 Pod 通信，用原生 nftables 做 SNAT，并在宿主机和 Pod 网络命名空间内执行 IPv4 NetworkPolicy。
 
-项目处于实验阶段。**Kubernetes 模式默认开启 NetworkPolicy**；没有被策略选中的 Pod 并不因此被默认拒绝。Standalone 仅配置本机数据面，默认关闭策略，也不允许开启。
+项目处于实验阶段。**NetworkPolicy 默认开启**；没有被策略选中的 Pod 并不因此被默认拒绝。可以在新安装时显式关闭策略，基础 SNAT 仍需 nftables。
 
 ## 核心特性
 
@@ -26,15 +26,16 @@ flowchart LR
     IPvlan --> Pod["Pod netns：IPvLAN L3S"]
     CNI --> Registry["Endpoint 登记与 ready 确认"]
     Registry <--> Agent
-    Agent --> Host["节点：IPvLAN / Host-GW / iptables"]
-    Agent --> NFT["宿主机与 Pod 的 nftables 规则"]
+    Agent --> Host["节点：IPvLAN / Host-GW / ip xnet_nat"]
+    Agent --> NFT["宿主机与 Pod：inet xnet_policy（可选）"]
+    Proxy["kube-proxy"] --> Service["节点：ip kube-proxy / Service DNAT"]
 ```
 
 ## 部署前
 
 - 使用专用的 IPv4 Linux kubeadm 测试集群；Node 已分配 `spec.podCIDR`，`kube-system/kubeadm-config` 提供 Pod 和 Service 网段。
 - 节点的 IPv4 InternalIP 必须能经其他节点的父接口直接到达，节点 PodCIDR 互不重叠。XNet 不做隧道或路由传播。
-- 节点需支持 IPvLAN L3S、conntrack、iptables NAT；启用策略还需支持 nftables 与 `setns`。kube-proxy 使用 iptables 模式，需核对容器内外 iptables 后端，并预先在节点启用 IPv4 转发（`net.ipv4.ip_forward=1`）。
+- 使用 Linux 5.13+、支持 IPvLAN L3S、conntrack 和原生 nftables 的节点，并预先启用 IPv4 转发（`net.ipv4.ip_forward=1`）。所有部署都需要可用的 `nft`（镜像内置）；启用策略还需 `setns`。Service 使用原生 nftables kube-proxy，由集群管理员配置；XNet 不读取或修改 kube-proxy 配置。
 - 容器运行时的 CNI 二进制目录应为 `/opt/cni/bin`，配置目录应为 `/etc/cni/net.d`。镜像内置官方 `ipvlan` 和 `host-local`；Helm 部署时 Agent 自动补装缺失插件，复用已有且支持 CNI 1.0.0 的插件。如果已有插件不兼容，Agent 会报错并停止初始化，不会覆盖它。
 - 不能与其他主 CNI 混用。启用策略时，CRI 必须传递 Pod 身份并将 Pod netns 放在 `/run/netns`（或通过 Chart 以相同绝对路径挂载）；所有通过 XNet 接入的容器（包括集群插件）均须满足[安全要求](docs/network-policy.md#权限和安全要求)。
 
@@ -50,7 +51,7 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 
 推送和部署必须显式指定 `IMAGE`；部署和卸载必须显式指定 `K8S_CONTEXT`。新安装只使用基础数据面时，部署可传 `NETWORK_POLICY=false`。部署不会构建或推送镜像，也不允许原地切换现有 Release 的策略模式。
 
-**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。卸载只撤下 XNet 自己安装的 CNI 二进制和配置，保留共享的 `ipvlan`、`host-local` 及其他插件。
+**切换策略模式或卸载前**，先停止调度、回收使用 XNet 的 Pod 并确认 CNI DEL 完成，再按[安全停用步骤](docs/network-policy.md#安全停用步骤)操作。卸载撤下 XNet 的 CNI 二进制、配置和自有 NAT 表，保留共享的 `ipvlan`、`host-local` 及其他插件。
 
 ## 开发与测试
 
@@ -66,7 +67,7 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 
 详细依赖、测试套件、配置和故障排查见[开发与测试指南](docs/development.md)。
 
-`xnetd` 的显式 CIDR 必须全部不传或同时提供 `--pod-cidr`、`--service-cidr`、`--node-cidr`；只提供其中一项或两项会在访问 Kubernetes 或修改主机前报错。三项齐全进入 Standalone 且关闭策略；显式 `--network-policy=true` 与 Standalone 不兼容。
+`xnetd` 只从 Kubernetes 获取 CIDR：集群网段来自 `kubeadm-config`，本节点网段来自 `Node.spec.podCIDR`。本实现面向全新安装，不迁移旧防火墙规则。
 
 ## 已知限制
 

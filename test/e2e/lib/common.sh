@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# BusyBox httpd supplies REMOTE_ADDR to CGI; normalize IPv4-mapped IPv6.
+# shellcheck disable=SC2016
+peer_cgi='addr=${REMOTE_ADDR#\[}; addr=${addr%\]}; printf "Content-Type: text/plain\r\n\r\n%s\n" "${addr#::ffff:}"'
+
 fail() { printf '[FAIL] %s: %s\n' "$phase" "$*" >&2; exit 1; }
 stage() { phase=$*; printf '\n[E2E] %s\n' "$phase"; }
 
@@ -65,7 +69,8 @@ create_pod() {
             image=$E2E_SERVER_IMAGE
             # hostNetwork Pods share the node hostname under containerd. Use the workload's name.
             # shellcheck disable=SC2016
-            command='mkdir -p /tmp/www && printf "%s\n" "$2" >/tmp/www/id &&
+            command='mkdir -p /tmp/www/cgi-bin && printf "%s\n" "$2" >/tmp/www/id &&
+                printf "%s\n" "#!/bin/sh" "$3" >/tmp/www/cgi-bin/ip && chmod +x /tmp/www/cgi-bin/ip &&
                 if [ "$1" = 8081 ]; then httpd -p 8083 -h /tmp/www || exit; fi;
                 exec httpd -f -p "$1" -h /tmp/www'
             ports=$(jq -cn --argjson port "$port" '[{name:"web",containerPort:$port}]')
@@ -87,14 +92,14 @@ create_pod() {
     esac
     k -n "$ns" create --dry-run=client -f "$repo/test/e2e/manifests/pod.yaml" -o json |
         jq --arg pod "$pod" --arg ns "$ns" --arg node "$node" --arg role "$role" --arg image "$image" --arg kind "$kind" \
-            --arg command "$command" --arg target "${target:-$port}" --argjson host "$net" \
+            --arg command "$command" --arg target "${target:-$port}" --arg cgi "$peer_cgi" --argjson host "$net" \
             --argjson labels "$test_labels" --argjson ports "$ports" --argjson probe "$readiness" '
             .metadata |= (.name = $pod | .namespace = $ns | .labels = ($labels + {role:$role,"xnet.io/pod":$pod})) |
             .spec.hostNetwork = $host |
             .spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms =
                 [{matchFields:[{key:"metadata.name",operator:"In",values:[$node]}]}] |
             .spec.containers[0] |= (.image = $image | .imagePullPolicy = "IfNotPresent" | .command = ["sh","-ec",$command,"--",$target] |
-                .ports = $ports | if $probe == null then . else .readinessProbe = $probe | .command += [$pod] end) |
+                .ports = $ports | if $probe == null then . else .readinessProbe = $probe | .command += [$pod,$cgi] end) |
             if $kind == "first" then .spec.initContainers = [(.spec.containers[0] | .name = "init-probe" | .command += ["3"])] else . end' | k -n "$ns" create -f -
     await 120 "$ns/$pod Ready" pod_ready "$ns" "$pod"
     k -n "$ns" get pod "$pod" -o json | jq -e --arg node "$node" '.spec.nodeName == $node' >/dev/null

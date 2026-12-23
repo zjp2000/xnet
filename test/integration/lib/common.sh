@@ -13,14 +13,13 @@ init_test() {
     shift
     (( EUID == 0 )) || fail '需要 root；请在 Linux 测试 VM 运行'
     local tool
-    for tool in ip iptables jq timeout "$@"; do require_command "$tool"; done
+    for tool in ip nft jq timeout "$@"; do require_command "$tool"; done
     [[ -x $bin_dir/xnet && -x $bin_dir/xnetd ]] || fail '请先运行 make build'
     work=$(mktemp -d -t xnet.XXXXXXXX)
     name=${work##*/}
     name=${name,,} # also used as a Kubernetes Pod name
     namespaces=()
     pids=()
-    export XTABLES_LOCKFILE="$work/xtables.lock"
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -44,6 +43,13 @@ new_ns() {
     ip netns add "$1"
     namespaces+=("$1")
     ip -n "$1" link set lo up
+}
+
+assert_no_table() {
+    local ns=$1 family=$2 table=$3
+    ip netns exec "$ns" nft -j list tables |
+        jq -e --arg family "$family" --arg table "$table" '
+            all(.nftables[].table?; .family != $family or .name != $table)' >/dev/null
 }
 
 register_pid() { pids+=("$1"); }
@@ -103,8 +109,7 @@ collect_diagnostics() {
         for cmd in link addr route neigh; do
             ip -n "$ns" -d "$cmd" show >"$dest/$ns/ip-$cmd.txt" 2>&1
         done
-        timeout 3 ip netns exec "$ns" iptables-save >"$dest/$ns/iptables.txt" 2>&1
-        timeout 3 ip netns exec "$ns" nft list ruleset >"$dest/$ns/nftables.txt" 2>&1
+        timeout 3 ip netns exec "$ns" nft -a list ruleset >"$dest/$ns/nftables.txt" 2>&1
     done
     ls -l -- "/var/lib/cni/networks/$name" "$work/cache" "$work/"*.policy >"$dest/ipam-cache-endpoints.txt" 2>&1
 }

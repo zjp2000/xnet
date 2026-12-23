@@ -33,7 +33,7 @@ RUN set -eux; \
         'Copyright 2015 CNI authors. Licensed under the Apache License, Version 2.0.' > /licenses/NOTICE
 
 FROM alpine:3.23
-RUN apk add --no-cache ca-certificates iptables nftables
+RUN apk add --no-cache ca-certificates nftables
 COPY --from=build /src/bin/xnet /src/bin/xnetd /bin/
 COPY --from=cni-plugins /plugins/ /opt/xnet/cni/
 COPY --from=cni-plugins /licenses/ /usr/share/licenses/cni-plugins/

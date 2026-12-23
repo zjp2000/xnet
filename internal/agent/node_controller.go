@@ -25,7 +25,7 @@ type NodeController struct {
 	wake       chan struct{}
 	lister     corelisters.NodeLister
 	syncRoutes func(subnet.Config, []datapath.HostGWPeer) error
-	initialize func(string) error
+	initialize func(context.Context, string) error
 	done       chan struct{}
 }
 
@@ -113,7 +113,7 @@ func (c *NodeController) Initialize(ctx context.Context) error {
 			return err
 		}
 		if node.Spec.PodCIDR != "" {
-			return c.initialize(node.Spec.PodCIDR)
+			return c.initialize(ctx, node.Spec.PodCIDR)
 		}
 		select {
 		case <-ctx.Done():

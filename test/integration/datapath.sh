@@ -5,7 +5,7 @@ source ./lib/common.sh
 source ./lib/topology.sh
 source ./lib/cni.sh
 
-init_test datapath tc python3 nft ping
+init_test datapath tc python3 ping
 setup_datapath
 route_present "$a" 172.24.1.0/24 192.0.2.102
 route_present "$b" 172.24.0.0/24 192.0.2.101
@@ -18,9 +18,22 @@ check_ping "$pa" 172.24.0.3
 check_ping "$pa" 172.24.1.2
 check_ping "$pb" 172.24.0.2
 check_ping "$pa" 192.0.2.1
-listen_tcp "$ext"
-dial 192.0.2.1 8081 allow
-wait_until 5 '外部连接的 SNAT 地址' grep -x 192.0.2.101 "$work/$ext.log"
+for ns in "$pa" "$pa2" "$pb" "$ext"; do listen_tcp "$ns"; done
+service_dnat
+check_nat_flow "$pa" "$local_backend" 8081 "$pa2" 172.24.0.2 0 0
+check_nat_flow "$pa" "$remote_backend" 8081 "$pb" 172.24.0.2 0 0
+check_nat_flow "$pb" 172.24.0.2 8081 "$pa" "$remote_backend" 0 0
+check_nat_flow "$pa" "$external_host" 8081 "$ext" 192.0.2.101 1 0
+check_nat_flow "$pa" "$local_service" 8080 "$pa2" 172.24.0.1 0 1
+check_nat_flow "$pa" "$remote_service" 8080 "$pb" 172.24.0.2 0 0
+
+# Return path for the two probes whose source address must not be masqueraded.
+ip -n "$ext" route add 172.24.0.0/24 via 192.0.2.101
+check_nat_flow "$a" "$external_host" 8081 "$ext" 172.24.0.1 0 0 172.24.0.1
+external_service=172.23.0.12
+ip netns exec "$a" nft add rule ip xnet_test_service output ip daddr "$external_service" tcp dport 8080 dnat to "$external_host:8081"
+check_nat_flow "$pa" "$external_service" 8080 "$ext" 172.24.0.2 0 0
+nat_before=$(nat_packets "$a")
 
 # Add / update / remove a peer without restarting either informer.
 change_nodes() {
@@ -38,15 +51,18 @@ wait_until 10 'Node PodCIDR 更新路由' route_present "$a" 172.24.3.0/24 192.0
 wait_until 10 '旧 PodCIDR 消失' no_owned_route "$a" 172.24.2.0/24
 change_nodes '.rv = "5" | .items |= map(select(.metadata.name != "c"))'
 wait_until 10 'Node 删除路由' no_owned_route "$a" 172.24.3.0/24
+nat_after=$(nat_packets "$a")
+[[ $nat_before == "$nat_after" ]] || fail 'Node 事件重建了 NAT 规则'
 
 stop_process "${agent_pids[a]}" KILL 137
 start_agent a -network-policy=false
 route_present "$a" 172.24.1.0/24 192.0.2.102
 ip -n "$a" -j -4 addr show dev xnet | jq -e '.[0].addr_info | length == 1 and .[0].local == "172.24.0.1"' >/dev/null
-ip netns exec "$a" iptables -t nat -S POSTROUTING | awk '/-j XNET-POSTROUTING$/ {n++} END {exit(n != 1)}'
-ip netns exec "$a" iptables -t nat -S XNET-POSTROUTING | awk '/^-A / {n++} END {exit(n != 2)}'
+assert_policy_disabled a
 check_ping "$pa" 172.24.1.2
-dial 192.0.2.1 8081 allow
+check_nat_flow "$pa" "$external_host" 8081 "$ext" 192.0.2.101 1 0
+check_nat_flow "$pa" "$local_service" 8080 "$pa2" 172.24.0.1 0 1
+clear_service_dnat
 add_pod a "$late" 172.24.0.4
 check_ping "$late" 172.24.1.2
 ip netns del "$late"

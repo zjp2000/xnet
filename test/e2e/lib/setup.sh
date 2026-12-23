@@ -28,6 +28,7 @@ setup_cluster() {
     prepare_test_images
     create_cluster
     wait_for_apiserver
+    verify_proxy
     prepare_nodes
     load_images
     deploy_xnet
@@ -74,7 +75,7 @@ create_cluster() {
         --kubeconfig "$KUBECONFIG" --image "$node_image" --retain --wait 0s || rc=$?
     record_nodes || fail '无法记录 kind 节点容器 ID'
     [[ ! -f $KUBECONFIG ]] || chmod 600 "$KUBECONFIG"
-    (( rc == 0 )) || return "$rc"
+    (( rc == 0 )) || fail "kind 创建失败（退出码 $rc）；需要支持 kubeProxyMode: nftables 的 kind 和节点镜像 $node_image，不会降级"
     (( ${#owned_ids[@]} == 3 )) || fail 'kind 未创建预期的三个节点'
     local id name
     for id in "${owned_ids[@]}"; do
@@ -109,7 +110,7 @@ plugin_fingerprint() {
 probe_node() {
     local node=$1
     # All mutable probes are inside this test node's private namespaces.
-    timeout -k 2s 30s docker exec -i "${node_ids[$node]}" bash -se <<'BASH' || fail "$node 网络能力探测失败；请检查宿主机 IPvLAN L3S、netns、nftables、conntrack、iptables 和 Docker 权限"
+    timeout -k 2s 45s docker exec -i "${node_ids[$node]}" bash -se <<'BASH' || fail "$node 网络能力探测失败；需要 Linux 5.13+、IPvLAN L3S、netns、conntrack、原生 nft IPv4 NAT/filter 和 Docker 权限"
 set -euo pipefail
 trap 'ip netns del xnet-probe; ip link del xnet-probe 2>/dev/null || true' EXIT
 ip netns add xnet-probe
@@ -123,7 +124,14 @@ ip netns exec xnet-probe nft add table inet xnet_probe
 ip netns exec xnet-probe nft 'add chain inet xnet_probe output { type filter hook output priority 0; policy accept; }'
 ip netns exec xnet-probe nft add rule inet xnet_probe output ct state established,related accept
 ip netns exec xnet-probe conntrack -L >/dev/null
-ip netns exec xnet-probe iptables -t nat -A POSTROUTING -j SNAT --to-source 198.18.0.2
+ip netns exec xnet-probe nft -f - <<'NFT'
+add table ip xnet_probe_nat
+add chain ip xnet_probe_nat postrouting { type nat hook postrouting priority 110; policy accept; }
+# dstnat (-100) expressed numerically for OUTPUT.
+add chain ip xnet_probe_nat output { type nat hook output priority -100; policy accept; }
+add rule ip xnet_probe_nat postrouting ip saddr 198.18.0.0/24 oifname "xnet-probe" fib saddr type != local ct original ip daddr != 198.19.0.0/24 counter masquerade
+add rule ip xnet_probe_nat output ip daddr 198.19.0.1 tcp dport 8080 dnat to 198.18.0.2:8081
+NFT
 test "$(sysctl -n net.ipv4.ip_forward)" = 1
 BASH
 }
@@ -228,26 +236,54 @@ verify_agent() {
     jq -e --arg image "$e2e_image" '.spec.containers[] | select(.name == "kube-xnet") | .image == $image and (.args | index("-network-policy=true") != null)' <<<"$agent" >/dev/null || return 1
     k -n "$NAMESPACE" exec "$pod" -c kube-xnet -- cat /run/xnet/subnet.json |
         jq -e --arg cidr "$cidr" '.nodeCIDR == $cidr and .masterInterface == "eth0" and .policyDir == "/run/xnet/subnet.json.policy"' >/dev/null || return 1
-    k -n "$NAMESPACE" exec "$pod" -c kube-xnet -- sh -ec 'test -d /run/xnet/subnet.json.policy && nft list table inet xnet_policy >/dev/null'
+    k -n "$NAMESPACE" exec "$pod" -c kube-xnet -- test -d /run/xnet/subnet.json.policy || return 1
+    node_nft "$node" list table inet xnet_policy >/dev/null || return 1
+    node_nft "$node" -j list table ip xnet_nat | jq -e -L "$repo/test/lib" 'include "nat"; xnet_nat_ok' >/dev/null
+}
+
+node_nft() {
+    local node=$1
+    shift
+    timeout -k 1s 5s docker exec "${node_ids[$node]}" nft "$@"
+}
+
+proxy_mode() {
+    local config
+    config=$(k -n kube-system get configmap kube-proxy -o json | jq -er '.data["config.conf"]') || return 1
+    awk '/^[[:space:]]*mode[[:space:]]*:/ {
+        sub(/^[^:]*:[[:space:]]*/, "")
+        sub(/[[:space:]]+#.*/, "")
+        sub(/[[:space:]]*$/, "")
+        if ($0 ~ /^(".*"|\047.*\047)$/) $0 = substr($0, 2, length($0)-2)
+        print
+    }' <<<"$config"
 }
 
 proxy_ready() {
     k -n kube-system get ds kube-proxy -o json | jq -e '.status | .desiredNumberScheduled == 3 and .numberReady == 3'
 }
 
+verify_proxy() {
+    stage 'Verifying nftables kube-proxy mode and tables'
+    local mode node
+    mode=$(proxy_mode) || fail "无法读取 kube-proxy ConfigMap 的 config.conf（镜像 $node_image）"
+    [[ $mode == nftables ]] || fail "需要 kube-proxy mode=nftables，实际为 ${mode:-<缺失或空值>}（镜像 $node_image）"
+    await 180 '三个 kube-proxy Ready' proxy_ready
+    for node in "${nodes[@]}"; do
+        await 60 "$node 上的 ip kube-proxy 表" node_nft "$node" list table ip kube-proxy
+        printf '[E2E] %s: verified ip kube-proxy (mode=%s)\n' "$node" "$mode"
+    done
+}
+
 verify_cluster() {
     stage 'Verifying network environment'
-    local ds node id plugin before proxy_config proxy_mode kindnet
+    local ds node id plugin before kindnet
     ds=$(k -n "$NAMESPACE" get daemonset kube-xnet-ds -o json)
     ds_uid=$(jq -er '.metadata.uid' <<<"$ds")
     jq -e '.spec.template.spec.containers[] | select(.name == "kube-xnet") | .args | index("-network-policy=true") != null' <<<"$ds" >/dev/null || fail 'DaemonSet 未启用 NetworkPolicy'
-    proxy_config=$(k -n kube-system get configmap kube-proxy -o json | jq -er '.data["config.conf"]')
-    proxy_mode=$(awk '$1 == "mode:" {gsub(/["\047]/, "", $2); print $2}' <<<"$proxy_config")
-    [[ $proxy_mode == iptables ]] || fail "需要 kube-proxy iptables 模式，实际为 $proxy_mode"
-    await 180 '三个 kube-proxy Ready' proxy_ready
     for node in "${nodes[@]}"; do
         id=${node_ids[$node]}
-        await 30 "$node 上的策略配置和 nftables 规则" verify_agent "$node"
+        await 30 "$node 上的 XNet NAT 和策略表" verify_agent "$node"
         docker exec "$id" sh -ec '
             test -x /opt/cni/bin/xnet
             test -x /opt/cni/bin/ipvlan

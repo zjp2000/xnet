@@ -23,7 +23,7 @@ flowchart LR
     U --- E["外部服务: 192.0.2.1"]
 ```
 
-每个 IPvLAN 子接口复用所属父设备 MAC，内核根据目的 IP 交付报文。L3S 允许宿主机 conntrack 同时跟踪出站和回包，是 XNet 使用 iptables NAT 的前提。
+每个 IPvLAN 子接口复用所属父设备 MAC，内核根据目的 IP 交付报文。L3S 允许宿主机 conntrack 同时跟踪出站和回包，是 XNet 使用 nftables NAT 的前提。
 
 ## 节点与 Pod 如何接入
 
@@ -51,10 +51,11 @@ Pod `eth0` 的地址掩码是 **NodeCIDR** 的掩码。委托创建接口后，X
 
 ## ClusterIP 与 kube-proxy 的边界
 
-对 `172.23.0.10:8080`（本地）或 `172.23.0.11:8080`（远端）的连接仍从 Pod 无网关默认路由发出。在宿主机 `OUTPUT` 中，iptables 模式的 kube-proxy 将目的 IP/端口改成 Endpoint 的 `:8081` 后重新选路。XNet 不配置 Service DNAT，策略的宿主机 `OUTPUT` 检查看到的是 **DNAT 后**的后端 IP/端口。
+对 `172.23.0.10:8080`（本地）或 `172.23.0.11:8080`（远端）的连接仍从 Pod 无网关默认路由发出。在宿主机 `OUTPUT` 中，原生 nftables kube-proxy 把目的 IP/端口改成 Endpoint 的 `:8081` 后重新选路。XNet 不配置 Service DNAT，策略的宿主机 `OUTPUT` 检查看到的是 **DNAT 后**的后端 IP/端口。
 
 - **本地 A2**：DNAT 后走本机 `xnet`。在 `POSTROUTING` 匹配本地回流 SNAT，把源从 `172.24.0.2` 改成 `172.24.0.1`。否则 A2 会直接向 A1 回包，绕过宿主机反向 NAT。变换后 A2 向 `xnet` 回包，conntrack 恢复 Service 地址和客户端地址。此路径还经过 A2 的 Pod `INPUT`，应用见到 `xnet` 地址。
-- **远端 B1**：DNAT 后通过 Host-GW 到 B 的宿主机 `INPUT`，不使用 XNet 的本地回流 SNAT。响应回到 A 时，由 A 的 conntrack 恢复 Service 源地址。
+- **远端 B1**：DNAT 后通过 Host-GW 到 B 的宿主机 `INPUT`，不使用 XNet 的本地回流 SNAT。B 使用 Host-GW 路由把回包送回 A，A 的 conntrack 恢复 Service 源地址。
+- **Pod 自访自身的 Service 后端**与上述不同 Pod 回流不同：kube-proxy 可先对自访连接做 SNAT。在固定 kind 镜像的实测中，kube-proxy 的 NAT `output` 优先级为 `-100`，`postrouting` 为 `100`。不同 Pod 的本地 Service 连接使 XNet 回流计数加一；自访连接的 conntrack 显示已转换源，XNet 计数不变。不要只凭 Service 可达性判断哪一方做了 SNAT。
 
 ## Netfilter 挂点如何验证
 
@@ -62,12 +63,12 @@ Pod `eth0` 的地址掩码是 **NodeCIDR** 的掩码。委托创建接口后，X
 
 ## XNet 管理的 NAT 规则
 
-XNet 只在 `nat/POSTROUTING` 定位并维护一个跳转及其链 `XNET-POSTROUTING`：
+XNet 独占 `ip xnet_nat`。无论策略是否开启，均在宿主机安装一条 `postrouting` NAT 基链（hook `postrouting`，policy `accept`，priority `110`，排在通常为 `100` 的 `srcnat` 后）：
 
-1. **出口 SNAT**：源属于本节点 PodCIDR、目的不在集群 PodCIDR、源不是宿主机本地地址、出口是父接口、连接原始目标不在 ServiceCIDR 时执行 `MASQUERADE`。
-2. **本地 Service 回流 SNAT**：连接原始目标在 ServiceCIDR，DNAT 后源和目的都在本节点 PodCIDR，且出接口为 `xnet` 时执行 `MASQUERADE`。
+1. **出口 SNAT**：当前源属于本节点 PodCIDR，当前目的不在集群 PodCIDR，经父接口出站，`fib saddr type != local` 排除宿主机本地源，且 conntrack 原始目的不在 ServiceCIDR 时执行 `counter masquerade`。
+2. **本地 Service 回流 SNAT**：当前源和目的都在本节点 PodCIDR，经 `xnet` 出站，且 conntrack 原始目的在 ServiceCIDR 时执行 `counter masquerade`。不要求源 Pod 与后端 Pod 相同。
 
-匹配的是 conntrack 的**原始** Service 目的地址，而不是已经改写的报文目的。重复启动不追加同样的 NAT 规则，正常退出不改动其他组件的链。
+`ct original ip daddr` 检查 DNAT 前的目的地址，`ip daddr` 检查当前后端地址。即使 Service 被 DNAT 到外部地址，出口规则也不会误命中。Agent 在初始化或重启时用一个批次重建 NAT 表（计数归零），不会随 Node 事件重置；正常退出只删除自有 NAT 表。策略模块管理 `inet xnet_policy`，kube-proxy 管理 `ip kube-proxy`，三张表各自独立。
 
 ## 排障命令与限制
 
@@ -77,7 +78,9 @@ XNet 只在 `nat/POSTROUTING` 定位并维护一个跳转及其链 `XNET-POSTROU
 sudo ip -d addr show dev xnet
 sudo ip -4 route show proto 200
 sudo ip -4 route get 172.24.1.2
-sudo iptables -t nat -nvL XNET-POSTROUTING
+sudo nft list table ip xnet_nat
+sudo nft list table ip kube-proxy
+sudo nft list table inet xnet_policy
 sudo nsenter --net="$NETNS" -- ip -d addr show dev eth0
 sudo nsenter --net="$NETNS" -- ip route show
 sudo nsenter --net="$NETNS" -- ip neigh show
@@ -85,4 +88,4 @@ sudo nsenter --net="$NETNS" -- ip neigh show
 
 - 同节点不通先查 L3S、地址和 Pod 侧策略；跨节点再查双向 Host-GW 路由和宿主机策略。Service 单独不通时，核对 kube-proxy 的 DNAT 与 EndpointSlice，再查回流 SNAT 计数。
 - 父接口与真正外部出口不同，不会命中 XNet 的出口规则；需要环境本身提供 SNAT 或上游回程路由。
-- 集成测试模拟 iptables Service DNAT，不等价于真实 kube-proxy 的 Endpoint 调度。真实集群需用 [E2E](development.md#kubernetes-e2e) 验证。
+- 集成测试用独立的 `ip xnet_test_service` 表模拟 OUTPUT DNAT，不等价于 kube-proxy 调度；[kind E2E](development.md#kind-e2e) 使用真实 nftables kube-proxy。

@@ -5,7 +5,7 @@ source ./lib/common.sh
 source ./lib/topology.sh
 source ./lib/cni.sh
 
-init_test hooks tc python3 nft
+init_test hooks tc python3
 setup_datapath
 add_baseline_pods
 listen_tcp "$pa2"
@@ -27,7 +27,9 @@ probe() {
     add_probe "$ns" "$hook" "$match"
     dial_from "$from" "$dst" "$port" drop || fail "$ns/$hook 未阻断 $dst:$port"
     ip netns exec "$ns" nft -j list chain ip xnet_policy_probe "$hook" |
-        jq -e 'any(.nftables[].rule?.expr[]?; (.counter.packets // 0) > 0)' >/dev/null ||
+        jq -e --arg hook "$hook" 'any(.nftables[].rule? |
+            select(.family == "ip" and .table == "xnet_policy_probe" and .chain == $hook) |
+            .expr[]; (.counter.packets // 0) > 0)' >/dev/null ||
         fail "$ns/$hook 的阻断规则计数为零"
     delete_probe "$ns"
     dial_from "$from" "$dst" "$port" allow || fail "撤销规则后 $dst:$port 不通"
@@ -57,6 +59,7 @@ listen_tcp "$ext"
 probe "$a" output 'ip saddr 172.24.0.2 ip daddr 192.0.2.1 tcp dport 8081' 192.0.2.1 8081
 ip -n "$ext" route add 172.24.0.0/24 via 192.0.2.101
 probe "$a" input 'ip saddr 192.0.2.1 ip daddr 172.24.0.3 tcp dport 8081' 172.24.0.3 8081 "$ext"
+clear_service_dnat
 remove_baseline_pods
 stop_agents_and_assert_clean
 printf '通过：IPvLAN L3S 的 nftables 策略挂点验证\n'

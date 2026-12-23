@@ -216,7 +216,11 @@ func TestNodeControllerWaitsForCIDRAndRejectsInvalidLocalState(t *testing.T) {
 	n := &NodeNetwork{conf: subnet.Config{PodCIDR: "172.24.0.0/21"}}
 	c := NewNodeController("local", n)
 	initialized := make(chan string, 1)
-	c.initialize = func(cidr string) error { initialized <- cidr; n.conf.NodeCIDR, n.configured = cidr, true; return nil }
+	c.initialize = func(_ context.Context, cidr string) error {
+		initialized <- cidr
+		n.conf.NodeCIDR, n.configured = cidr, true
+		return nil
+	}
 	if err := c.Start(ctx, kube); err != nil {
 		t.Fatal(err)
 	}

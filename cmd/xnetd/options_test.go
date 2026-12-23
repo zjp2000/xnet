@@ -47,54 +47,30 @@ func TestInstallCNIOptIn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, args := range [][]string{nil, {"-pod-cidr=172.24.0.0/16"}} {
-				opts, err := parseOptions(args)
-				if tc.invalid {
-					if err == nil || !strings.Contains(err.Error(), "XNET_INSTALL_CNI") {
-						t.Fatalf("expected an invalid XNET_INSTALL_CNI error, got %v", err)
-					}
-				} else if err != nil || opts.InstallCNI != tc.want {
-					t.Fatalf("InstallCNI = %t, err = %v; want %t", opts.InstallCNI, err, tc.want)
+			opts, err := parseOptions(nil)
+			if tc.invalid {
+				if err == nil || !strings.Contains(err.Error(), "XNET_INSTALL_CNI") {
+					t.Fatalf("expected an invalid XNET_INSTALL_CNI error, got %v", err)
 				}
+			} else if err != nil || opts.InstallCNI != tc.want {
+				t.Fatalf("InstallCNI = %t, err = %v; want %t", opts.InstallCNI, err, tc.want)
 			}
 		})
 	}
 }
 
 func TestParseOptionsRejectsUnknownFlags(t *testing.T) {
-	if _, err := parseOptions([]string{"-unknown=value"}); err == nil {
-		t.Fatal("accepted unknown flag")
+	for _, name := range []string{"unknown", "pod-cidr", "node-cidr", "service-cidr"} {
+		if _, err := parseOptions([]string{"-" + name + "=172.24.0.0/24"}); err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -"+name) {
+			t.Errorf("-%s: expected unknown flag error, got %v", name, err)
+		}
 	}
 }
 
-func TestPolicyDefaultsByMode(t *testing.T) {
-	for _, mode := range []string{"kubernetes", "standalone"} {
-		for _, policy := range []string{"default", "true", "false"} {
-			t.Run(mode+"/"+policy, func(t *testing.T) {
-				args := []string{"-master-interface=eth0", "-subnet-file=/run/xnet/subnet.json"}
-				if mode == "standalone" {
-					args = append(args, "-pod-cidr=172.24.0.0/16", "-node-cidr=172.24.1.0/24", "-service-cidr=10.96.0.0/12")
-				}
-				if policy != "default" {
-					args = append(args, "-network-policy="+policy)
-				}
-				opts, err := parseOptions(args)
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = opts.ValidateAndDefault()
-				if mode == "standalone" && policy == "true" {
-					if err == nil {
-						t.Fatal("accepted NetworkPolicy in Standalone")
-					}
-					return
-				}
-				want := mode == "kubernetes" && policy != "false"
-				if err != nil || opts.NetworkPolicy != want || (opts.Config().PolicyDir != "") != want {
-					t.Fatalf("unexpected policy configuration: %+v, %v", opts, err)
-				}
-			})
-		}
+func TestParseOptionsPolicyOff(t *testing.T) {
+	opts, err := parseOptions([]string{"-network-policy=false"})
+	if err != nil || opts.NetworkPolicy {
+		t.Fatalf("unexpected policy configuration: %+v, %v", opts, err)
 	}
 }
 

@@ -14,7 +14,7 @@
 | `CNI_PATH` | `/opt/cni/bin` | Integration 委托插件搜索路径（可用 `:` 分隔） |
 | `XNET_BIN_DIR` | 仓库下的 `bin/` | 直接运行 Integration 脚本时指定二进制目录；Make 自动传入 `BIN_DIR` 的绝对路径 |
 | `KIND` | `kind` | E2E 使用的 kind 命令 |
-| `KIND_NODE_IMAGE` | `kindest/node:v1.35.8` | kind 节点镜像 |
+| `KIND_NODE_IMAGE` | `kindest/node:v1.35.8` | kind 节点镜像；覆盖时也必须支持原生 nftables kube-proxy |
 | `KEEP_CLUSTER` | `0` | E2E 是否保留测试集群（`0` 或 `1`） |
 | `E2E_SERVER_IMAGE` | `docker.io/library/busybox:1.37.0` | E2E 服务端镜像，需提供 BusyBox httpd/CGI、wget 和 nslookup |
 | `E2E_CLIENT_IMAGE` | `docker.io/curlimages/curl:8.12.1` | E2E HTTP 客户端镜像 |
@@ -29,7 +29,7 @@ make clean BIN_DIR=bin/custom
 make clean                   # 只删 bin/xnet 和 bin/xnetd
 ```
 
-镜像使用 Docker BuildKit 的 `TARGETARCH`，支持 Linux amd64 和 arm64。构建时下载官方 CNI plugins `v1.8.0` 发布包，用 Dockerfile 中按架构固定的 SHA256 校验；最终镜像只携带 `ipvlan`、`host-local` 及上游许可证和声明。Agent 启动时不联网下载插件。
+镜像使用 Docker BuildKit 的 `TARGETARCH`，支持 Linux amd64 和 arm64。构建时下载官方 CNI plugins `v1.8.0` 发布包，用 Dockerfile 中按架构固定的 SHA256 校验；最终镜像内置 `nft`、CA 证书和标准 `ipvlan`、`host-local` 及其上游许可证。Agent 启动时不联网下载插件。
 
 | 环境 | 标准插件来源 |
 | --- | --- |
@@ -55,7 +55,7 @@ make test
 make test-race
 ```
 
-单测覆盖 CNI 插件兼容性、安装与清理、配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及本地 Endpoint 方向绑定、组合共享与回收、选择器、IPBlock、端口范围与 NamedPort。策略测试还检查 verdict 替换与引用删除顺序、纯成员更新、无变化零写入、失败重试与审计；不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
+单测覆盖 CNI 插件兼容性、安装与清理、配置合法性与默认值、CIDR 与地址计算、路由规划、NAT 规则与命令错误传播、缓存和状态转换，以及本地 Endpoint 方向绑定、组合共享与回收、选择器、IPBlock、端口范围与 NamedPort。策略测试还检查 verdict 替换与引用删除顺序、纯成员更新、无变化零写入、失败重试与审计；不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
 
 策略对象计数和分阶段 benchmark（编译、Host + 代表性 Pod 渲染、相同输入的脚本差分）：
 
@@ -68,7 +68,7 @@ go test ./internal/policy -run '^$' -bench 'Benchmark.*Policy' -benchmem -count=
 
 ## Integration：独立网络命名空间
 
-专用 Linux VM 需已加载或可加载 IPvLAN L3S、conntrack、NAT、nftables，具有创建 netns 和 veth/bridge 的权限。依赖 `ip`、`tc`、`ping`、`iptables`、`nft`、`jq`、`timeout`、Python 3，以及标准 `ipvlan`、`host-local` 二进制。默认从 `/opt/cni/bin` 查找插件。
+使用专用 Linux VM，需支持 IPvLAN L3S、conntrack、原生 nftables IPv4 NAT/filter，并有创建 netns 和 veth/bridge 的权限。依赖 `ip`、`tc`、`ping`、`nft`、`jq`、`timeout`、Python 3，以及标准 `ipvlan`、`host-local` 二进制。默认从 `/opt/cni/bin` 查找插件；不在系统路径时，使用 `CNI_PATH=/path/to/plugins make test-integration`。
 
 ```bash
 make test-integration
@@ -92,18 +92,18 @@ flowchart LR
 
 | 套件 | 主要验证 |
 | --- | --- |
-| `agent` | Standalone 启停、父接口发现、地址和 NAT、外部网络资源保护 |
-| `datapath` | IPvLAN L3S、Node 路由收敛、真实 TCP 出站 SNAT、SIGKILL 恢复、CNI/IPAM 生命周期与回滚 |
+| `agent` | 通过 Kubernetes API fixture 启停、显式父接口和 IPv4 默认路由发现、地址和 NAT、外部表/路由/设备保护、错误批次原子性、幂等清理及失败恢复 |
+| `datapath` | IPvLAN L3S、Node 路由收敛；真实 TCP 验证直连、出站 SNAT、本地和远端 Service、LOCAL 源及 DNAT 到外部地址的排除条件；SIGKILL 恢复与 CNI/IPAM 生命周期 |
 | `hooks` | Netfilter 挂点与绕过路径、TCP DNAT、Hairpin SNAT、nftables 命中计数 |
-| `policy` | 双方向同/跨节点直连及本地/远端 Service 策略、verdict 替换与组回收、成员增量更新和漂移修复、源地址防伪与未批准 Endpoint、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
+| `policy` | 策略开启时的出口和回流 SNAT、双方向同/跨节点直连及本地/远端 Service 策略、verdict 替换与组回收、成员增量更新和漂移修复、源地址防伪与未批准 Endpoint、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
 
-API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
+API fixture 提供 `kubeadm-config` 和基于独立临时 JSON 状态的 Kubernetes List/Watch；Agent 使用独立 kubeconfig 与 `NODE_NAME`，并设置 `XNET_INSTALL_CNI=false`。基础套件显式关闭策略。模拟 Service DNAT 只装在源节点 netns 的 `ip xnet_test_service` OUTPUT NAT 基链（`dstnat`，即 `-100`）；不使用真实 kube-proxy。失败时保存各测试 netns 的 `nft -a list ruleset`、地址、路由及日志。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM；不要清空宿主机 ruleset、路由表或共享 CNI 目录。
 
 ## kind E2E
 
-在 Linux 上准备可由当前用户访问的 Docker daemon（启用 BuildKit）、kind、kubectl、Helm 3、jq、Python 3、GNU Make 和常用 coreutils（含 `timeout`）。构建镜像需要访问镜像源及官方 CNI 发布包；测试还需足够的 CPU、内存和磁盘空间，且 `artifacts/e2e/` 可写。宿主机内核需支持 IPvLAN L3S、netns、nftables、conntrack 和 iptables NAT，脚本在 kind 节点内做功能探测，不主动修改宿主机 sysctl、防火墙或加载模块。
+在 Linux 上准备可由当前用户访问的 Docker daemon（启用 BuildKit）、kind、kubectl、Helm 3、jq、Python 3、GNU Make 和常用 coreutils（含 `timeout`）。构建镜像需要访问镜像源及官方 CNI 发布包；测试还需足够的 CPU、内存和磁盘空间，且 `artifacts/e2e/` 可写。需要 Linux 5.13+，并支持 IPvLAN L3S、netns、conntrack 和原生 nftables IPv4 NAT/filter。节点镜像须提供 `nft`、`ip`、`conntrack`；脚本在各测试节点的私有 netns 中探测，不主动修改宿主机 sysctl、防火墙或加载模块。
 
-默认使用 Kubernetes `v1.35.8`（`kindest/node:v1.35.8`）。
+使用支持 `kubeProxyMode: nftables` 的 kind。默认 Kubernetes `v1.35.8`（`kindest/node:v1.35.8`）；不支持该模式的镜像会报错，不会回退。
 
 ```bash
 make test-e2e
@@ -115,22 +115,24 @@ make test-e2e KEEP_CLUSTER=1
 make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 ```
 
-每次构建当前工作区的独立镜像，创建一主两从 kind 集群（IPv4、iptables kube-proxy、无 kindnet），仅通过现有 Helm Chart 部署 XNet，开启策略。部署前只在本次创建的一个 worker 容器内移除委托插件；部署后检查所有节点的插件与配置，核对其他节点预装插件未被覆盖。PodCIDR/ServiceCIDR 不得与 kind Docker bridge 子网重叠；不需要的 local-path-provisioner 从该测试集群移除。CoreDNS 使用自身已有的安全上下文，不放宽策略校验。
+每次构建当前工作区的独立镜像，创建一主两从 kind 集群（IPv4、原生 nftables kube-proxy、无 kindnet），仅通过现有 Helm Chart 部署 XNet，开启策略。测试核对 ConfigMap 中的代理模式、三个 kube-proxy Ready，并在每个节点检查 `ip kube-proxy`、`ip xnet_nat` 和 `inet xnet_policy`。Helm 不配置 kube-proxy。部署前只在本次创建的一个 worker 容器内移除委托插件；部署后检查所有节点的插件与配置，核对其他节点预装插件未被覆盖。PodCIDR/ServiceCIDR 不得与 kind Docker bridge 子网重叠；不需要的 local-path-provisioner 从该测试集群移除。CoreDNS 使用自身已有的安全上下文，不放宽策略校验。
 
 | 套件 | 主要验证 |
 | --- | --- |
 | `connectivity` | NodeCIDR 归属、双向同/跨节点、DNS、本机 `xnet` 路径、Pod 重建；两个 Worker 的节点出口 SNAT |
-| `service` | ClusterIP 同/跨节点、本地回流、Service port/targetPort 转发、DNS、混合后端和 EndpointSlice 增删 |
+| `service` | 真实 ClusterIP 同/跨节点、Service port/targetPort 转发、混合后端和 EndpointSlice 增删；通过对端地址和计数区分 XNet 的不同 Pod 回流与 kube-proxy 的 Pod 自访 SNAT |
 | `policy` | 真实 NetworkPolicy API、Ingress/Egress 独立限制、Pod/Namespace 标签变化、IPBlock/except、NamedPort、端口范围和策略并集；验证直连及 ClusterIP 的 DNAT 后匹配、Pod 启动隔离和策略删除恢复 |
-| `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入 |
+| `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、NAT 无重复、已有策略和 Service 恢复、新 Pod 接入；确认 DEL 后正常卸载并只清理 XNet 表 |
 
 默认按 `connectivity → service → policy → lifecycle` 串行运行，只创建一次集群。独立 kubeconfig、唯一集群名称和镜像标签与普通部署无关，不使用 `K8S_CONTEXT` 或 `IMAGE`。SNAT 测试从 Pod 请求 kind Docker bridge 上的临时 HTTP CGI 回显容器，校验实际 TCP 对端是对应 Worker 的 eth0 IPv4，不访问公网、不发布宿主机端口。
 
-E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前日志）、测试节点网络和 Pod netns 信息。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
+E2E 失败诊断包括资源状态、事件、Agent 日志（含主动重启前日志）、kube-proxy 模式和各节点代理日志、节点 `nft -a list ruleset` 和相关表，以及 Pod netns 的规则与路由。不归档 kubeconfig、Secret、令牌、完整 Pod annotations 或环境变量。默认删除本次节点容器及匿名卷、回显容器、XNet 唯一镜像标签和临时目录；共享 kind bridge 和公共镜像缓存保留，不全局清理 Docker。
 
-`KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。
+`KEEP_CLUSTER=1` 保留已创建的集群和本次运行资源（成功或失败），包括仅当前用户可读的临时 kubeconfig。若 lifecycle 已正常完成，留下的集群中 XNet 已卸载。使用日志输出的 `export KUBECONFIG=...` 和 `kubectl get pods -A` 等命令排查；结束后按日志中精确的 `kind delete cluster --name ... --kubeconfig ...`、`docker rm`（如有回显容器）、`docker image rm`、`rm -rf` 命令清理。
 
-E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 数据路径，不替代多 VM 的物理 underlay、NodePort、生产负载和性能测试；静态检查不等同于集群验收。
+原生 NAT 已在 Linux 6.1 / nft 1.0.6 的独立 netns、以及 kind 0.32.0 / Kubernetes 1.35.8 的三节点集群中实测。集成测试覆盖启用与关闭策略；kind 覆盖启用策略时的真实 Service、两个 Worker 的出口源地址和卸载后的表归属。
+
+E2E 首包测试从容器入口开始，不观察 CNI ADD 内部窗口；Agent 重启期间的连接抽样不能证明绝无策略失效窗口。IP 复用的确定性验证由 Integration 提供。kind 验证真实 Kubernetes/Linux 与原生 nftables 代理路径；不验证其他代理模式，不替代多 VM 的物理 underlay、NodePort、生产负载和性能测试。表存在或静态检查都不等同于 Service 流量验收。
 
 ## 测试产物与清理
 
@@ -162,6 +164,6 @@ GitHub Actions 在 Ubuntu 24.04 上安装固定版本的 Helm 及 jq、ShellChec
 | `NETWORK_POLICY` | `true`；基础部署可显式设 `false`；拒绝原地切换现有 Release 的模式 |
 | `HELM_TIMEOUT` | `5m`；安装后另等待 DaemonSet rollout |
 
-只在实验环境直接运行 `xnetd`。`-master-interface` 留空时自动查找 IPv4 默认路由的接口；`-subnet-file` 默认 `/run/xnet/subnet.json`；`-kubeconfig-file` 可用于显式 Kubernetes API 配置。Standalone 必须明确给出 `-pod-cidr`、`-node-cidr`、`-service-cidr`，不开策略，不协调远端路由。直接运行默认不安装 CNI；只有显式设置 `XNET_INSTALL_CNI=true` 才启用，Helm 已设置，Integration 明确关闭。
+只在实验环境直接运行 `xnetd`。`-master-interface` 留空时自动查找 IPv4 默认路由的接口；`-subnet-file` 默认 `/run/xnet/subnet.json`；`-kubeconfig-file` 可用于显式 Kubernetes API 配置。Agent 总是从 Kubernetes 获取 CIDR；通过 `-network-policy=false` 可关闭策略，但仍需 `nft`。直接运行默认不安装 CNI；只有显式设置 `XNET_INSTALL_CNI=true` 才启用，Helm 已设置，Integration 明确关闭。
 
 更多排障和操作边界：[状态与生命周期](architecture.md)、[数据面排障](datapath.md#排障命令与限制)、[策略停用](network-policy.md#安全停用步骤)。

@@ -5,9 +5,11 @@ source ./lib/common.sh
 source ./lib/topology.sh
 source ./lib/cni.sh
 
-init_test policy tc python3 nft ping
+init_test policy tc python3 ping
 require_cni
 setup_topology
+add_foreign_table "$a"
+table_shape "$a" ip xnet_test_foreign >"$work/foreign.before"
 start_agent a -network-policy=true
 start_agent b # Kubernetes default: enabled without the flag.
 for node in a b; do
@@ -18,7 +20,10 @@ add_baseline_pods
 listen_tcp "$pa"
 listen_tcp "$pa2"
 listen_tcp "$pb"
+listen_tcp "$ext"
 service_dnat
+check_nat_flow "$pa" "$external_host" 8081 "$ext" 192.0.2.101 1 0
+check_nat_flow "$pa" "$local_service" 8080 "$pa2" 172.24.0.1 0 1
 
 update_policies() {
     jq -c --arg rv "$1" '{rv:$rv,items: map({apiVersion:"networking.k8s.io/v1",kind:"NetworkPolicy",
@@ -45,6 +50,8 @@ ln -s "$work" "$work/a.json.policy/.blocked-ready"
 mv -Tf "$work/a.json.policy/.blocked-ready" "$ready_path"
 update_policies 2 <<<"$deny_policy"
 check_paths drop
+table_shape "$a" ip xnet_test_foreign | diff -u "$work/foreign.before" -
+[[ $(nat_packets "$a" | cut -f1) == 1 ]] || fail '策略更新重置了 NAT 计数'
 wait_until 15 'Ready 写入失败' grep -F -- "$ready_path" "$work/agent-a.log"
 rm -- "$ready_path"
 wait_until 15 '无新 API 事件时重试 Ready' grep -Fx -- "$expected_ack" "$ready_path"
@@ -253,7 +260,8 @@ wait_dial 172.24.0.3 8081 allow
 update_policies 14 <<<"$deny_policy"
 wait_dial 172.24.0.3 8081 drop
 stop_process "${agent_pids[a]}"
-[[ ! -e $work/a.json ]] || fail 'Agent 停机后残留 subnet.json'
+assert_agent_clean a
+table_shape "$a" ip xnet_test_foreign | diff -u "$work/foreign.before" -
 ip netns exec "$a" nft list table inet xnet_policy >/dev/null
 dial 172.24.0.3 8081 drop
 start_agent a -network-policy=true
@@ -275,6 +283,8 @@ for node in a b; do
     [[ -z $records ]] || fail 'DEL 或回滚后残留 Endpoint 记录'
 done
 stop_agents_and_assert_clean
+clear_service_dnat
+table_shape "$a" ip xnet_test_foreign | diff -u "$work/foreign.before" -
 for node in a b; do
     ip netns exec "${!node}" nft list table inet xnet_policy >/dev/null
 done

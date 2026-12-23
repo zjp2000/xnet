@@ -18,28 +18,70 @@ import (
 	"github.com/zjp2000/xnet/internal/agent"
 )
 
+func writeTestKubeconfig(t *testing.T, server string) string {
+	t.Helper()
+	config := filepath.Join(t.TempDir(), "kubeconfig")
+	data := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters: [{name: test, cluster: {server: %s}}]
+contexts: [{name: test, context: {cluster: test}}]
+current-context: test
+`, server)
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
 func TestRunDoesNotPublishAfterFailedApply(t *testing.T) {
 	for _, tt := range []struct {
-		name, pod, service, wantErr string
-		keepOld                     bool
+		name, pod, service, node, wantErr string
+		keepOld                           bool
 	}{
-		{"invalid pod CIDR", "bad", "172.23.0.0/24", "podCIDR must be", true},
-		{"invalid service CIDR", "172.24.0.0/21", "::/64", "serviceCIDR must be", true},
-		{"missing master", "172.24.0.0/21", "172.23.0.0/24", "find master device", false},
+		{"missing kubeadm ConfigMap", "", "", "", "get kube-system/kubeadm-config", true},
+		{"missing ServiceCIDR", "172.24.0.0/21", "", "", "needs networking.podSubnet and networking.serviceSubnet", true},
+		{"invalid pod CIDR", "bad", "172.23.0.0/24", "172.24.7.0/24", "podCIDR must be", true},
+		{"invalid service CIDR", "172.24.0.0/21", "::/64", "172.24.7.0/24", "serviceCIDR must be", true},
+		{"invalid node CIDR", "172.24.0.0/21", "172.23.0.0/24", "172.24.8.0/24", "outside podCIDR", true},
+		{"invalid master", "172.24.0.0/21", "172.23.0.0/24", "172.24.7.0/24", "cannot express master interface", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, false)
+			t.Setenv("NODE_NAME", "")
+			nodeName, err := os.Hostname()
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/namespaces/kube-system/configmaps/kubeadm-config":
+					if tt.pod == "" {
+						http.NotFound(w, r)
+						return
+					}
+					conf := fmt.Sprintf("networking: {podSubnet: %q, serviceSubnet: %q}", tt.pod, tt.service)
+					fmt.Fprintf(w, `{"kind":"ConfigMap","apiVersion":"v1","data":{"ClusterConfiguration":%q}}`, conf)
+				case "/api/v1/nodes":
+					if r.URL.Query().Get("watch") == "true" {
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+						return
+					}
+					fmt.Fprintf(w, `{"kind":"NodeList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":%q},"spec":{"podCIDR":%q}}]}`, nodeName, tt.node)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
 			path := filepath.Join(t.TempDir(), "subnet.json")
 			if err := os.WriteFile(path, []byte("previous subnet config"), 0600); err != nil {
 				t.Fatal(err)
 			}
-
 			// Linux cannot have an interface with this name, so the test cannot mutate it.
-			opts := agent.Options{
-				Kubeconfig: filepath.Join(t.TempDir(), "no-kubeconfig"),
-				PodCIDR:    tt.pod, ServiceCIDR: tt.service, NodeCIDR: "172.24.7.0/24", SubnetFile: path,
-			}
-			opts.MasterInterface = strings.Repeat("x", 256)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			opts := agent.Options{Kubeconfig: writeTestKubeconfig(t, server.URL), SubnetFile: path, MasterInterface: strings.Repeat("x", 256)}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			if err := agent.Run(ctx, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("run error = %v, want %q", err, tt.wantErr)
@@ -117,21 +159,9 @@ func TestRunNodeListWatch(t *testing.T) {
 			}))
 			defer server.Close()
 
-			dir := t.TempDir()
-			config := filepath.Join(dir, "kubeconfig")
-			data := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters: [{name: test, cluster: {server: %s}}]
-contexts: [{name: test, context: {cluster: test}}]
-current-context: test
-`, server.URL)
-			if err := os.WriteFile(config, []byte(data), 0600); err != nil {
-				t.Fatal(err)
-			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			opts := agent.Options{Kubeconfig: config, SubnetFile: filepath.Join(dir, "subnet.json")}
-			opts.MasterInterface = "eth0"
+			opts := agent.Options{Kubeconfig: writeTestKubeconfig(t, server.URL), SubnetFile: filepath.Join(t.TempDir(), "subnet.json"), MasterInterface: "eth0"}
 			err := agent.Run(ctx, opts)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("run error = %v, want %q", err, tc.want)

@@ -2,7 +2,7 @@
 
 ## 功能与边界
 
-XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Helm 中默认开启。可以在全新部署时显式关闭；Standalone 不支持策略。没有策略选中的 Pod 在相应方向不隔离。被隔离的方向匹配任一允许规则即可；一条连接若同时涉及隔离的源和目标，必须分别通过 Egress 与 Ingress。
+XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，默认开启。可以在全新部署时显式关闭；关闭后 `ip xnet_nat` 仍由 Agent 配置。没有策略选中的 Pod 在相应方向不隔离。被隔离的方向匹配任一允许规则即可；一条连接若同时涉及隔离的源和目标，必须分别通过 Egress 与 Ingress。
 
 支持 IPv4 `ipBlock` / `except`、Pod 与 Namespace selector（含联合匹配）、TCP/UDP/SCTP、数字和命名端口、`endPort`。已建立/关联连接的回复通过相应策略检查。Pod 的自身节点流量有节点例外；不要把它当作宿主机防火墙。`hostNetwork`、额外挂载接口、IPv6 不在策略范围内。NodePort、非 Pod Service 后端和大规模性能未验收；XNet 不提供 HostPort。
 
@@ -118,6 +118,6 @@ sudo nsenter --net="$NETNS" -- nft -a list table inet xnet_policy
 ### 安全停用步骤
 
 1. 停止向相关节点调度工作负载，停止或迁出使用 XNet 的 Pod（包括节点上依赖 XNet 的系统 Pod）。等待 kubelet 完成 DEL，核对 Endpoint、委托缓存和对应 IPAM 租约已撤下。不要先删除 CNI 文件。
-2. 执行 `make uninstall K8S_CONTEXT=xnet-test`（非默认 Release 或 Namespace 时传 `HELM_RELEASE`、`NAMESPACE`），确认 Agent 都已正常退出。核对节点不存在 XNet 的 CNI 配置、接口、路由和 NAT 链；离线或强制终止过的节点必须单独检查。
+2. 执行 `make uninstall K8S_CONTEXT=xnet-test`（非默认 Release 或 Namespace 时传 `HELM_RELEASE`、`NAMESPACE`），确认 Agent 都已正常退出。核对节点不存在 XNet 的 CNI 配置、接口、路由和 `ip xnet_nat` 表；离线或强制终止过的节点必须单独检查。
 3. 策略会保留宿主机表。确认本机无业务 Pod、Agent 已停后，在相关节点检查并仅删除 `sudo nft delete table inet xnet_policy` 对应的自有表。登记目录为空时可用 `rmdir` 删除；非空时先查明相应 DEL 状态，不清空全局 ruleset 或 IPAM 目录。
 4. 如需更改开关，确认停用完成后以目标配置重新部署，再创建 Pod。不要在既有工作负载运行时切换。
