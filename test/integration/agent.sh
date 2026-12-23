@@ -38,6 +38,9 @@ run_case() {
         .[0] | .linkinfo.info_kind == "ipvlan" and .linkinfo.info_data.mode == "l3s" and
         any(.addr_info[]; .local == "172.24.0.1" and .prefixlen == 24)
     ' >/dev/null || fail 'xnet 的设备类型、模式或地址不符'
+    ip -n "$ns" -j route show exact 172.24.0.0/24 | jq -e '
+        any(.[]; .dev == "xnet" and .scope == "link" and .prefsrc == "172.24.0.1")' >/dev/null ||
+        fail '缺少本节点 PodCIDR 的直连路由'
     ns_exec iptables -t nat -S PREROUTING | diff -u "$work/prerouting.before" -
     [[ ! -e $subnet.policy ]] || fail 'Standalone 默认不应创建策略目录'
     ns_exec iptables -t nat -C POSTROUTING -j XNET-POSTROUTING
@@ -72,12 +75,7 @@ reject() {
     [[ ! -e $subnet ]] || fail '失败后残留 subnet.json'
 }
 
-reject 'nodeCIDR must be an IPv4 CIDR' -node-cidr=bad
-reject 'no addresses left' -node-cidr=172.24.0.0/31
-reject 'serviceCIDR must be an IPv4 CIDR' -service-cidr=fd00::/64
 reject 'find master device' -master-interface=missing-parent
-
-reject 'NetworkPolicy requires Kubernetes configuration' -network-policy=true
 
 # Same-named devices with the wrong type or mode must not be deleted.
 ip -n "$ns" link add xnet type veth peer name foreign-peer
@@ -89,4 +87,4 @@ ip -n "$ns" link add link lab-parent name xnet type ipvlan mode l2
 reject 'refusing to delete xnet device'
 ip -n "$ns" -j -d link show dev xnet | jq -e '.[0].linkinfo.info_data.mode == "l2"' >/dev/null
 ip -n "$ns" link del xnet
-printf '通过：非法配置与同名设备保护\n'
+printf '通过：父接口不存在与同名设备保护\n'

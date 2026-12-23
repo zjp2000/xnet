@@ -47,7 +47,7 @@ make test
 make test-race
 ```
 
-单测覆盖参数、CIDR、路由规划、配置/缓存、策略编译与更新等 Go 逻辑。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
+单测覆盖配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及策略规则生成、选择器、IPBlock、端口范围与 NamedPort。不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
 
 ## Integration：独立网络命名空间
 
@@ -73,10 +73,12 @@ flowchart LR
     E --- API[Python API fixture]
 ```
 
-- **Agent**：Standalone 启停、显式/自动发现父接口、地址与 NAT、重复启动、非法配置与无关资源保护。
-- **Datapath**：真实委托 ADD/DEL、同/跨节点、外部观测 SNAT、模拟 Service、Node Watch 变更、Agent 异常退出恢复、netns 消失和并发分配。
-- **Hooks**：按路径测新 TCP 连接，阻断后必须有 nftables 命中计数、撤规则后必须恢复。
-- **Policy**：检查 Kubernetes 默认开启及显式启用、两侧策略、标签与 Spec、首包、规则漂移、非法 Pod、IP 复用、API 间歇中断和 Agent 恢复。
+| 套件 | 主要验证 |
+| --- | --- |
+| `agent` | Standalone 启停、父接口发现、地址和 NAT、外部网络资源保护 |
+| `datapath` | IPvLAN L3S、Node 路由收敛、真实 TCP 出站 SNAT、SIGKILL 恢复、CNI/IPAM 生命周期与回滚 |
+| `hooks` | Netfilter 挂点与绕过路径、TCP DNAT、Hairpin SNAT、nftables 命中计数 |
+| `policy` | 策略默认开启与基础执行、nftables 增量更新和漂移修复、CNI ADD 后首条受控流量、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
 
 API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
 
@@ -102,7 +104,7 @@ make test-e2e KIND_NODE_IMAGE=kindest/node:v1.35.8
 | --- | --- |
 | `connectivity` | NodeCIDR 归属、双向同/跨节点、DNS、本机 `xnet` 路径、Pod 重建；两个 Worker 的节点出口 SNAT |
 | `service` | ClusterIP 同/跨节点、本地回流、端口映射、DNS、混合后端和 EndpointSlice 增删 |
-| `policy` | 真实 NetworkPolicy API、两方向隔离、跨 Namespace/选择器/端口、ClusterIP、规则的更新/删除、Init Container/主容器启动阶段与身份更换 |
+| `policy` | 真实 NetworkPolicy API、Ingress/Egress 独立限制、Pod/Namespace 标签变化、IPBlock/except、NamedPort、端口范围和策略并集；验证直连及 ClusterIP 的 DNAT 后匹配、Pod 启动隔离和策略删除恢复 |
 | `lifecycle` | Pod 重新调度、逐个重启 Worker 的 Agent、已有策略和网络恢复、新 Pod 接入 |
 
 默认按 `connectivity → service → policy → lifecycle` 串行运行，只创建一次集群。独立 kubeconfig、唯一集群名称和镜像标签与普通部署无关，不使用 `K8S_CONTEXT` 或 `IMAGE`。SNAT 测试从 Pod 请求 kind Docker bridge 上的临时 HTTP CGI 回显容器，校验实际 TCP 对端是对应 Worker 的 eth0 IPv4，不访问公网、不发布宿主机端口。

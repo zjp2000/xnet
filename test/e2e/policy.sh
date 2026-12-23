@@ -23,7 +23,7 @@ startup_probe_blocked() {
 }
 
 policy() {
-    local old_uid new_uid policy_local_url policy_remote_url
+    local old_uid new_uid policy_local_url policy_remote_url pod_cidr
     create_service policy-local '{"xnet.io/pod":"server-a"}'
     create_service policy-remote '{"xnet.io/pod":"server-b"}'
     await 30 '本地策略 Service EndpointSlice' endpoints_are policy-local '["server-a"]'
@@ -64,18 +64,21 @@ policy() {
     clear_policies
     policy_paths server-a server-b
 
+    pod_cidr=$(k -n kube-system get configmap kubeadm-config -o json | jq -er '.data.ClusterConfiguration' |
+        awk '$1 == "podSubnet:" {print $2}')
+    [[ -n $pod_cidr ]] || fail '无法读取集群 PodCIDR'
     expect_http "$test_ns" client-a "http://$server_a:8083/id" server-a
+    # Limit the address match to PodCIDR so neither ClusterIP can match before DNAT.
     apply_policy "$test_ns" ip-range "{\"podSelector\":{\"matchLabels\":{\"role\":\"client\"}},\"policyTypes\":[\"Egress\"],
-        \"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"0.0.0.0/0\",\"except\":[\"$server_b/32\"]}}],
+        \"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$pod_cidr\",\"except\":[\"$server_b/32\"]}}],
                      \"ports\":[{\"port\":8080,\"endPort\":8082}]}]}"
-    # DNS itself is intentionally denied by the port range; use direct IPs for these probes.
-    expect_http "$test_ns" client-a "$a_url" server-a
-    expect_http "$test_ns" client-a "$b_url" drop
+    policy_paths server-a drop # Use direct IPs; the port range does not allow DNS.
     expect_http "$test_ns" client-a "http://$server_a:8083/id" drop
+    # The remote Service uses frontend port 8080, but only its backend port 8081 is allowed.
     apply_policy "$test_ns" ip-union "{\"podSelector\":{\"matchLabels\":{\"role\":\"client\"}},\"policyTypes\":[\"Egress\"],
         \"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$server_b/32\"}}],\"ports\":[{\"port\":8081}]}]}"
-    expect_http "$test_ns" client-a "$a_url" server-a
-    expect_http "$test_ns" client-a "$b_url" server-b
+    policy_paths server-a server-b
+    expect_http "$test_ns" client-a "http://$server_a:8083/id" drop
     clear_policies
     expect_http "$test_ns" client-a "http://$server_a:8083/id" server-a
 

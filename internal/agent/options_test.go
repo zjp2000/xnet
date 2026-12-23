@@ -2,6 +2,7 @@ package agent
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zjp2000/xnet/internal/subnet"
@@ -10,14 +11,15 @@ import (
 func TestValidateAndDefault(t *testing.T) {
 	for _, tt := range []struct {
 		name, pod, node, service string
-		policy, valid            bool
+		policy                   bool
+		wantErr                  string
 	}{
-		{"kubernetes", "", "", "", false, true},
-		{"kubernetes policy", "", "", "", true, true},
-		{"standalone", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", false, true},
-		{"standalone policy", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", true, false},
-		{"missing node CIDR", "172.24.0.0/16", "", "10.96.0.0/12", false, false},
-		{"missing service CIDR", "172.24.0.0/16", "172.24.1.0/24", "", false, false},
+		{"kubernetes", "", "", "", false, ""},
+		{"kubernetes policy", "", "", "", true, ""},
+		{"standalone", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", false, ""},
+		{"standalone policy", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", true, "NetworkPolicy requires Kubernetes configuration"},
+		{"missing node CIDR", "172.24.0.0/16", "", "10.96.0.0/12", false, "requires ServiceCIDR and NodeCIDR"},
+		{"missing service CIDR", "172.24.0.0/16", "172.24.1.0/24", "", false, "requires ServiceCIDR and NodeCIDR"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := Options{
@@ -25,17 +27,22 @@ func TestValidateAndDefault(t *testing.T) {
 				SubnetFile:        filepath.Join(t.TempDir(), "subnet.json"),
 				RequestedNodeCIDR: tt.node, NetworkPolicy: tt.policy,
 			}
-			if err := opts.ValidateAndDefault(); (err == nil) != tt.valid {
-				t.Fatalf("ValidateAndDefault() = %v, want valid = %v", err, tt.valid)
+			err := opts.ValidateAndDefault()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("ValidateAndDefault() = %v, want %q", err, tt.wantErr)
+				}
+				return
 			}
-			if tt.valid {
-				wantDir := ""
-				if tt.policy {
-					wantDir = opts.SubnetFile + ".policy"
-				}
-				if opts.Config.MasterInterface != "eth0" || opts.Config.PolicyDir != wantDir {
-					t.Fatalf("unexpected config: %+v", opts.Config)
-				}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantDir := ""
+			if tt.policy {
+				wantDir = opts.SubnetFile + ".policy"
+			}
+			if opts.Config.MasterInterface != "eth0" || opts.Config.PolicyDir != wantDir {
+				t.Fatalf("unexpected config: %+v", opts.Config)
 			}
 		})
 	}

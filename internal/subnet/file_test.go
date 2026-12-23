@@ -20,8 +20,8 @@ func TestReadConfChecksNetwork(t *testing.T) {
 		{"missing node", "172.24.0.0/16", "", "10.96.0.0/12", "eth0", "nodeCIDR"},
 		{"missing service", "172.24.0.0/16", "172.24.1.0/24", "", "eth0", "serviceCIDR"},
 		{"missing master", "172.24.0.0/16", "172.24.1.0/24", "10.96.0.0/12", "", "masterInterface"},
-		{"bad service", "172.24.0.0/16", "172.24.1.0/24", "bad", "eth0", "serviceCIDR"},
-		{"IPv6 service", "172.24.0.0/16", "172.24.1.0/24", "fd00::/64", "eth0", "serviceCIDR"},
+		{"bad service", "172.24.0.0/16", "172.24.1.0/24", "bad", "eth0", "serviceCIDR must be an IPv4 CIDR"},
+		{"IPv6 service", "172.24.0.0/16", "172.24.1.0/24", "fd00::/64", "eth0", "serviceCIDR must be an IPv4 CIDR"},
 		{"outside pod", "172.24.0.0/16", "172.25.1.0/24", "10.96.0.0/12", "eth0", "outside podCIDR"},
 		{"no pod addresses", "172.24.0.0/16", "172.24.1.0/31", "10.96.0.0/12", "eth0", "no addresses left"},
 	} {

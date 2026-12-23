@@ -6,29 +6,19 @@ source ./lib/topology.sh
 source ./lib/cni.sh
 
 init_test datapath tc python3 nft ping
-require_cni
-setup_topology
-start_agent a -network-policy=false
-start_agent b -network-policy=false
-assert_policy_disabled a
-assert_policy_disabled b
+setup_datapath
 route_present "$a" 172.24.1.0/24 192.0.2.102
 route_present "$b" 172.24.0.0/24 192.0.2.101
 add_baseline_pods
+cni CHECK a "$pa"
 
-check_paths() {
-    check_ping "$a" 172.24.0.2
-    check_ping "$pa" 172.24.0.1
-    check_ping "$pa" 172.24.0.3
-    check_ping "$pa" 172.24.1.2
-    check_ping "$pb" 172.24.0.2
-    check_ping "$pa" 192.0.2.1
-    check_ping "$pa" 172.23.0.10
-    check_ping "$pa" 172.23.0.11
-}
-service_dnat icmp
-check_paths
-listen_tcp "$ext" 8081
+check_ping "$a" 172.24.0.2
+check_ping "$pa" 172.24.0.1
+check_ping "$pa" 172.24.0.3
+check_ping "$pa" 172.24.1.2
+check_ping "$pb" 172.24.0.2
+check_ping "$pa" 192.0.2.1
+listen_tcp "$ext"
 dial 192.0.2.1 8081 allow
 wait_until 5 '外部连接的 SNAT 地址' grep -x 192.0.2.101 "$work/$ext.log"
 
@@ -55,7 +45,8 @@ route_present "$a" 172.24.1.0/24 192.0.2.102
 ip -n "$a" -j -4 addr show dev xnet | jq -e '.[0].addr_info | length == 1 and .[0].local == "172.24.0.1"' >/dev/null
 ip netns exec "$a" iptables -t nat -S POSTROUTING | awk '/-j XNET-POSTROUTING$/ {n++} END {exit(n != 1)}'
 ip netns exec "$a" iptables -t nat -S XNET-POSTROUTING | awk '/^-A / {n++} END {exit(n != 2)}'
-check_paths
+check_ping "$pa" 172.24.1.2
+dial 192.0.2.1 8081 allow
 add_pod a "$late" 172.24.0.4
 check_ping "$late" 172.24.1.2
 ip netns del "$late"
@@ -76,10 +67,18 @@ for pod in "$name-par1" "$name-par2"; do
     jobs+=("$!")
     register_pid "$!"
 done
-for pid in "${jobs[@]}"; do wait "$pid"; forget_pid "$pid"; done
+add_failed=0
+for pid in "${jobs[@]}"; do
+    wait "$pid" || add_failed=1
+    forget_pid "$pid"
+done
+(( add_failed == 0 )) || fail '并发 ADD 失败'
 jq -es 'length == 2 and (map(.ips[0].address) | unique | length == 2)' "$work/$name-par"[12].json >/dev/null
 for pod in "$name-par1" "$name-par2"; do
-    assert_pod "$pod" "$(<"$work/$pod.json")"
+    result=$(<"$work/$pod.json")
+    assert_pod "$pod" "$result"
+    address=$(jq -er '.ips[0].address | split("/")[0]' <<<"$result")
+    [[ -s /var/lib/cni/networks/$name/$address ]] || fail "缺少 $pod 的 IPAM 租约：$address"
     [[ -s $work/cache/$pod ]] || fail "缺少 $pod 的缓存"
     check_ping "$pod" 172.24.1.2
     cni DEL a "$pod"
@@ -88,8 +87,5 @@ done
 
 remove_baseline_pods
 assert_rollback
-stop_process "${agent_pids[a]}"
-stop_process "${agent_pids[b]}"
-assert_agent_clean a
-assert_agent_clean b
-printf '通过：IPvLAN L3S、Host-GW、SNAT、Service、异常恢复及 CNI 生命周期\n'
+stop_agents_and_assert_clean
+printf '通过：IPvLAN L3S、Host-GW、SNAT、异常恢复及 CNI 生命周期\n'

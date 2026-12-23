@@ -74,6 +74,15 @@ start_agent() {
     ip netns exec "${!node}" iptables -t nat -S PREROUTING | diff -u <(printf '%s\n' '-P PREROUTING ACCEPT') -
 }
 
+setup_datapath() {
+    require_cni
+    setup_topology
+    start_agent a -network-policy=false
+    start_agent b -network-policy=false
+    assert_policy_disabled a
+    assert_policy_disabled b
+}
+
 assert_policy_disabled() {
     local node=$1
     jq -e 'has("policyDir") | not' "$work/$node.json" >/dev/null
@@ -92,6 +101,13 @@ assert_agent_clean() {
     if grep -Fq XNET-POSTROUTING <<<"$rules"; then fail 'Agent 退出后残留 XNet NAT 规则'; fi
 }
 
+stop_agents_and_assert_clean() {
+    stop_process "${agent_pids[a]}"
+    stop_process "${agent_pids[b]}"
+    assert_agent_clean a
+    assert_agent_clean b
+}
+
 route_present() {
     ip -n "$1" route show proto 200 exact "$2" | grep -F "via $3 dev lab-parent"
 }
@@ -99,33 +115,23 @@ route_present() {
 no_owned_route() { [[ -z $(ip -n "$1" route show proto 200 exact "$2") ]]; }
 
 service_dnat() {
-    local protocol=$1
-    local -a local_args=() remote_args=()
-    if [[ $protocol == tcp ]]; then
-        local_args=(--dport 8080 -j DNAT --to-destination 172.24.0.3:8081)
-        remote_args=(--dport 8080 -j DNAT --to-destination 172.24.1.2:8081)
-    else
-        local_args=(-j DNAT --to-destination 172.24.0.3)
-        remote_args=(-j DNAT --to-destination 172.24.1.2)
-    fi
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.10 -p "$protocol" "${local_args[@]}"
-    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p "$protocol" "${remote_args[@]}"
+    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.10 -p tcp --dport 8080 -j DNAT --to-destination 172.24.0.3:8081
+    ip netns exec "$a" iptables -t nat -A OUTPUT -d 172.23.0.11 -p tcp --dport 8080 -j DNAT --to-destination 172.24.1.2:8081
 }
 
 listen_tcp() {
-    local ns=$1 port=${2:-8081}
-    ip netns exec "$ns" python3 -u - "$port" >>"$work/$ns.log" 2>&1 <<'PY' &
-import socket, sys
-with socket.create_server(("0.0.0.0", int(sys.argv[1]))) as server:
-    print(f"ready:{sys.argv[1]}", flush=True)
+    local ns=$1
+    ip netns exec "$ns" python3 -u - >>"$work/$ns.log" 2>&1 <<'PY' &
+import socket
+with socket.create_server(("0.0.0.0", 8081)) as server:
+    print("ready:8081", flush=True)
     while True:
         conn, peer = server.accept()
         with conn:
             print(peer[0], flush=True)
 PY
-    listener_pid=$!
-    register_pid "$listener_pid"
-    wait_until 10 "$ns TCP 监听端口 $port" grep -x "ready:$port" "$work/$ns.log"
+    register_pid "$!"
+    wait_until 10 "$ns TCP 监听端口 8081" grep -x 'ready:8081' "$work/$ns.log"
 }
 
 check_ping() { ip netns exec "$1" ping -q -c 1 -W 2 "$2" >/dev/null || fail "$1 无法访问 $2"; }

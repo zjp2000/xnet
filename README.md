@@ -53,18 +53,15 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 
 ## 开发与测试
 
-```bash
-make build
-make check
-make test-integration
-make test-e2e
-```
+`make build` 构建本地二进制。测试入口按职责划分：
 
-| 层级 | 测试内容 | 环境 |
+| 命令 | 环境 | 验证内容 |
 | --- | --- | --- |
-| Unit | Go 单元测试 | Go |
-| Integration | Linux 网络数据面 | Linux、root、标准 CNI 插件 |
-| E2E | Kubernetes 集群网络行为 | Linux、Docker、kind、kubectl、Helm |
+| `make test` | Go，无需 root | 配置校验与默认值、地址和路由计算、策略规则及内部状态 |
+| `make test-race` | Go、C 编译器 | Go 单元测试及竞态检测 |
+| `make check` | 非特权环境 | 静态检查、单元测试和基础构建验证 |
+| `make test-integration` | Linux netns、root、标准 CNI 插件 | 内核网络、CNI/IPAM、策略执行及故障恢复 |
+| `make test-e2e` | Linux、Docker、kind、kubectl、Helm | 真实 Kubernetes 部署、Pod 网络、Service 和 NetworkPolicy 语义 |
 
 详细依赖、测试套件、配置和故障排查见[开发与测试指南](docs/development.md)。
 

@@ -5,17 +5,12 @@ source ./lib/common.sh
 source ./lib/topology.sh
 source ./lib/cni.sh
 
-init_test hooks tc python3 nft ping
-require_cni
-setup_topology
-start_agent a -network-policy=false
-start_agent b -network-policy=false
-assert_policy_disabled a
-assert_policy_disabled b
+init_test hooks tc python3 nft
+setup_datapath
 add_baseline_pods
 listen_tcp "$pa2"
 listen_tcp "$pb"
-service_dnat tcp
+service_dnat
 
 add_probe() {
     local ns=$1 hook=$2 match=$3
@@ -62,9 +57,6 @@ listen_tcp "$ext"
 probe "$a" output 'ip saddr 172.24.0.2 ip daddr 192.0.2.1 tcp dport 8081' 192.0.2.1 8081
 ip -n "$ext" route add 172.24.0.0/24 via 192.0.2.101
 probe "$a" input 'ip saddr 192.0.2.1 ip daddr 172.24.0.3 tcp dport 8081' 172.24.0.3 8081 "$ext"
-printf '通过：IPvLAN L3S 的 nftables 策略挂点验证\n'
 remove_baseline_pods
-stop_process "${agent_pids[a]}"
-stop_process "${agent_pids[b]}"
-assert_agent_clean a
-assert_agent_clean b
+stop_agents_and_assert_clean
+printf '通过：IPvLAN L3S 的 nftables 策略挂点验证\n'
