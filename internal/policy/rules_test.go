@@ -2,7 +2,6 @@ package policy
 
 import (
 	"fmt"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -52,10 +51,10 @@ func requireOnlySetChanges(t *testing.T, script string) {
 
 func TestSelectorSetNamesKeepDistinctKeys(t *testing.T) {
 	sets := make(policySets)
-	program := newPolicyRules()
+	program := &policyRules{sets: make(map[string]string)}
 	value := strings.Repeat("a", 60)
-	a := selectPeer(networking.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": value + ".a"}}}, "team-a", "ip saddr").podMatch
-	b := selectPeer(networking.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": value + "_a"}}}, "team-a", "ip saddr").podMatch
+	a := selectPeer(networking.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": value + ".a"}}}, "team-a").match
+	b := selectPeer(networking.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": value + "_a"}}}, "team-a").match
 	first := sets.useSet(program, "peer", a, "", "")
 	second := sets.useSet(program, "peer", b, "", "")
 	const prefix = "peer_team-a_app_kubernetes_io_name_"
@@ -90,7 +89,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 	s := &snapshot{pods: pods, namespaces: namespaces, policies: map[string][]*networking.NetworkPolicy{"main": policies}}
 	index := compile(s)
 	ep := endpoint.Endpoint{Namespace: "main", IP: server.ip, IfName: "eth0"}
-	host, pod := index.hostRules(testPool), index.podRules(testPool, ep, true)
+	host, pod := index.hostRules(testPool), index.podRules(testPool, ep, bindingFor(index, ep.IP))
 	initial := host.script(nftState{})
 	requireInScript(t, initial, "ip daddr vmap @ingress_by_pod_ip", "ip saddr vmap @egress_by_pod_ip",
 		"172.24.1.2 : goto ig_", "172.24.1.2 : goto eg_", "172.24.1.3 : return", "tcp dport 80-82 return",
@@ -107,7 +106,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 	wrongRole.pod.Labels["role"] = "client"
 	pods[wrongRole.ip] = wrongRole
 	index = compile(s)
-	nextHost, nextPod := index.hostRules(testPool), index.podRules(testPool, ep, true)
+	nextHost, nextPod := index.hostRules(testPool), index.podRules(testPool, ep, bindingFor(index, ep.IP))
 	for _, script := range []string{nextHost.script(host), nextPod.script(pod)} {
 		requireOnlySetChanges(t, script)
 		requireInScript(t, script, "delete element inet xnet_policy peer_", "{ 172.24.1.3 }", "add element inet xnet_policy peer_", "{ 172.24.1.4 }")
@@ -118,7 +117,7 @@ func TestLabelChangesOnlyUpdateAffectedSets(t *testing.T) {
 	for _, tc := range []struct {
 		script string
 		remote bool
-	}{{index.hostRules(testPool).script(nextHost), true}, {index.podRules(testPool, ep, true).script(nextPod), false}} {
+	}{{index.hostRules(testPool).script(nextHost), true}, {index.podRules(testPool, ep, bindingFor(index, ep.IP)).script(nextPod), false}} {
 		requireOnlySetChanges(t, tc.script)
 		requireInScript(t, tc.script, "delete element inet xnet_policy peer_", "{ 172.24.1.4 }")
 		if strings.Contains(tc.script, "172.24.2.2") != tc.remote {
@@ -148,14 +147,15 @@ func TestNamedPortTuplesAndIsolationUnion(t *testing.T) {
 	requireInScript(t, initial, "ip daddr . meta l4proto . th dport @target_port_main_role_client_tcp_http_",
 		"ip daddr . meta l4proto . th dport @peer_port_main_role_web_tcp_http_",
 		"{ 172.24.1.2 . tcp . 8080 }", "{ 172.24.1.3 . tcp . 8080, 172.24.2.2 . tcp . 9090 }")
-	deny := index.verdicts[egress].entries[localWeb.ip.String()]
+	deny := before.sets[dispatch[egress]].elements.entries[localWeb.ip.String()]
 	client.pod = client.pod.DeepCopy()
 	client.pod.Labels["role"] = "other"
 	pods[client.ip] = client
 	index = compile(s)
-	script := index.hostRules(testPool).script(before)
+	after := index.hostRules(testPool)
+	script := after.script(before)
 	requireInScript(t, script, "delete set inet xnet_policy target_port_", "delete set inet xnet_policy peer_port_", "172.24.1.2 : return", "172.24.1.2 : "+deny)
-	if index.verdicts[egress].entries[localWeb.ip.String()] != deny || len(index.groups) != 1 || len(index.sets) != 0 {
+	if after.sets[dispatch[egress]].elements.entries[localWeb.ip.String()] != deny || len(index.groups) != 1 || len(index.sets) != 0 {
 		t.Fatalf("remaining policy must continue to isolate egress:\n%s", script)
 	}
 }
@@ -193,8 +193,8 @@ func TestPolicyChangesOnlyUpdateAffectedNFTObjects(t *testing.T) {
 		policies:   map[string][]*networking.NetworkPolicy{"a": {forA}, "b": {forB}},
 	}
 	index := compile(s)
-	groupA := strings.TrimPrefix(index.verdicts[ingress].entries[a.ip.String()], "goto ")
-	groupB := strings.TrimPrefix(index.verdicts[ingress].entries[b.ip.String()], "goto ")
+	groupA := groupFor(index, a.ip, ingress)
+	groupB := groupFor(index, b.ip, ingress)
 	if groupA == groupB {
 		t.Fatal("same policy names in distinct namespaces must not share a group")
 	}
@@ -234,62 +234,6 @@ func TestPolicyChangesOnlyUpdateAffectedNFTObjects(t *testing.T) {
 	}
 }
 
-func TestInvalidTargetSelectorDiscardsAllows(t *testing.T) {
-	pod := policyPod("main", "web", "172.24.1.2", true, 8080)
-	other := policyPod("main", "other", "172.24.1.3", true, 8080)
-	unaffected := policyPod("other", "web", "172.24.1.4", true, 8080)
-	policies := []*networking.NetworkPolicy{
-		{ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: "main"}, Spec: networking.NetworkPolicySpec{
-			Ingress: []networking.NetworkPolicyIngressRule{{From: []networking.NetworkPolicyPeer{{PodSelector: roleSelector("web")}}}},
-		}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "main"}, Spec: networking.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "role", Operator: "Invalid"}}},
-		}},
-	}
-	index := compile(&snapshot{pods: map[netip.Addr]podIP{pod.ip: pod, other.ip: other, unaffected.ip: unaffected}, policies: map[string][]*networking.NetworkPolicy{"main": policies}})
-	if len(index.sets) != 0 || len(index.groups) != 2 {
-		t.Fatal("unused sets from invalid policy program must not survive")
-	}
-	for _, dir := range []direction{ingress, egress} {
-		group := index.groups[strings.TrimPrefix(index.verdicts[dir].entries[pod.ip.String()], "goto ")]
-		if group == nil || len(group.allow) != 0 || groupFor(index, other.ip, dir) != groupFor(index, pod.ip, dir) || groupFor(index, unaffected.ip, dir) != "return" {
-			t.Fatalf("direction %d: expected namespace-local isolation without allows", dir)
-		}
-	}
-}
-
-func TestCompileIsIdempotent(t *testing.T) {
-	s := exampleSnapshot(100, 10)
-	first := compile(s)
-	wantHost := first.hostRules(testPool)
-	for range 10 {
-		// Reinsert all resources in reverse order, including the policies in each namespace.
-		other := &snapshot{pods: make(map[netip.Addr]podIP), namespaces: make(map[string]labels.Set), policies: make(map[string][]*networking.NetworkPolicy)}
-		for _, ip := range slices.Backward(slices.SortedFunc(maps.Keys(s.pods), netip.Addr.Compare)) {
-			other.pods[ip] = s.pods[ip]
-		}
-		for _, namespace := range slices.Backward(slices.Sorted(maps.Keys(s.namespaces))) {
-			other.namespaces[namespace] = s.namespaces[namespace]
-			policies := slices.Clone(s.policies[namespace])
-			slices.Reverse(policies)
-			other.policies[namespace] = policies
-		}
-		second := compile(other)
-		if diff := second.hostRules(testPool).script(wantHost); diff != "" {
-			t.Fatalf("unexpected host diff: %s", diff)
-		}
-		for _, pod := range s.pods {
-			if !pod.local {
-				continue
-			}
-			ep := endpoint.Endpoint{Namespace: pod.pod.Namespace, IP: pod.ip, IfName: "eth0"}
-			if diff := second.podRules(testPool, ep, true).script(first.podRules(testPool, ep, true)); diff != "" {
-				t.Fatalf("unexpected pod diff: %s", diff)
-			}
-		}
-	}
-}
-
 func TestNamedPortsIncludeRestartableInitOnly(t *testing.T) {
 	pod := policyPod("main", "web", "172.24.1.2", true, 80).pod
 	always := core.ContainerRestartPolicyAlways
@@ -305,12 +249,16 @@ func TestNamedPortsIncludeRestartableInitOnly(t *testing.T) {
 	}
 }
 
-func exampleSnapshot(pods, policies int) *snapshot {
+func exampleSnapshot(pods, policies, locals int) *snapshot {
 	s := &snapshot{pods: make(map[netip.Addr]podIP, pods), namespaces: make(map[string]labels.Set), policies: make(map[string][]*networking.NetworkPolicy)}
 	for i := range pods {
 		namespace := fmt.Sprintf("ns-%d", i%5)
-		ip := fmt.Sprintf("172.24.%d.%d", 1+i/250, 2+i%250)
-		pod := policyPod(namespace, fmt.Sprintf("role-%d", i%policies), ip, i < 250, 8080)
+		ip := fmt.Sprintf("172.24.1.%d", i+2)
+		if i >= locals {
+			j := i - locals
+			ip = fmt.Sprintf("172.24.%d.%d", 2+j/250, 2+j%250)
+		}
+		pod := policyPod(namespace, fmt.Sprintf("role-%d", i%policies), ip, i < locals, 8080)
 		s.pods[pod.ip] = pod
 		s.namespaces[namespace] = labels.Set{"team": namespace}
 	}
@@ -331,7 +279,7 @@ func exampleSnapshot(pods, policies int) *snapshot {
 
 func BenchmarkCompilePolicy(b *testing.B) {
 	for _, size := range [][2]int{{100, 10}, {1000, 50}, {5000, 100}} {
-		s := exampleSnapshot(size[0], size[1])
+		s := exampleSnapshot(size[0], size[1], 250)
 		b.Run(fmt.Sprintf("%dPods-%dPolicies", size[0], size[1]), func(b *testing.B) {
 			for b.Loop() {
 				compile(s)
@@ -342,11 +290,11 @@ func BenchmarkCompilePolicy(b *testing.B) {
 
 func BenchmarkPolicyReconcileDiff(b *testing.B) {
 	for _, size := range [][2]int{{100, 10}, {1000, 50}, {5000, 100}} {
-		s := exampleSnapshot(size[0], size[1])
+		s := exampleSnapshot(size[0], size[1], 250)
 		ep := endpoint.Endpoint{Namespace: "ns-0", IP: netip.MustParseAddr("172.24.1.2"), IfName: "eth0"}
 		first, second := compile(s), compile(s)
 		beforeHost, afterHost := first.hostRules(testPool), second.hostRules(testPool)
-		beforePod, afterPod := first.podRules(testPool, ep, true), second.podRules(testPool, ep, true)
+		beforePod, afterPod := first.podRules(testPool, ep, bindingFor(first, ep.IP)), second.podRules(testPool, ep, bindingFor(second, ep.IP))
 		b.Run(fmt.Sprintf("%dPods-%dPolicies", size[0], size[1]), func(b *testing.B) {
 			for b.Loop() {
 				if afterHost.script(beforeHost) != "" || afterPod.script(beforePod) != "" {

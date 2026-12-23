@@ -21,16 +21,16 @@ XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Hel
 
 `policy.Run` 使用 client-go Informer 监听全集群的 Pod、Namespace 和 NetworkPolicy，过滤无关更新，通过容量为 1 的 channel 合并事件。先等待三个事件处理器同步及本机数据面初始化，再执行首次协调；规则应用成功后才通知 Agent Ready。
 
-控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），结合已验证的 Endpoint 构建临时 Snapshot，先绑定本机策略目标，再编译被引用的规则片段和成员集合，最后生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
+控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮打开并校验 Endpoint netns，然后从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），构建只读 Snapshot。Compiler 只编译生效的策略片段、复用策略组并建立本地 PodBinding；Selector 解析不依赖 nftables 地址方向，Membership 注册共享 Set 并分别计算宿主机与本机成员。最后由 Renderer 生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
 
 - 对本机，Endpoint 的 IP 必须属于本节点分配池，Pod 的 Namespace、Name、UID、NodeName 与 API 对象对应，netns 的设备号和 inode 必须对应当前打开的句柄。可在 kubelet 尚未更新 `status.podIP` 时完成初始规则。对远端，只使用满足安全条件且有有效 IPv4 的非终止 Pod；冲突地址不参与 selector 放行。
 - 仅在存在有效本机 Endpoint 的 Namespace 解析策略的顶层 selector。一条策略只有选中本机 Endpoint 才编译该方向的允许片段；远端 Pod 仍参与活跃片段的 Peer 成员计算。顶层 selector 非法时，该 Namespace 的有效本机 Endpoint 双向隔离，不保留其他策略的 Allow。
-- 每个本机 IP 分别绑定 Ingress 和 Egress 的有序策略组合。未选中该方向的策略时显式返回；选中但无允许规则时默认拒绝（保留回复例外）。多条策略的 Allow 取并集，单条规则内的 Peer 并集与 Port 并集取交集；不同规则之间不交叉组合。
+- 每个身份已确认的本机 IP 都有一个 PodBinding，分别引用 Ingress 和 Egress 的有序策略组合。无绑定表示隔离；有绑定但某方向无策略组表示该方向不隔离；有组但无允许规则表示默认拒绝（保留回复例外）。多条策略的 Allow 取并集，单条规则内的 Peer 并集与 Port 并集取交集；不同规则之间不交叉组合。
 - `podSelector` 单独出现时使用策略所属 Namespace；与 `namespaceSelector` 同时出现时，两个条件都要满足。普通 Peer selector 使用共享地址集合，没有普通 target 或隔离范围集合。命名端口用目的 IP、传输协议和实际数字端口组成的元组匹配，Ingress 仍使用被选中目标的命名端口。`ipBlock` 编译为 IPv4 地址匹配并排除 `except` 前缀；端口范围在规则中表示。Service 路径的宿主机匹配基于转换后的后端，而非 ClusterIP。
 
 ## nftables 对象与增量更新
 
-宿主机和 Pod 都使用 `inet xnet_policy`。宿主机 `host_in`、`host_out`、`host_fwd` 把属于本节点分配池的流量 `jump` 到方向链。Pod IP → verdict map 中每个已验证 IP 有明确的 `return`（未隔离）或 `goto ig_<hash>` / `goto eg_<hash>`（隔离组合）。同方向、同一组完整策略身份共享一个执行链；组合名不依赖 IP、UID、成员或规则内容。无有效登记或未获批准的本机 IP 不存在于分发表中，未命中即拒绝。以下为简化示例：
+宿主机和 Pod 都使用 `inet xnet_policy`。宿主机 `host_in`、`host_out`、`host_fwd` 把属于本节点分配池的流量 `jump` 到方向链。Host Renderer 将绑定转换成 Pod IP → verdict map，每个已验证 IP 有明确的 `return`（未隔离）或 `goto ig_<hash>` / `goto eg_<hash>`（隔离组合）。同方向、同一组完整策略身份共享一个执行链；组合名不依赖 IP、UID、成员或规则内容。无有效登记或未获批准的本机 IP 不存在于分发表中，未命中即拒绝。以下为简化示例：
 
 ```nft
 map ingress_by_pod_ip {
@@ -50,7 +50,7 @@ chain ig_example {
 
 组合内展开各策略片段并去重，允许时直接 `return` 而非 `accept`。`jump` 入口、`goto` 组合与 `return` 的配合，确保本地 Service 在 Egress 放行之后仍检查 Ingress；不能用一个命中和未命中都返回的独立子链表达允许结果。只有隔离链中的已建立/关联回复方向享有回复例外，原请求方向继续受当前规则约束。
 
-Pod 的 `pod_in` / `pod_out` 执行同节点检查，阻止接口上的 IPv6，并在 `pod_out` 校验 IPv4 源地址。Pod 仅将自己的两方向组合直接展开到固定 `incoming` / `outgoing`，不复制宿主机 map 或其他组合；未批准 Endpoint 保留双向隔离路径。每个被引用的唯一 Set 只计算一次成员，宿主机使用全体有效 Peer，Pod 使用本机成员视图。
+Pod 的 `pod_in` / `pod_out` 执行同节点检查，阻止接口上的 IPv6，并在 `pod_out` 校验 IPv4 源地址。Pod Renderer 直接读取绑定，将自己的两方向组合展开到固定 `incoming` / `outgoing`，不复制宿主机 map 或其他组合；未批准 Endpoint 保留双向隔离路径。每个被引用的唯一 Set 只计算一次成员，宿主机使用全体有效 Peer，Pod 使用本机成员视图。
 
 对象键、名称和规则顺序稳定。Agent 比较期望状态与上一次成功应用的状态：纯 Peer 标签或 IP 变化只更新相关 Set 元素；远端成员不会改变 Pod 的本地 Set。目标变化可以替换一个方向的 verdict；新建组合先创建链，替换同 IP 的 verdict 先删旧元素再加新值，删除链或 Set 前先解除引用。端口修改不改变组合身份，只更新受影响的链和 Pod；最后一个引用消失后回收不再使用的链和 Set。相同输入在非审计轮不写入 nftables。
 
@@ -62,39 +62,15 @@ Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重�
 
 ### 规模对照
 
-`TestScalePolicyCounts` 和 `BenchmarkScalePolicy` 使用同一批合成数据：100 个本机 Pod、100 个远端 Pod，单 Namespace；`shared` 有 1 个活跃策略和 100 个仅选中远端 Pod 的策略，`ten` 为 10 个互斥组合，`overlap` 为基础策略加 7 个重叠 selector（产生 100 个实际组合）。修改前在 `3d8bb2e` 上加入同一测试数据及 benchmark 计数，未在生产代码保留旧编译器。
+`TestScalePolicyCounts` 验证 100 个本机 Pod、100 个远端 Pod 的三种策略分布：`shared` 为 1 个共享组合（另有 100 条策略只匹配远端目标），`ten` 为 10 个互斥组合，`overlap` 为 100 个实际重叠组合。三个场景中，新增匹配活跃 Peer 的远端 Pod 都只产生一条宿主机 `add element`，不修改 Pod 表。高度重叠仍会增加需要展开的宿主机规则数。
 
-以下是实际生成的期望 nftables 对象数量，Ch = 链（含固定入口及 Hook），R = 规则，S = Set（不含 Map）。各场景宿主机都有 2 个 Map、各 100 个元素；代表性 Pod 表均无 Map。
-
-| 分布 | 宿主机 Ch / R / S（旧 → 新） | Pod Ch / R / S（旧 → 新） | 新宿主机隔离组合 |
-| --- | --- | --- | ---: |
-| shared | 6 / 112 / 203 → 6 / 11 / 1 | 4 / 110 / 203 → 4 / 9 / 1 | 1 |
-| ten | 6 / 21 / 21 → 15 / 38 / 10 | 4 / 19 / 21 → 4 / 9 / 1 | 10 |
-| overlap | 6 / 19 / 17 → 105 / 624 / 8 | 4 / 17 / 17 → 4 / 15 / 7 | 100 |
-
-三个场景中，新增一个匹配活跃 Peer 的远端 Pod，宿主机均只写一条 `add element`（一个元素、一个 Set），Pod 无写入；相同输入的差分为空。`shared` 中 100 条未命中本机目标的策略不生成对象。`overlap` 的不同组合会重复展开相同片段，624 条宿主机规则中包含组合链入口的回复例外和末尾 drop；没有重复计算每个组合的 Peer 成员，也没有为每个 Pod 复制全部 Set。
-
-同一 Linux amd64 环境，Go 1.27.4，Intel Xeon E5-2673 v3（12 logical CPUs），`-benchmem -count=3`，以下为三次中位数（旧 → 新）。render 计时只生成宿主机和一个代表性 Pod 的期望状态，script 只计算两个已渲染的等价状态之间的差分，均不包含实际 nft 命令或 API 处理。
-
-| 分布 / 阶段 | ns/op | B/op | allocs/op |
-| --- | ---: | ---: | ---: |
-| shared / compile | 3,252,040 → 660,151 | 420,787 → 119,373 | 8,000 → 2,511 |
-| shared / render | 102,853 → 8,576 | 73,259 → 3,765 | 103 → 76 |
-| shared / script | 286,026 → 23,756 | 38,592 → 1,536 | 76 → 48 |
-| ten / compile | 505,117 → 465,097 | 109,492 → 104,867 | 1,684 → 2,050 |
-| ten / render | 20,480 → 19,704 | 11,641 → 8,379 | 93 → 138 |
-| ten / script | 83,316 → 33,249 | 5,312 → 2,816 | 64 → 54 |
-| overlap / compile | 559,036 → 657,184 | 175,572 → 185,634 | 2,206 → 3,127 |
-| overlap / render | 19,609 → 150,206 | 11,403 → 50,811 | 93 → 682 |
-| overlap / script | 128,454 → 88,191 | 5,312 → 11,200 | 64 → 66 |
-
-重叠场景的 Host 渲染明显变慢，主要成本是为每个实际组合生成各自的执行链和展开规则；Set 成员仍共享不可变视图，Pod 渲染仍只涉及自己的方向。以上为合成编译和对象度量，不是内核吞吐量或生产负载性能承诺。
+`BenchmarkFullNodePolicy` 测量从编译到宿主机及全部本机 Pod 渲染、差分的用时和分配，覆盖 10/100、100/1000、100/5000 个本机/集群 Pod。`BenchmarkPolicyChanges` 还报告 Host 和 Pod 差量脚本的字节数及发生变更的 Pod 数；已删除的 Endpoint 无需再写 Pod 表。这些是控制面合成基准，不包含内核下发、API、NetNS 或磁盘 I/O，也不代表生产吞吐量。
 
 ## Endpoint 生命周期
 
 默认目录 `/run/xnet/subnet.json.policy` 必须仅允许 Root 访问（`0700`）。文件是 `<namespace>_<pod-name>_<container-id-hash>.json` 与对应 `.ready`。标识取 ContainerID 的 SHA-256 前 32 个十六进制字符，Pod 名必要时截断，使文件名不超过 255 字节。非法名称直接报错；DEL 只按 ADD 时写入委托缓存的记录名处理。
 
-登记包含 Pod UID、IPv4、netns 路径、设备号与 inode、接口名和本次登记票据。CNI 原子发布登记，Agent 校验当前登记后用同一票据返回 `ok` 或拒绝原因，并在写入后再次确认登记未被并发 DEL 撤下。相同 Pod 名的新 sandbox 具有独立记录；先注销本次 Endpoint 并删除确认文件，再委托回收 IP。netns 消失或被替换时，不再把它作为有效登记下发规则。
+登记包含 Pod UID、IPv4、netns 路径、设备号与 inode、接口名和本次登记票据。CNI 原子发布登记；登记、注销与 ACK 写入互斥。Agent 写前后都核对登记，使用同一票据返回 `ok` 或拒绝原因，且不清理属于新票据的确认。相同 Pod 名的新 sandbox 具有独立记录；先注销本次 Endpoint 并删除确认文件，再委托回收 IP。netns 消失或被替换时，不再把它作为有效登记下发规则。
 
 ## 首包隔离
 

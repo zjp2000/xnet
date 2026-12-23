@@ -60,7 +60,8 @@ func scalePolicySnapshot(distribution string) *snapshot {
 
 func policyScaleState(s *snapshot) (nftState, nftState) {
 	p := compile(s)
-	return p.hostRules(testPool), p.podRules(testPool, endpoint.Endpoint{IP: netip.MustParseAddr("172.24.1.65"), Namespace: "lab", IfName: "eth0"}, true)
+	ep := endpoint.Endpoint{IP: netip.MustParseAddr("172.24.1.65"), Namespace: "lab", IfName: "eth0"}
+	return p.hostRules(testPool), p.podRules(testPool, ep, bindingFor(p, ep.IP))
 }
 
 func stateCounts(s nftState) string {
@@ -120,8 +121,8 @@ func BenchmarkScalePolicy(b *testing.B) {
 		s := scalePolicySnapshot(distribution)
 		ep := endpoint.Endpoint{IP: netip.MustParseAddr("172.24.1.65"), Namespace: "lab", IfName: "eth0"}
 		first, second := compile(s), compile(s)
-		host, pod := first.hostRules(testPool), first.podRules(testPool, ep, true)
-		nextHost, nextPod := second.hostRules(testPool), second.podRules(testPool, ep, true)
+		host, pod := first.hostRules(testPool), first.podRules(testPool, ep, bindingFor(first, ep.IP))
+		nextHost, nextPod := second.hostRules(testPool), second.podRules(testPool, ep, bindingFor(second, ep.IP))
 		b.Run(distribution+"/compile", func(b *testing.B) {
 			for b.Loop() {
 				compile(s)
@@ -130,7 +131,7 @@ func BenchmarkScalePolicy(b *testing.B) {
 		b.Run(distribution+"/render", func(b *testing.B) {
 			for b.Loop() {
 				first.hostRules(testPool)
-				first.podRules(testPool, ep, true)
+				first.podRules(testPool, ep, bindingFor(first, ep.IP))
 			}
 		})
 		b.Run(distribution+"/script", func(b *testing.B) {
@@ -141,4 +142,88 @@ func BenchmarkScalePolicy(b *testing.B) {
 			}
 		})
 	}
+}
+
+func nodePolicySnapshot(cluster, policies, local int) *snapshot {
+	s := exampleSnapshot(cluster, policies, local)
+	for namespace, policies := range s.policies {
+		for _, p := range policies {
+			p.Spec.Ingress[0].From[0].NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"team": namespace}}
+		}
+	}
+	return s
+}
+
+func BenchmarkFullNodePolicy(b *testing.B) {
+	for _, size := range []struct {
+		name                     string
+		local, cluster, policies int
+	}{
+		{"small", 10, 100, 10},
+		{"medium", 100, 1000, 25},
+		{"large", 100, 5000, 25},
+	} {
+		s := nodePolicySnapshot(size.cluster, size.policies, size.local)
+		b.Run(size.name, func(b *testing.B) { benchmarkNodeDiff(b, s, s, true) })
+	}
+}
+
+func BenchmarkPolicyChanges(b *testing.B) {
+	base := nodePolicySnapshot(1000, 25, 100)
+	localIP := netip.MustParseAddr("172.24.1.3")
+	remoteIP := netip.MustParseAddr("172.24.2.2")
+	for _, change := range []struct {
+		name string
+		edit func(*snapshot)
+	}{
+		{"NoChange", nil},
+		{"RemotePodLabelChange", func(s *snapshot) { s.pods[remoteIP].pod.Labels["role"] = "other" }},
+		{"LocalPodLabelChange", func(s *snapshot) { s.pods[localIP].pod.Labels["role"] = "other" }},
+		{"NamedPortChange", func(s *snapshot) { s.pods[localIP].pod.Spec.Containers[0].Ports[0].ContainerPort = 9090 }},
+		{"PolicyRuleChange", func(s *snapshot) {
+			s.policies["ns-0"][0].Spec.Ingress[0].Ports = []networking.NetworkPolicyPort{{Port: ptrPort(8080)}}
+		}},
+		{"LocalPodAdded", func(s *snapshot) {
+			p := policyPod("ns-0", "role-0", "172.24.1.102", true, 8080)
+			s.pods[p.ip] = p
+		}},
+		{"LocalPodRemoved", func(s *snapshot) { delete(s.pods, localIP) }},
+	} {
+		next := base
+		if change.edit != nil {
+			next = nodePolicySnapshot(1000, 25, 100)
+			change.edit(next)
+		}
+		b.Run(change.name, func(b *testing.B) { benchmarkNodeDiff(b, base, next, change.edit == nil) })
+	}
+}
+
+func benchmarkNodeDiff(b *testing.B, before, after *snapshot, unchanged bool) {
+	previous := compile(before)
+	host := previous.hostRules(testPool)
+	pods := make(map[netip.Addr]nftState, len(previous.bindings))
+	for ip, binding := range previous.bindings {
+		pods[ip] = previous.podRules(testPool, endpointFor(before.pods[ip]), &binding)
+	}
+	var hostBytes, podBytes, changedPods int
+	b.ReportAllocs()
+	for b.Loop() {
+		compiled := compile(after)
+		hostBytes = len(compiled.hostRules(testPool).script(host))
+		podBytes, changedPods = 0, 0
+		// A removed endpoint has no remaining netns to update.
+		for ip, binding := range compiled.bindings {
+			diff := compiled.podRules(testPool, endpointFor(after.pods[ip]), &binding).script(pods[ip])
+			if diff != "" {
+				podBytes += len(diff)
+				changedPods++
+			}
+		}
+	}
+	if unchanged != (hostBytes == 0 && podBytes == 0) {
+		b.Fatalf("unexpected diff: host %d bytes, Pod %d bytes", hostBytes, podBytes)
+	}
+	b.ReportMetric(float64(hostBytes), "host-script-B/op")
+	b.ReportMetric(float64(changedPods), "changed-pods/op")
+	b.ReportMetric(float64(podBytes), "pod-script-B/op")
 }

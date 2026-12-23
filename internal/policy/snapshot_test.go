@@ -97,8 +97,8 @@ func TestSnapshotLocalIdentity(t *testing.T) {
 			if (s.namespaces["lab"] == nil) != tc.missingNS || s.pods[ep.IP].local != tc.approved || s.rejected["endpoint"] != tc.rejected {
 				t.Fatalf("unexpected snapshot: %+v", s)
 			}
-			if got := compile(s).verdicts[ingress].entries[ep.IP.String()]; (got == "return") != tc.approved {
-				t.Fatalf("unexpected ingress verdict %q", got)
+			if got, ok := compile(s).bindings[ep.IP]; ok != tc.approved || got != (podBinding{}) {
+				t.Fatalf("unexpected binding %v (present: %v)", got, ok)
 			}
 		})
 	}
@@ -169,8 +169,8 @@ func TestSnapshotRebuildsCurrentIdentitiesAndPolicies(t *testing.T) {
 	if s.pods[ep.IP].pod != nil || s.pods[remote].pod != a || s.namespaces["lab"] != nil {
 		t.Fatal("namespace deletion must revoke the local identity and namespace labels")
 	}
-	match := selectPeer(networking.NetworkPolicyPeer{NamespaceSelector: &metav1.LabelSelector{}}, "lab", "ip saddr")
-	if match.matches(s.pods[remote], s.namespaces) {
+	match := selectPeer(networking.NetworkPolicyPeer{NamespaceSelector: &metav1.LabelSelector{}}, "lab")
+	if match.match.matches(s.pods[remote], s.namespaces) {
 		t.Fatal("deleted namespace matched an empty selector")
 	}
 	requireInScript(t, compile(s).hostRules(testPool).script(before), "delete element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 }")

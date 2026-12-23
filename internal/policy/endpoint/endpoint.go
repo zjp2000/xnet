@@ -152,7 +152,7 @@ func Register(ctx context.Context, dir, record string, e Endpoint) error {
 		return err
 	}
 	path := filepath.Join(dir, record)
-	if err := os.Rename(f.Name(), path+".json"); err != nil {
+	if err := withRegistryLock(dir, func() error { return os.Rename(f.Name(), path+".json") }); err != nil {
 		return err
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -181,13 +181,38 @@ func Forget(dir, containerID, name string) error {
 		return fmt.Errorf("invalid NetworkPolicy record name %q", name)
 	}
 	path := filepath.Join(dir, name)
-	var err error
-	for _, suffix := range []string{".json", ".ready"} {
-		if removeErr := os.Remove(path + suffix); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, removeErr)
+	err := withRegistryLock(dir, func() error {
+		var err error
+		for _, suffix := range []string{".json", ".ready"} {
+			if removeErr := os.Remove(path + suffix); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
 		}
+		return err
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	return err
+}
+
+// Serialize register, forget and ACK publication across CNI and Agent processes.
+func withRegistryLock(dir string, run func() error) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("lock endpoint registry %s: %w", dir, err)
+		}
+		return run()
+	}
 }
 
 func Read(dir string) (map[string]Endpoint, error) {

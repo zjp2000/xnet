@@ -147,35 +147,3 @@ func podPolicyChanged(old, next *core.Pod) bool {
 		!slices.EqualFunc(old.Spec.Containers, next.Spec.Containers, samePorts) ||
 		!slices.EqualFunc(old.Spec.InitContainers, next.Spec.InitContainers, samePorts)
 }
-
-func terminalPod(pod *core.Pod) bool {
-	return pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed
-}
-
-func safePod(p *core.Pod) bool {
-	if p == nil || p.Spec.HostNetwork || len(p.Spec.Containers) == 0 {
-		return false
-	}
-	// AF_PACKET can bypass IP OUTPUT; workloads must not hold NET_RAW or NET_ADMIN.
-	safe := func(ctx *core.SecurityContext) bool {
-		if ctx == nil || ctx.Privileged != nil && *ctx.Privileged || ctx.Capabilities == nil {
-			return false
-		}
-		return slices.Contains(ctx.Capabilities.Drop, "ALL") && !slices.ContainsFunc(ctx.Capabilities.Add, func(capability core.Capability) bool {
-			return capability != "NET_BIND_SERVICE"
-		})
-	}
-	for _, containers := range [][]core.Container{p.Spec.InitContainers, p.Spec.Containers} {
-		for _, c := range containers {
-			if !safe(c.SecurityContext) {
-				return false
-			}
-		}
-	}
-	for _, c := range p.Spec.EphemeralContainers {
-		if !safe(c.SecurityContext) {
-			return false
-		}
-	}
-	return true
-}

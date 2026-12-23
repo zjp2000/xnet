@@ -346,29 +346,20 @@ func TestPolicyStopsOnContextCancellation(t *testing.T) {
 	}
 }
 
-func TestAcknowledgementDoesNotRecreateDeletedOrReplacedRegistration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "endpoint")
-	ep := endpoint.Endpoint{Ticket: "old"}
-	for _, deleted := range []bool{true, false} {
-		if !deleted {
-			writeRecord(t, path, endpoint.Endpoint{Ticket: "replacement"})
-		}
-		if err := acknowledge(path, ep, "ok:old"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale acknowledgement created: %v", err)
-		}
-	}
-}
-
 type testNetNS struct {
 	ns.NetNS
-	err  error
-	onDo func() error
+	err     error
+	onDo    func() error
+	onClose func()
 }
 
 func (n testNetNS) Path() string { return "test-netns" }
+func (n testNetNS) Close() error {
+	if n.onClose != nil {
+		n.onClose()
+	}
+	return nil
+}
 
 func (n testNetNS) Do(run func(ns.NetNS) error) error {
 	if n.onDo != nil {
@@ -392,15 +383,15 @@ esac
 `)
 	pod := policyPod("lab", "web", "10.0.0.2", true, 80)
 	path := filepath.Join(t.TempDir(), "endpoint")
-	records := map[string]endpoint.Endpoint{path: {Namespace: "lab", IP: pod.ip, IfName: "eth0", Ticket: "ticket"}}
-	writeRecord(t, path, records[path])
+	ep := endpoint.Endpoint{Namespace: "lab", IP: pod.ip, IfName: "eth0", Ticket: "ticket"}
+	writeRecord(t, path, ep)
 	c := controller{pool: "10.0.0.2-10.0.0.5", applied: make(map[string]appliedTable)}
 	s := &snapshot{pods: map[netip.Addr]podIP{pod.ip: pod}}
 	compiled := compile(s)
-	live := map[string]ns.NetNS{path: testNetNS{err: errors.New("pod write failed")}}
+	active := []activeEndpoint{{path, ep, testNetNS{err: errors.New("pod write failed")}}}
 	wantNoAck := func() {
 		t.Helper()
-		if err := c.apply(t.Context(), s, compiled, records, live, false); err == nil {
+		if err := c.apply(t.Context(), s, compiled, active, false); err == nil {
 			t.Fatal("expected an apply error")
 		}
 		if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
@@ -408,10 +399,7 @@ esac
 		}
 	}
 	wantNoAck()
-	live[path] = testNetNS{}
-	delete(compiled.verdicts[egress].entries, pod.ip.String())
-	wantNoAck() // Missing binding must not be treated as successful bypass.
-	compiled = compile(s)
+	active[0].netns = testNetNS{}
 	t.Setenv("FAIL_HOST", "1")
 	wantNoAck()
 	t.Setenv("FAIL_HOST", "0")
@@ -421,13 +409,13 @@ esac
 	if err := os.Mkdir(path+".ready", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.apply(t.Context(), s, compiled, records, live, false); err == nil || c.host.state.chains == nil {
+	if err := c.apply(t.Context(), s, compiled, active, false); err == nil || c.host.state.chains == nil {
 		t.Fatalf("expected Ready write failure after successful rules: %v", err)
 	}
 	if err := os.Remove(path + ".ready"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.apply(t.Context(), s, compiled, records, live, false); err != nil {
+	if err := c.apply(t.Context(), s, compiled, active, false); err != nil {
 		t.Fatal(err)
 	}
 	ack, err := os.ReadFile(path + ".ready")
@@ -435,13 +423,17 @@ esac
 		t.Fatalf("acknowledgement = %q, %v", ack, err)
 	}
 
-	ep := records[path]
 	ep.Ticket = "replacement"
-	records[path] = ep
+	active[0].record = ep
 	writeRecord(t, path, ep)
+	active[0].netns = testNetNS{err: errors.New("replacement must get its own table")}
+	if err := c.apply(t.Context(), s, compiled, active, false); err == nil {
+		t.Fatal("replacement skipped initial apply with an otherwise identical table")
+	}
+	active[0].netns = testNetNS{}
 	s = &snapshot{}
 	compiled = compile(s)
-	if err := c.apply(t.Context(), s, compiled, records, live, false); err != nil {
+	if err := c.apply(t.Context(), s, compiled, active, false); err != nil {
 		t.Fatal(err)
 	}
 	ack, err = os.ReadFile(path + ".ready")
@@ -452,13 +444,26 @@ esac
 		t.Fatal("replacement inherited applied state")
 	}
 	isolated := c.applied[path+":replacement"].state
+	for _, name := range dispatch {
+		if _, ok := c.host.state.sets[name].elements.entries[pod.ip.String()]; ok {
+			t.Fatal("pending endpoint must not have a host verdict")
+		}
+	}
 	for _, name := range chainName {
 		if !strings.Contains(strings.Join(isolated.chains[name].rules, "\n"), "counter drop") {
 			t.Fatalf("unapproved endpoint not isolated in %s", name)
 		}
 	}
 	s.rejected = map[string]bool{path: true}
-	if err := c.apply(t.Context(), s, compiled, records, live, false); err != nil {
+	active[0].netns = testNetNS{err: errors.New("audit failed")}
+	if err := c.apply(t.Context(), s, compiled, active, true); err == nil {
+		t.Fatal("expected apply failure before reject")
+	}
+	if ack, err := os.ReadFile(path + ".ready"); err != nil || string(ack) != "ok:ticket" {
+		t.Fatalf("reject was published before successful apply: %q, %v", ack, err)
+	}
+	active[0].netns = testNetNS{}
+	if err := c.apply(t.Context(), s, compiled, active, false); err != nil {
 		t.Fatal(err)
 	}
 	ack, err = os.ReadFile(path + ".ready")
@@ -483,40 +488,39 @@ esac
 	c := controller{pool: testPool, applied: make(map[string]appliedTable)}
 	a, b := policyPod("lab", "web", "172.24.1.2", true, 80), policyPod("lab", "web", "172.24.1.3", true, 80)
 	s := &snapshot{pods: map[netip.Addr]podIP{a.ip: a, b.ip: b}}
-	records, live := make(map[string]endpoint.Endpoint), make(map[string]ns.NetNS)
+	var active []activeEndpoint
 	calls := 0
 	for _, p := range []podIP{a, b} {
 		path := filepath.Join(dir, p.ip.String())
 		ep := endpointFor(p)
 		ep.Ticket = "ticket"
-		records[path] = ep
 		writeRecord(t, path, ep)
-		live[path] = testNetNS{onDo: func() error {
+		active = append(active, activeEndpoint{path, ep, testNetNS{onDo: func() error {
 			calls++
 			if calls == 2 {
 				return errors.New("second Pod transaction failed")
 			}
 			return nil
-		}}
+		}}})
 	}
-	if err := c.apply(t.Context(), s, compile(s), records, live, false); err == nil || len(c.applied) != 1 || c.host.state.chains != nil {
+	if err := c.apply(t.Context(), s, compile(s), active, false); err == nil || len(c.applied) != 1 || c.host.state.chains != nil {
 		t.Fatalf("expected partial Pod apply, got %v", err)
 	}
-	for path := range records {
-		if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+	for _, ep := range active {
+		if _, err := os.Stat(ep.path + ".ready"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("early confirmation: %v", err)
 		}
 	}
-	if err := c.apply(t.Context(), s, compile(s), records, live, false); err != nil || len(c.applied) != 2 {
+	if err := c.apply(t.Context(), s, compile(s), active, false); err != nil || len(c.applied) != 2 {
 		t.Fatalf("retry failed: %v", err)
 	}
 	log, err := os.ReadFile(writes)
 	if err != nil || strings.Count(string(log), "write\n") != 3 {
 		t.Fatalf("retry should reuse successful Pod state: %s, %v", log, err)
 	}
-	for path := range records {
-		if ack, err := os.ReadFile(path + ".ready"); err != nil || string(ack) != "ok:ticket" {
-			t.Fatalf("retry did not confirm %s: %s, %v", path, ack, err)
+	for _, ep := range active {
+		if ack, err := os.ReadFile(ep.path + ".ready"); err != nil || string(ack) != "ok:ticket" {
+			t.Fatalf("retry did not confirm %s: %s, %v", ep.path, ack, err)
 		}
 	}
 
@@ -542,5 +546,78 @@ esac
 	defer cancel()
 	if err := c.host.sync(expired, nil, compile(s).hostRules(testPool), false); err == nil || c.host.state.chains != nil {
 		t.Fatalf("timed out transaction was cached: %v", err)
+	}
+}
+
+func TestMissingBindingDoesNotAcknowledge(t *testing.T) {
+	fakeNFT(t, `case "$1" in
+    -s) echo 'stateless table';;
+    -f) exit 0;;
+    *) exit 2;;
+esac
+`)
+	c := controller{pool: testPool}
+	p := policyPod("lab", "web", "172.24.1.2", true, 80)
+	s := &snapshot{pods: map[netip.Addr]podIP{p.ip: p}}
+	path := filepath.Join(t.TempDir(), "endpoint")
+	ep := endpointFor(p)
+	ep.Ticket = "ticket"
+	writeRecord(t, path, ep)
+	active := []activeEndpoint{{path, ep, testNetNS{}}}
+	compiled := compile(s)
+	// Seed previously open tables but leave the registration without an ACK.
+	if err := c.host.sync(t.Context(), nil, compiled.hostRules(testPool), false); err != nil {
+		t.Fatal(err)
+	}
+	var applied appliedTable
+	if err := applied.sync(t.Context(), active[0].netns, compiled.podRules(testPool, ep, bindingFor(compiled, ep.IP)), false); err != nil {
+		t.Fatal(err)
+	}
+	key := active[0].cacheKey()
+	c.applied = map[string]appliedTable{key: applied}
+	delete(compiled.bindings, p.ip)
+	if err := c.apply(t.Context(), s, compiled, active, false); err == nil || !strings.Contains(err.Error(), "missing NetworkPolicy binding") {
+		t.Fatalf("missing binding was not reported: %v", err)
+	}
+	if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing binding generated ACK: %v", err)
+	}
+	for dir, name := range chainName {
+		if rules := c.applied[key].state.chains[name].rules; strings.Join(rules, "\n") != replyRule+"\ncounter drop" {
+			t.Fatalf("missing binding kept Pod rules open: %v", rules)
+		}
+		if _, ok := c.host.state.sets[dispatch[dir]].elements.entries[p.ip.String()]; ok {
+			t.Fatal("missing binding kept open host verdict")
+		}
+	}
+}
+
+func TestOpenEndpointsClosesOnError(t *testing.T) {
+	records := map[string]endpoint.Endpoint{"a": {Ticket: "a"}, "b": {Ticket: "b"}, "c": {Ticket: "c"}}
+	openErr := errors.New("cannot open netns")
+	calls, closed := 0, 0
+	active, err := openEndpoints(records, func(endpoint.Endpoint) (ns.NetNS, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, endpoint.ErrStaleNamespace
+		case 2:
+			return testNetNS{onClose: func() { closed++ }}, nil
+		default:
+			return nil, openErr
+		}
+	})
+	if !errors.Is(err, openErr) || len(active) != 0 || calls != 3 || closed != 1 || len(records) != 2 {
+		t.Fatalf("openEndpoints: active=%v error=%v calls=%d closed=%d records=%d", active, err, calls, closed, len(records))
+	}
+	active, err = openEndpoints(records, func(endpoint.Endpoint) (ns.NetNS, error) {
+		return testNetNS{onClose: func() { closed++ }}, nil
+	})
+	if err != nil || len(active) != 2 || closed != 1 {
+		t.Fatalf("successful handles were lost or closed early: %v, %v", active, err)
+	}
+	closeEndpoints(active)
+	if closed != 3 {
+		t.Fatalf("expected all handles to close, got %d closes", closed)
 	}
 }

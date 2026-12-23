@@ -9,9 +9,35 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-type podMatch struct {
-	key, hint string
-	matches   func(podIP, map[string]labels.Set) bool
+type policySets map[string]*policySet
+
+func setNameHint(value string) string {
+	hint := strings.Join(strings.FieldsFunc(value, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+	}), "_")
+	return strings.TrimRight(hint[:min(len(hint), 48)], "_")
+}
+
+func (s policySets) useSet(p *policyRules, prefix string, match podMatch, proto core.Protocol, port string) string {
+	prefix += "_" + setNameHint(match.hint)
+	kind := "ipv4_addr"
+	if port != "" {
+		prefix += "_" + strings.ToLower(string(proto)) + "_" + setNameHint(port)
+		kind += " . inet_proto . inet_service"
+	}
+	// Only the full semantic key can distinguish selectors with the same readable hint.
+	name := objectName(prefix, fmt.Sprintf("%q/%q/%q", match.key, proto, port))
+	if _, ok := s[name]; !ok {
+		s[name] = &policySet{match: match, proto: proto, port: port}
+	}
+	p.sets[name] = kind
+	return name
+}
+
+func (s policySets) buildMembers(snapshot *snapshot) {
+	for _, set := range s {
+		set.buildMembers(snapshot.pods, snapshot.namespaces)
+	}
 }
 
 type policySet struct {
@@ -46,27 +72,4 @@ func (s *policySet) memberKeys(p podIP, ns map[string]labels.Set) []string {
 		keys = append(keys, fmt.Sprintf("%s . %s . %d", p.ip, strings.ToLower(string(s.proto)), port))
 	}
 	return keys
-}
-
-func restartableInit(c core.Container) bool {
-	return c.RestartPolicy != nil && *c.RestartPolicy == core.ContainerRestartPolicyAlways
-}
-
-func namedPorts(pod *core.Pod, name string, proto core.Protocol) (ports []int32) {
-	add := func(c core.Container) {
-		for _, p := range c.Ports {
-			if p.Name == name && (p.Protocol == proto || p.Protocol == "" && proto == core.ProtocolTCP) && p.ContainerPort > 0 && p.ContainerPort <= 65535 {
-				ports = append(ports, p.ContainerPort)
-			}
-		}
-	}
-	for _, c := range pod.Spec.Containers {
-		add(c)
-	}
-	for _, c := range pod.Spec.InitContainers {
-		if restartableInit(c) {
-			add(c)
-		}
-	}
-	return ports
 }

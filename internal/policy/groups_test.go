@@ -19,7 +19,17 @@ import (
 const replyRule = "ct direction reply ct state { established, related } return"
 
 func groupFor(c *compiledPolicy, ip netip.Addr, dir direction) string {
-	return strings.TrimPrefix(c.verdicts[dir].entries[ip.String()], "goto ")
+	if group := c.bindings[ip][dir]; group != nil {
+		return group.name
+	}
+	return ""
+}
+
+func bindingFor(c *compiledPolicy, ip netip.Addr) *podBinding {
+	if binding, ok := c.bindings[ip]; ok {
+		return &binding
+	}
+	return nil
 }
 
 func endpointFor(p podIP) endpoint.Endpoint {
@@ -111,7 +121,7 @@ func TestLocalPolicyGroupLifecycle(t *testing.T) {
 		checkReferences(t, host)
 		var changes [4]string
 		for i, pod := range locals {
-			next := compiled.podRules(testPool, endpointFor(pod), true)
+			next := compiled.podRules(testPool, endpointFor(pod), bindingFor(compiled, pod.ip))
 			checkReferences(t, next)
 			changes[i] = next.script(previousPods[i])
 			previousPods[i] = next
@@ -122,13 +132,15 @@ func TestLocalPolicyGroupLifecycle(t *testing.T) {
 	}
 	compiled, _, _ := transition()
 	pg, pqg := groupFor(compiled, a.ip, ingress), groupFor(compiled, c.ip, ingress)
-	if len(compiled.groups) != 2 || len(compiled.sets) != 2 || pg == pqg || groupFor(compiled, b.ip, ingress) != pg || groupFor(compiled, d.ip, ingress) != "return" {
-		t.Fatalf("unexpected groups: %v", compiled.verdicts[ingress].entries)
+	if len(compiled.groups) != 2 || len(compiled.sets) != 2 || pg == pqg || compiled.bindings[b.ip][ingress] != compiled.bindings[a.ip][ingress] || compiled.bindings[d.ip][ingress] != nil {
+		t.Fatalf("unexpected groups: %v", compiled.bindings)
 	}
 	t.Logf("A/B: %s, C: %s, D: return; Egress: all return", pg, pqg)
-	for dir, v := range compiled.verdicts {
-		if len(v.entries) != 4 || v.entries["172.24.1.99"] != "" || (dir == int(egress) && !maps.Equal(v.entries, map[string]string{a.ip.String(): "return", b.ip.String(): "return", c.ip.String(): "return", d.ip.String(): "return"})) {
-			t.Fatalf("unexpected map: %v", v.entries)
+	wantIngress := map[string]string{a.ip.String(): "goto " + pg, b.ip.String(): "goto " + pg, c.ip.String(): "goto " + pqg, d.ip.String(): "return"}
+	wantEgress := map[string]string{a.ip.String(): "return", b.ip.String(): "return", c.ip.String(): "return", d.ip.String(): "return"}
+	for dir, want := range [2]map[string]string{ingress: wantIngress, egress: wantEgress} {
+		if got := previousHost.sets[dispatch[dir]].elements.entries; !maps.Equal(got, want) {
+			t.Fatalf("unexpected map: %v, want %v", got, want)
 		}
 	}
 	if !slices.Equal(previousHost.chains["incoming"].rules, []string{"ip daddr vmap @ingress_by_pod_ip", "counter drop"}) || !slices.Equal(previousHost.chains["outgoing"].rules, []string{"ip saddr vmap @egress_by_pod_ip", "counter drop"}) {
@@ -197,7 +209,7 @@ func TestLocalPolicyGroupLifecycle(t *testing.T) {
 	s.policies["lab"] = []*networking.NetworkPolicy{r}
 	compiled, diff, podDiffs = transition()
 	requireOrdered(t, diff, "flush chain inet xnet_policy "+pg, "delete element inet xnet_policy ingress_by_pod_ip", "add element inet xnet_policy ingress_by_pod_ip", "delete set inet xnet_policy "+frontend, "delete chain inet xnet_policy "+pg)
-	if len(compiled.groups) != 0 || len(compiled.sets) != 0 || len(compiled.verdicts[ingress].entries) != 4 || !maps.Equal(compiled.verdicts[ingress].entries, compiled.verdicts[egress].entries) || podDiffs[3] != "" {
+	if len(compiled.groups) != 0 || len(compiled.sets) != 0 || !maps.Equal(previousHost.sets[dispatch[ingress]].elements.entries, wantEgress) || !maps.Equal(previousHost.sets[dispatch[egress]].elements.entries, wantEgress) || podDiffs[3] != "" {
 		t.Fatal("last active policy was not reclaimed")
 	}
 	_, diff, podDiffs = transition()
@@ -250,11 +262,19 @@ func TestFirstAndLastLocalTarget(t *testing.T) {
 func TestUnapprovedAndMissingBindingAreIsolated(t *testing.T) {
 	p := policyPod("lab", "web", "172.24.1.2", true, 80)
 	compiled := compile(&snapshot{pods: map[netip.Addr]podIP{p.ip: p}})
-	for _, approved := range []bool{false, true} {
-		if approved {
-			delete(compiled.verdicts[egress].entries, p.ip.String())
+	for _, missing := range []bool{false, true} {
+		var binding *podBinding
+		if missing {
+			delete(compiled.bindings, p.ip)
+			binding = bindingFor(compiled, p.ip)
+			host := compiled.hostRules(testPool)
+			for _, name := range dispatch {
+				if _, ok := host.sets[name].elements.entries[p.ip.String()]; ok {
+					t.Fatal("missing binding must not have a host verdict")
+				}
+			}
 		}
-		state := compiled.podRules(testPool, endpointFor(p), approved)
+		state := compiled.podRules(testPool, endpointFor(p), binding)
 		for _, name := range chainName {
 			if !slices.Equal(state.chains[name].rules, []string{replyRule, "counter drop"}) || len(state.sets) != 0 {
 				t.Fatal("missing or unapproved identity must remain isolated")
@@ -285,7 +305,7 @@ func TestAllowExpressions(t *testing.T) {
 	compiled := compile(s)
 	group := compiled.groups[groupFor(compiled, p.ip, ingress)]
 	prefix := "ip saddr 192.0.2.0/24 ip saddr != 192.0.2.64/26 ip saddr != 192.0.2.128/26 "
-	if !slices.Equal(group.allow, []string{prefix + "meta l4proto udp return", prefix + "sctp dport 80-82 return", "tcp dport 443 return"}) || groupFor(compiled, p.ip, egress) != "return" || len(compiled.sets) != 0 {
+	if !slices.Equal(group.allow, []string{prefix + "meta l4proto udp return", prefix + "sctp dport 80-82 return", "tcp dport 443 return"}) || compiled.bindings[p.ip][egress] != nil || len(compiled.sets) != 0 {
 		t.Fatalf("unexpected group rules: %v", group.allow)
 	}
 	// Rules and peer order cannot change the desired script or mutate informer objects.
@@ -356,6 +376,7 @@ func TestNamedPortDestinationTuples(t *testing.T) {
 	a := policyPod("lab", "web", "172.24.1.2", true, 8080)
 	b := policyPod("lab", "web", "172.24.1.3", true, 9090)
 	remote := policyPod("lab", "web", "172.24.2.2", false, 7070)
+	excluded := policyPod("lab", "web", "172.24.2.130", false, 6060)
 	client := policyPod("lab", "client", "172.24.1.4", true, 80)
 	missing := policyPod("lab", "web", "172.24.2.3", false, 0)
 	name := intstr.FromString("http")
@@ -365,11 +386,11 @@ func TestNamedPortDestinationTuples(t *testing.T) {
 	}}
 	egressPolicy := &networking.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "client", Namespace: "lab"}, Spec: networking.NetworkPolicySpec{
 		PodSelector: *roleSelector("client"), PolicyTypes: []networking.PolicyType{networking.PolicyTypeEgress}, Egress: []networking.NetworkPolicyEgressRule{
-			{Ports: ports}, {Ports: ports, To: []networking.NetworkPolicyPeer{{IPBlock: &networking.IPBlock{CIDR: "172.24.2.0/24"}}}},
+			{Ports: ports}, {Ports: ports, To: []networking.NetworkPolicyPeer{{IPBlock: &networking.IPBlock{CIDR: "172.24.2.0/24", Except: []string{"172.24.2.128/25"}}}}},
 		},
 	}}
 	s := &snapshot{pods: make(map[netip.Addr]podIP), policies: map[string][]*networking.NetworkPolicy{"lab": {policy, egressPolicy}}}
-	for _, pod := range []podIP{a, b, remote, client, missing} {
+	for _, pod := range []podIP{a, b, remote, excluded, client, missing} {
 		s.pods[pod.ip] = pod
 	}
 	compiled := compile(s)
@@ -384,7 +405,7 @@ func TestNamedPortDestinationTuples(t *testing.T) {
 			host, local = localTuples, localTuples
 		case strings.HasPrefix(name, "peer_port_any_"):
 			host, local = maps.Clone(localTuples), maps.Clone(localTuples)
-			host["172.24.2.2 . tcp . 7070"] = ""
+			host["172.24.2.2 . tcp . 7070"], host["172.24.2.130 . tcp . 6060"] = "", ""
 			host["172.24.1.4 . tcp . 80"], local["172.24.1.4 . tcp . 80"] = "", ""
 		case strings.HasPrefix(name, "peer_port_cidr_"):
 			host, local = map[string]string{"172.24.2.2 . tcp . 7070": ""}, nil
@@ -397,7 +418,7 @@ func TestNamedPortDestinationTuples(t *testing.T) {
 	}
 	// No cross-product between destination IPs and their named port numbers.
 	for _, pod := range []podIP{a, b} {
-		state := compiled.podRules(testPool, endpointFor(pod), true)
+		state := compiled.podRules(testPool, endpointFor(pod), bindingFor(compiled, pod.ip))
 		if len(state.sets) != 1 {
 			t.Fatal("backend should reference only its ingress tuple set")
 		}

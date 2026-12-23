@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -96,26 +95,17 @@ func (c *controller) reconcile(ctx context.Context, changed bool) error {
 	}
 	c.dirty = true
 
-	// Validate opened handles before approving any local IP.
-	netnsByPath := make(map[string]ns.NetNS, len(records))
-	for path, ep := range records {
-		netns, err := ep.OpenNS()
-		if errors.Is(err, endpoint.ErrStaleNamespace) {
-			delete(records, path)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		defer netns.Close()
-		netnsByPath[path] = netns
+	active, err := openEndpoints(records, endpoint.Endpoint.OpenNS)
+	if err != nil {
+		return err
 	}
+	defer closeEndpoints(active)
 
 	s, err := c.buildSnapshot(records)
 	if err != nil {
 		return err
 	}
-	if err := c.apply(ctx, s, compile(s), records, netnsByPath, auditDue); err != nil {
+	if err := c.apply(ctx, s, compile(s), active, auditDue); err != nil {
 		return err
 	}
 	c.records = records
@@ -147,85 +137,90 @@ func (c *controller) readEndpointRecords() (map[string]endpoint.Endpoint, error)
 	return records, nil
 }
 
-func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledPolicy, records map[string]endpoint.Endpoint, netnsByPath map[string]ns.NetNS, audit bool) error {
-	acks := make(map[string]string)
+type activeEndpoint struct {
+	path   string
+	record endpoint.Endpoint
+	netns  ns.NetNS
+}
+
+func (ep activeEndpoint) cacheKey() string {
+	return ep.path + ":" + ep.record.Ticket
+}
+
+// Filter records in place so the snapshot and the applied handles use the same registrations.
+func openEndpoints(records map[string]endpoint.Endpoint, open func(endpoint.Endpoint) (ns.NetNS, error)) ([]activeEndpoint, error) {
+	active := make([]activeEndpoint, 0, len(records))
+	for path, record := range records {
+		netns, err := open(record)
+		if errors.Is(err, endpoint.ErrStaleNamespace) {
+			delete(records, path)
+			continue
+		}
+		if err != nil {
+			closeEndpoints(active)
+			return nil, err
+		}
+		active = append(active, activeEndpoint{path, record, netns})
+	}
+	return active, nil
+}
+
+func closeEndpoints(active []activeEndpoint) {
+	for _, ep := range active {
+		_ = ep.netns.Close()
+	}
+}
+
+func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledPolicy, active []activeEndpoint, audit bool) error {
 	// Discard removed registrations even when a subsequent table fails to sync.
-	live := make(map[string]appliedTable, len(records))
-	for path, ep := range records {
-		key := path + ":" + ep.Ticket
+	live := make(map[string]appliedTable, len(active))
+	for _, ep := range active {
+		key := ep.cacheKey()
 		if state, ok := c.applied[key]; ok {
 			live[key] = state
 		}
 	}
 	c.applied = live
-	for path, netns := range netnsByPath {
-		ep := records[path]
-		approved := s.pods[ep.IP].local
-		if approved {
-			if _, ok := compiled.podGroups(ep); !ok {
-				return fmt.Errorf("missing NetworkPolicy binding for approved endpoint %s/%s (%s)", ep.Namespace, ep.Name, ep.IP)
+
+	acks := make([]string, len(active))
+	var missingBinding error
+	for i, ep := range active {
+		record := ep.record
+		var binding *podBinding
+		if s.pods[record.IP].local {
+			if bound, ok := compiled.bindings[record.IP]; ok {
+				binding = &bound
+				acks[i] = "ok:" + record.Ticket
+			} else {
+				missingBinding = fmt.Errorf("missing NetworkPolicy binding for approved endpoint %s/%s (%s)", record.Namespace, record.Name, record.IP)
 			}
-			acks[path] = "ok:" + ep.Ticket
-		} else if s.rejected[path] {
-			acks[path] = "reject:" + ep.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"
+		} else if s.rejected[ep.path] {
+			acks[i] = "reject:" + record.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"
 		}
-		key := path + ":" + ep.Ticket
+		key := ep.cacheKey()
 		state := c.applied[key]
-		// state.sync 同步 pod netns 中的 nft policy 到期望状态
-		if err := state.sync(ctx, netns, compiled.podRules(c.pool, ep, approved), audit); err != nil {
+		if err := state.sync(ctx, ep.netns, compiled.podRules(c.pool, record, binding), audit); err != nil {
 			delete(c.applied, key)
-			return fmt.Errorf("apply NetworkPolicy in %s/%s: %w", ep.Namespace, ep.Name, err)
+			return errors.Join(missingBinding, fmt.Errorf("apply NetworkPolicy in %s/%s: %w", record.Namespace, record.Name, err))
 		}
 		// Keep successful Pod state even if a later table fails to sync.
 		c.applied[key] = state
 	}
 	if err := c.host.sync(ctx, nil, compiled.hostRules(c.pool), audit); err != nil {
-		return err
+		return errors.Join(missingBinding, err)
+	}
+	if missingBinding != nil {
+		// Both tables now isolate the unbound IP; retry without confirming any registration.
+		return missingBinding
 	}
 
 	// CNI ADD can finish only after both Pod and host rules are installed.
-	for path, ack := range acks {
-		if err := acknowledge(path, records[path], ack); err != nil {
-			return err
+	for i, ep := range active {
+		if ack := acks[i]; ack != "" {
+			if err := endpoint.Acknowledge(ep.path, ep.record, ack); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
-}
-
-func acknowledge(path string, ep endpoint.Endpoint, ack string) error {
-	ackPath := path + ".ready"
-	previous, _ := os.ReadFile(ackPath)
-	if string(previous) == ack {
-		return nil
-	}
-	current := func() (bool, error) {
-		data, err := os.ReadFile(path + ".json")
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		var record endpoint.Endpoint
-		if err := json.Unmarshal(data, &record); err != nil {
-			return false, err
-		}
-		return record == ep, nil
-	}
-	// DEL removes the registration before the acknowledgement. Check both sides of
-	// the write so a concurrent DEL cannot leave a stale acknowledgement behind.
-	if ok, err := current(); !ok || err != nil {
-		return err
-	}
-	if err := os.WriteFile(ackPath, []byte(ack), 0600); err != nil {
-		return err
-	}
-	if ok, err := current(); !ok || err != nil {
-		removeErr := os.Remove(ackPath)
-		if errors.Is(removeErr, os.ErrNotExist) {
-			removeErr = nil
-		}
-		return errors.Join(err, removeErr)
 	}
 	return nil
 }

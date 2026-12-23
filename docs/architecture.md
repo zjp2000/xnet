@@ -127,12 +127,14 @@ flowchart TD
     Records --> Sync
     Audit[失败重试与定期审计] --> Sync
     Sync --> Snapshot[校验 Endpoint 并读取 Lister 构建 Snapshot]
-    Snapshot --> Compile[绑定已验证本机 IP / 方向，筛选活跃策略并编译片段和 Peer Set]
-    Compile --> NFT[按组合生成共享 Host 链及各 Pod 的最小 NFT State]
-    NFT --> Diff[计算 NFT Diff 并增量下发]
-    Diff --> Ready[Endpoint Ready]
+    Snapshot --> Compile[筛选活跃策略，编译片段并合并为共享策略组]
+    Compile --> Binding[PodBinding 与共享 Set 成员]
+    Binding --> NFT[渲染 Host verdict map 和各 Pod 的 NFT State]
+    NFT --> Diff[计算 NFT Diff]
+    Diff --> Apply[先下发全部 Pod 表，再下发 Host 表]
+    Apply --> Ready[校验票据并写入 Endpoint ACK]
 ```
 
-每轮只编译选中本机有效 Endpoint 的策略；远端 Pod 仍提供活跃 Peer 的成员。宿主机按 IP 和方向分发到共享策略组合链，Pod netns 只下发自身两个方向的规则与集合。纯成员变化不重写链，目标变化可更新组合与 verdict。
+每轮只编译选中本机有效 Endpoint 的策略；远端 Pod 仍提供活跃 Peer 的成员。Host Renderer 将 PodBinding 转成按 IP 和方向分发的 verdict map，Pod Renderer 直接展开该绑定的两个方向并使用本地 Set 成员。缺失绑定不会视为不隔离。纯成员变化不重写链，目标变化可更新组合与 verdict。
 
 API 暂时不可用时，现有规则不会因 Watch 断线被撤掉；新事件在 API 恢复后同步。读取登记或写入规则失败会重试，不能在失败时假定新规则已经生效。各 netns 分别单批提交，先 Pod 后 Host，成功后才确认本轮票据。增量更新、规则漂移及 IPv4 策略边界见 [NetworkPolicy 实现](network-policy.md)；具体通信路径见 [IPvLAN L3S 数据面](datapath.md)。
