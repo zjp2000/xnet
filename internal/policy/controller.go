@@ -162,6 +162,9 @@ func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledP
 		ep := records[path]
 		approved := s.pods[ep.IP].local
 		if approved {
+			if _, ok := compiled.podGroups(ep); !ok {
+				return fmt.Errorf("missing NetworkPolicy binding for approved endpoint %s/%s (%s)", ep.Namespace, ep.Name, ep.IP)
+			}
 			acks[path] = "ok:" + ep.Ticket
 		} else if s.rejected[path] {
 			acks[path] = "reject:" + ep.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"

@@ -36,8 +36,12 @@ policy() {
     policy_paths server-a server-b
     apply_policy "$test_ns" deny-in '{"podSelector":{"matchLabels":{"role":"server"}},"policyTypes":["Ingress"]}'
     policy_paths drop drop
+    apply_policy "$test_ns" deny-out '{"podSelector":{"matchLabels":{"role":"client"}},"policyTypes":["Egress"]}'
+    policy_paths drop drop # Both directions deny new connections.
     apply_policy "$test_ns" in-allow '{"podSelector":{"matchLabels":{"role":"server"}},"policyTypes":["Ingress"],
         "ingress":[{"from":[{"podSelector":{"matchLabels":{"role":"client"}}}],"ports":[{"port":"web"}]}]}'
+    policy_paths drop drop # Ingress allow cannot override Egress denial.
+    k -n "$test_ns" delete networkpolicy deny-out --wait=false
     policy_paths server-a server-b
 
     expect_http "$peer_ns" peer-client "$a_url" drop

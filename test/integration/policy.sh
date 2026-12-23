@@ -15,6 +15,7 @@ for node in a b; do
     ip netns exec "${!node}" nft list table inet xnet_policy >/dev/null
 done
 add_baseline_pods
+listen_tcp "$pa"
 listen_tcp "$pa2"
 listen_tcp "$pb"
 service_dnat
@@ -35,6 +36,7 @@ check_paths() {
 # Default allow, default deny and bidirectional NamedPort allow on all four paths.
 deny_policy='[{"name":"deny","spec":{"podSelector":{},"policyTypes":["Ingress","Egress"]}}]'
 check_paths allow
+dial_from "$pa2" 172.24.0.2 8081 allow
 # Force a Ready write failure after the rule transactions, then recover without an API event.
 record=$(jq -er '.xnetPolicyRecord' "$work/cache/$pa")
 ready_path=$work/a.json.policy/$record.ready
@@ -66,6 +68,8 @@ cat > "$work/allow-policies.json" <<'JSON'
 JSON
 update_policies 3 < "$work/allow-policies.json"
 check_paths allow
+# Replies complete the allowed handshake despite reverse-direction isolation.
+wait_until 15 '新建反向连接仍被隔离' dial_from "$pa2" 172.24.0.2 8081 drop
 
 # Change only an existing policy's spec; unrelated chains and rules keep their handles.
 unchanged_chains() {
@@ -75,17 +79,19 @@ unchanged_chains() {
 unchanged_chains > "$work/chains-before.nft"
 jq 'map(if .name == "send" then .spec.egress[0].ports[0].port = "missing" else . end)' \
     "$work/allow-policies.json" | update_policies 4
-wait_dial 172.24.0.3 8081 drop
-wait_dial 172.24.1.2 8081 drop
+check_paths drop
 unchanged_chains > "$work/chains-after.nft"
 cmp -s "$work/chains-before.nft" "$work/chains-after.nft" || fail '策略变更重建了未修改的 nftables 链或规则'
 update_policies 5 < "$work/allow-policies.json"
-wait_dial 172.24.0.3 8081 allow
-wait_dial 172.24.1.2 8081 allow
+check_paths allow
+# Both Egress checks pass, but the local Service must still check Ingress before SNAT.
+jq 'map(select(.name != "receive"))' "$work/allow-policies.json" | update_policies 6
+check_paths drop
+update_policies 7 < "$work/allow-policies.json"
+check_paths allow
 
-# Label updates only change set membership. Use server-a to observe the transition
-# to the lock policy: its egress was denied before, while client-a was allowed.
-update_policies 6 <<'JSON'
+# A target-label change creates a group; subsequent peer-only changes keep its layout.
+update_policies 8 <<'JSON'
 [{"name":"lock","spec":{"podSelector":{"matchLabels":{"role":"locked"}},"policyTypes":["Egress"],
   "egress":[{"to":[{"namespaceSelector":{"matchLabels":{"access":"open"}},"podSelector":{"matchLabels":{"role":"server"}}}],
          "ports":[{"port":"web"}]}]}}]
@@ -98,15 +104,21 @@ nft_layouts() {
         ip netns exec "$ns" nft -a -s -t list table inet xnet_policy
     done
 }
-nft_layouts > "$work/before.nft"
+# No target on either node yet: there must be no policy-specific object.
+no_policy_objects() {
+    ip netns exec "$1" nft -j list table inet xnet_policy |
+        jq -e '([.nftables[].chain? | select(. != null)] | length == 5) and ([.nftables[].set? | select(. != null)] | length == 0)' >/dev/null
+}
+for node in "$a" "$b"; do
+    wait_until 15 '未命中本地目标的策略不创建对象' no_policy_objects "$node"
+done
 jq --arg pod "$pa" '.rv = "2" | (.items[] | select(.metadata.name == $pod) | .metadata) |=
     (.resourceVersion = "2" | .labels.role = "locked")' "$work/pods.json" > "$work/pods.new"
 mv "$work/pods.new" "$work/pods.json"
-# The client entered the isolation set, but its peer set is still empty.
-wait_dial 172.24.0.3 8081 drop
-wait_dial 172.24.1.2 8081 drop
-nft_layouts > "$work/label.nft"
-cmp -s "$work/before.nft" "$work/label.nft" || fail 'Pod 标签变化重建了 nftables 对象'
+# The client entered an isolated group, but its peer set is still empty.
+check_paths drop
+ip netns exec "$a" nft list map inet xnet_policy egress_by_pod_ip | grep -F '172.24.0.2 : goto eg_'
+nft_layouts > "$work/before.nft"
 set_namespace_access() {
     jq --arg rv "$1" --arg access "$2" '.rv = $rv | .items[0].metadata |=
         (.resourceVersion = $rv | .labels.access = $access)' "$work/namespaces.json" > "$work/namespaces.new"
@@ -125,9 +137,13 @@ cmp -s "$work/before.nft" "$work/label.nft" || fail 'Namespace 标签变化重�
 # while server-a has no egress restriction and is denied by node b's INPUT.
 jq '.items | map({name:.metadata.name,spec}) + [{name:"guard",spec:{podSelector:{matchLabels:{role:"server"}},
     policyTypes:["Ingress"],ingress:[{from:[{podSelector:{matchLabels:{role:"locked"}}}]}]}}]' \
-    "$work/policies.json" | update_policies 7
+    "$work/policies.json" | update_policies 9
 wait_until 15 '目标节点已执行 Ingress 拒绝' dial_from "$pa2" 172.24.1.2 8081 drop
-wait_until 15 '源节点及其 Pod 已同步 Ingress 策略' ip netns exec "$a" nft list set inet xnet_policy isolated_ingress_lab
+local_ingress_bound() {
+    ip netns exec "$a" nft list map inet xnet_policy ingress_by_pod_ip | grep -F '172.24.0.3 : goto ig_' &&
+        ip netns exec "$pa2" nft -s list chain inet xnet_policy incoming | grep -F 'counter drop'
+}
+wait_until 15 '源节点及其 Pod 已同步 Ingress 策略' local_ingress_bound
 
 # The idle audit must recover both damaged sites without API updates.
 ip netns exec "$b" nft delete table inet xnet_policy
@@ -139,12 +155,52 @@ drift_repaired() {
 wait_until 40 '规则漂移修复' drift_repaired
 wait_dial 172.24.0.3 8081 drop
 wait_until 15 '修复后目标节点仍执行 Ingress 拒绝' dial_from "$pa2" 172.24.1.2 8081 drop
-update_policies 8 <<<'[]'
-wait_dial 172.24.0.3 8081 allow
-wait_dial 172.24.1.2 8081 allow
+update_policies 10 <<<'[]'
+check_paths allow
+# Removing the last group must remove all references and its peer sets.
+for node in "$a" "$b"; do
+    wait_until 15 '最后一个组及集合已回收' no_policy_objects "$node"
+done
+
+# A locally assigned but unapproved source must be rejected in the host map
+# and in its own Pod netns. Change only the API identity, retaining the registration.
+set_client_uid() {
+    jq --arg pod "$pa" --arg rv "$1" --arg uid "$2" '.rv = $rv | (.items[] | select(.metadata.name == $pod) | .metadata) |=
+        (.resourceVersion = $rv | .uid = $uid)' "$work/pods.json" > "$work/pods.new"
+    mv "$work/pods.new" "$work/pods.json"
+}
+set_client_uid 3 invalid-uid
+check_paths drop
+client_unbound() {
+    local verdicts
+    verdicts=$(ip netns exec "$a" nft list map inet xnet_policy egress_by_pod_ip) || return
+    ! grep -Fq '172.24.0.2 :' <<<"$verdicts"
+}
+wait_until 15 '未批准 IP 不在分发表' client_unbound
+set_client_uid 4 "uid-$pa"
+check_paths allow
+
+# Source guard remains active even when both directions bypass policy.
+ip -n "$pa" addr add 172.24.0.50/32 dev eth0
+ip netns exec "$pa" python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("172.24.0.50", 0))
+    sock.settimeout(1)
+    try:
+        sock.connect(("172.24.0.3", 8081))
+    except TimeoutError:
+        pass
+    else:
+        raise SystemExit("unexpected connection with forged source")
+PY
+ip netns exec "$pa" nft -j list chain inet xnet_policy pod_out |
+    jq -e 'any(.nftables[].rule?.expr[]?; (.counter.packets // 0) > 0)' >/dev/null
+ip -n "$pa" addr del 172.24.0.50/32 dev eth0
+check_paths allow
 
 # Reuse the same Pod name and IP with a different UID, then deliver the old DEL.
-update_policies 9 <<'JSON'
+update_policies 11 <<'JSON'
 [{"name":"late-only","spec":{"podSelector":{"matchLabels":{"role":"late"}},"policyTypes":["Egress"]}}]
 JSON
 add_pod a "$late" 172.24.0.4 "$late" "uid-$late" 172.24.0.4
@@ -152,7 +208,7 @@ dial_from "$late" 172.24.0.3 8081 drop
 ip netns exec "$a" nft list map inet xnet_policy egress_by_pod_ip | grep -F '172.24.0.4 :'
 cp -- "$work/cache/$late" "$work/delayed-cache.json"
 old_record=$(jq -er '.xnetPolicyRecord' "$work/delayed-cache.json")
-jq --arg pod "$late" '.rv = "3" | .items |= map(select(.metadata.name != $pod))' "$work/pods.json" >"$work/pods.new"
+jq --arg pod "$late" '.rv = "5" | .items |= map(select(.metadata.name != $pod))' "$work/pods.json" >"$work/pods.new"
 mv -- "$work/pods.new" "$work/pods.json"
 old_verdict_removed() {
     local map
@@ -164,8 +220,8 @@ cni DEL a "$late"
 assert_pod_removed "$late"
 assert_ipam_released 172.24.0.4
 [[ ! -e $work/a.json.policy/$old_record.json && ! -e $work/a.json.policy/$old_record.ready ]]
-jq --arg pod "$late" '.rv = "4" | .items += [{apiVersion:"v1",kind:"Pod",metadata:{name:$pod,namespace:"lab",
-    uid:"replacement",resourceVersion:"4",labels:{role:"replacement"}},spec:{nodeName:"a",
+jq --arg pod "$late" '.rv = "6" | .items += [{apiVersion:"v1",kind:"Pod",metadata:{name:$pod,namespace:"lab",
+    uid:"replacement",resourceVersion:"6",labels:{role:"replacement"}},spec:{nodeName:"a",
     containers:[{name:"app",securityContext:{capabilities:{drop:["ALL"]}}}]},status:{podIP:"172.24.0.4",phase:"Running"}}]' \
     "$work/pods.json" >"$work/pods.new"
 mv -- "$work/pods.new" "$work/pods.json"
@@ -184,17 +240,17 @@ assert_pod_removed "$replacement"
 assert_ipam_released 172.24.0.4
 
 # The applied rules stay in force while the API is unavailable.
-update_policies 10 <<<"$deny_policy"
+update_policies 12 <<<"$deny_policy"
 wait_dial 172.24.0.3 8081 drop
 stop_process "$api_pid" TERM 143
 ip netns exec "$a" nft list table inet xnet_policy >/dev/null
 dial 172.24.0.3 8081 drop
 start_api
-update_policies 11 <<<'[]'
+update_policies 13 <<<'[]'
 wait_dial 172.24.0.3 8081 allow
 
 # Graceful Agent stop withdraws the subnet file but retains applied policy.
-update_policies 12 <<<"$deny_policy"
+update_policies 14 <<<"$deny_policy"
 wait_dial 172.24.0.3 8081 drop
 stop_process "${agent_pids[a]}"
 [[ ! -e $work/a.json ]] || fail 'Agent 停机后残留 subnet.json'
@@ -202,7 +258,7 @@ ip netns exec "$a" nft list table inet xnet_policy >/dev/null
 dial 172.24.0.3 8081 drop
 start_agent a -network-policy=true
 dial 172.24.0.3 8081 drop
-update_policies 13 <<<'[]'
+update_policies 15 <<<'[]'
 wait_dial 172.24.0.3 8081 allow
 
 # Reject unsafe Pods and roll back delegated resources with policy enabled.

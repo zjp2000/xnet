@@ -2,6 +2,7 @@ package policy
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	core "k8s.io/api/core/v1"
@@ -160,6 +161,7 @@ func TestSnapshotRebuildsCurrentIdentitiesAndPolicies(t *testing.T) {
 		t.Fatal("remote conflict did not recover")
 	}
 	before := compile(s).hostRules(testPool)
+	oldGroup := strings.TrimPrefix(before.sets[dispatch[ingress]].elements.entries[ep.IP.String()], "goto ")
 	if err := namespaces.Delete(namespace); err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +191,7 @@ func TestSnapshotRebuildsCurrentIdentitiesAndPolicies(t *testing.T) {
 		t.Fatal("replacement inherited old ticket approval")
 	}
 	ep.UID = "replacement"
+	ep.Ticket = "replacement-ticket"
 	records["endpoint"] = ep
 	if mustSnapshot(t, c, records).pods[ep.IP].pod != newPod {
 		t.Fatal("new endpoint was not approved")
@@ -206,5 +209,5 @@ func TestSnapshotRebuildsCurrentIdentitiesAndPolicies(t *testing.T) {
 	if s.pods[remote].pod != nil || s.pods[netip.MustParseAddr(moved.Status.PodIP)].pod != moved || len(s.policies) != 0 {
 		t.Fatal("snapshot retained old PodIP or deleted policy")
 	}
-	requireInScript(t, compile(s).hostRules(testPool).script(before), "delete chain inet xnet_policy incoming_lab", "add element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 : return }")
+	requireInScript(t, compile(s).hostRules(testPool).script(before), "delete chain inet xnet_policy "+oldGroup, "add element inet xnet_policy ingress_by_pod_ip { 172.24.1.2 : return }")
 }

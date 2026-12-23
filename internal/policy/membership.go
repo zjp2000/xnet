@@ -21,23 +21,6 @@ type policySet struct {
 	host, local *elements // immutable after publication to an nftState
 }
 
-func (p *compiledPolicy) buildVerdicts(s *snapshot) {
-	for dir := range p.verdicts {
-		members := &elements{entries: make(map[string]string)}
-		for ip, pod := range s.pods {
-			if !pod.local {
-				continue
-			}
-			verdict := "return"
-			if program := p.programs[pod.pod.Namespace]; program != nil && program.isolated[dir] != "" {
-				verdict = "goto " + namespaceObjectName(chainName[dir], pod.pod.Namespace)
-			}
-			members.entries[ip.String()] = verdict
-		}
-		p.verdicts[dir] = members
-	}
-}
-
 func (s *policySet) buildMembers(pods map[netip.Addr]podIP, namespaces map[string]labels.Set) {
 	s.host = &elements{entries: make(map[string]string)}
 	s.local = &elements{entries: make(map[string]string)}

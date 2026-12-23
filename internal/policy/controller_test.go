@@ -151,6 +151,9 @@ esac
 	lister.err = nil
 	policy := &networking.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "lab", Name: "deny"}}
 	addObjects(t, policies, policy)
+	// An inactive policy does not produce a write; force a drift repair to test failure.
+	c.nextAudit = time.Time{}
+	t.Setenv("NFT_DIGEST", "drifted table")
 	t.Setenv("FAIL_NFT", "1")
 	reconcile(false, true, 4)
 	if c.host.state.chains != nil {
@@ -163,7 +166,7 @@ esac
 	}
 	t.Setenv("FAIL_NFT", "0")
 	reconcile(false, false, 5)
-	if c.host.state.chains["incoming_lab"] != nil {
+	if len(c.host.state.chains) != 5 {
 		t.Fatal("retry used deleted policy")
 	}
 	reconcile(false, false, 5)
@@ -361,10 +364,18 @@ func TestAcknowledgementDoesNotRecreateDeletedOrReplacedRegistration(t *testing.
 
 type testNetNS struct {
 	ns.NetNS
-	err error
+	err  error
+	onDo func() error
 }
 
+func (n testNetNS) Path() string { return "test-netns" }
+
 func (n testNetNS) Do(run func(ns.NetNS) error) error {
+	if n.onDo != nil {
+		if err := n.onDo(); err != nil {
+			return err
+		}
+	}
 	if n.err != nil {
 		return n.err
 	}
@@ -398,6 +409,9 @@ esac
 	}
 	wantNoAck()
 	live[path] = testNetNS{}
+	delete(compiled.verdicts[egress].entries, pod.ip.String())
+	wantNoAck() // Missing binding must not be treated as successful bypass.
+	compiled = compile(s)
 	t.Setenv("FAIL_HOST", "1")
 	wantNoAck()
 	t.Setenv("FAIL_HOST", "0")
@@ -450,5 +464,83 @@ esac
 	ack, err = os.ReadFile(path + ".ready")
 	if err != nil || !strings.HasPrefix(string(ack), "reject:replacement\n") {
 		t.Fatalf("expected rejection for new ticket: %q, %v", ack, err)
+	}
+}
+
+func TestPartialPodApplyAndReadbackFailure(t *testing.T) {
+	fakeNFT(t, `case "$1" in
+    -s) [ ! -e "$FAIL_READBACK" ] && echo 'stateless table';;
+    -f) echo write >> "$NFT_WRITES"; cat >> "$NFT_WRITES"
+        if [ "$BREAK_READBACK" = 1 ]; then touch "$FAIL_READBACK"; fi;;
+    *) exit 2;;
+esac
+`)
+	dir := t.TempDir()
+	writes, failReadback := filepath.Join(dir, "writes"), filepath.Join(dir, "fail-readback")
+	t.Setenv("NFT_WRITES", writes)
+	t.Setenv("FAIL_READBACK", failReadback)
+	t.Setenv("BREAK_READBACK", "0")
+	c := controller{pool: testPool, applied: make(map[string]appliedTable)}
+	a, b := policyPod("lab", "web", "172.24.1.2", true, 80), policyPod("lab", "web", "172.24.1.3", true, 80)
+	s := &snapshot{pods: map[netip.Addr]podIP{a.ip: a, b.ip: b}}
+	records, live := make(map[string]endpoint.Endpoint), make(map[string]ns.NetNS)
+	calls := 0
+	for _, p := range []podIP{a, b} {
+		path := filepath.Join(dir, p.ip.String())
+		ep := endpointFor(p)
+		ep.Ticket = "ticket"
+		records[path] = ep
+		writeRecord(t, path, ep)
+		live[path] = testNetNS{onDo: func() error {
+			calls++
+			if calls == 2 {
+				return errors.New("second Pod transaction failed")
+			}
+			return nil
+		}}
+	}
+	if err := c.apply(t.Context(), s, compile(s), records, live, false); err == nil || len(c.applied) != 1 || c.host.state.chains != nil {
+		t.Fatalf("expected partial Pod apply, got %v", err)
+	}
+	for path := range records {
+		if _, err := os.Stat(path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("early confirmation: %v", err)
+		}
+	}
+	if err := c.apply(t.Context(), s, compile(s), records, live, false); err != nil || len(c.applied) != 2 {
+		t.Fatalf("retry failed: %v", err)
+	}
+	log, err := os.ReadFile(writes)
+	if err != nil || strings.Count(string(log), "write\n") != 3 {
+		t.Fatalf("retry should reuse successful Pod state: %s, %v", log, err)
+	}
+	for path := range records {
+		if ack, err := os.ReadFile(path + ".ready"); err != nil || string(ack) != "ok:ticket" {
+			t.Fatalf("retry did not confirm %s: %s, %v", path, ack, err)
+		}
+	}
+
+	// Write succeeds but readback fails: the applied cache must become untrusted.
+	next := compile(&snapshot{}).hostRules(testPool)
+	t.Setenv("BREAK_READBACK", "1")
+	if err := c.host.sync(t.Context(), nil, next, false); err == nil || c.host.state.chains != nil {
+		t.Fatalf("failed readback was cached: %v", err)
+	}
+	if err := os.Remove(failReadback); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BREAK_READBACK", "0")
+	if err := c.host.sync(t.Context(), nil, next, false); err != nil || next.script(c.host.state) != "" {
+		t.Fatalf("readback failure did not recover: %v", err)
+	}
+	log, err = os.ReadFile(writes)
+	if err != nil || strings.Count(string(log), "delete table inet xnet_policy") != 4 {
+		t.Fatalf("retry must rebuild untrusted table: %s, %v", log, err)
+	}
+	// Even a timeout during preflight/write must not leave a trusted applied state.
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if err := c.host.sync(expired, nil, compile(s).hostRules(testPool), false); err == nil || c.host.state.chains != nil {
+		t.Fatalf("timed out transaction was cached: %v", err)
 	}
 }

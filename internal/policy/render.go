@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 )
@@ -22,25 +23,23 @@ func (s nftState) rule(name, format string, args ...any) {
 	chain.rules = append(chain.rules, fmt.Sprintf(format, args...))
 }
 
-func (s nftState) policyChain(name string, dir direction, p *namespaceRules, forceIsolation bool) {
+func (s nftState) policyChain(name string, p *policyRules, forceIsolation bool) {
 	s.chain(name, "")
-	if !forceIsolation {
-		if p == nil || p.isolated[dir] == "" {
-			s.rule(name, "return")
-			return
-		}
-		s.rule(name, "%s != @%s return", targetAddr[dir], p.isolated[dir])
+	if p == nil && !forceIsolation {
+		s.rule(name, "return")
+		return
 	}
 	s.rule(name, "ct direction reply ct state { established, related } return")
 	if p != nil {
-		s.chains[name].rules = append(s.chains[name].rules, p.allow[dir]...)
+		s.chains[name].rules = append(s.chains[name].rules, p.allow...)
 	}
 	s.rule(name, "counter drop")
 }
 
 func (s *compiledPolicy) hostRules(pool string) nftState {
 	state := newNFTState()
-	for _, p := range s.programs {
+	for group, p := range s.groups {
+		state.policyChain(group, p, false)
 		for name, typ := range p.sets {
 			state.sets[name] = nftSet{kind: "set", typ: typ, elements: s.sets[name].host}
 		}
@@ -51,11 +50,6 @@ func (s *compiledPolicy) hostRules(pool string) nftState {
 		state.rule(chainName[dir], "%s vmap @%s", targetAddr[dir], dispatch[dir])
 		// Unregistered or rejected Pod IPs must not inherit another Pod's policy.
 		state.rule(chainName[dir], "counter drop")
-		for namespace, p := range s.programs {
-			if p.isolated[dir] != "" {
-				state.policyChain(namespaceObjectName(chainName[dir], namespace), dir, p, false)
-			}
-		}
 	}
 	state.chain("host_in", "input")
 	state.chain("host_fwd", "forward")
@@ -68,20 +62,37 @@ func (s *compiledPolicy) hostRules(pool string) nftState {
 	return state
 }
 
+func (s *compiledPolicy) podGroups(ep endpoint.Endpoint) (groups [2]*policyRules, ok bool) {
+	for dir, verdicts := range s.verdicts {
+		verdict := verdicts.entriesOrEmpty()[ep.IP.String()]
+		if verdict == "return" {
+			continue
+		}
+		name, ok := strings.CutPrefix(verdict, "goto ")
+		if !ok || s.groups[name] == nil {
+			return [2]*policyRules{}, false
+		}
+		groups[dir] = s.groups[name]
+	}
+	return groups, true
+}
+
 func (s *compiledPolicy) podRules(pool string, ep endpoint.Endpoint, approved bool) nftState {
 	state := newNFTState()
-	var p *namespaceRules
+	var programs [2]*policyRules
 	if approved {
-		p = s.programs[ep.Namespace]
+		// A missing binding is an internal inconsistency, not an unisolated Pod.
+		programs, approved = s.podGroups(ep)
 	}
-	if p != nil {
-		for name, typ := range p.sets {
-			// These hooks only enforce same-node direct traffic.
-			state.sets[name] = nftSet{kind: "set", typ: typ, elements: s.sets[name].local}
+	for dir, p := range programs {
+		state.policyChain(chainName[dir], p, !approved)
+		if p != nil {
+			for name, typ := range p.sets {
+				// These hooks only enforce same-node direct traffic.
+				state.sets[name] = nftSet{kind: "set", typ: typ, elements: s.sets[name].local}
+			}
 		}
 	}
-	state.policyChain("incoming", ingress, p, !approved)
-	state.policyChain("outgoing", egress, p, !approved)
 	state.chain("pod_in", "input")
 	state.chain("pod_out", "output")
 	state.rule("pod_in", "iifname %q meta nfproto ipv6 drop", ep.IfName)

@@ -55,7 +55,16 @@ make test
 make test-race
 ```
 
-单测覆盖 CNI 插件兼容性、安装与清理、配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及策略规则生成、选择器、IPBlock、端口范围与 NamedPort。不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
+单测覆盖 CNI 插件兼容性、安装与清理、配置合法性与默认值、CIDR 与地址计算、路由规划、缓存和状态转换，以及本地 Endpoint 方向绑定、组合共享与回收、选择器、IPBlock、端口范围与 NamedPort。策略测试还检查 verdict 替换与引用删除顺序、纯成员更新、无变化零写入、失败重试与审计；不依赖 root、真实网卡或集群。Race 需要受支持的 Go 平台、CGO 和可用的 C 编译器。
+
+策略对象计数和分阶段 benchmark（编译、Host + 代表性 Pod 渲染、相同输入的脚本差分）：
+
+```bash
+go test ./internal/policy -run '^TestScalePolicyCounts$' -v
+go test ./internal/policy -run '^$' -bench 'Benchmark.*Policy' -benchmem -count=3
+```
+
+数据分布及新旧实测见[规模对照](network-policy.md#规模对照)。
 
 ## Integration：独立网络命名空间
 
@@ -86,7 +95,7 @@ flowchart LR
 | `agent` | Standalone 启停、父接口发现、地址和 NAT、外部网络资源保护 |
 | `datapath` | IPvLAN L3S、Node 路由收敛、真实 TCP 出站 SNAT、SIGKILL 恢复、CNI/IPAM 生命周期与回滚 |
 | `hooks` | Netfilter 挂点与绕过路径、TCP DNAT、Hairpin SNAT、nftables 命中计数 |
-| `policy` | 策略默认开启与基础执行、nftables 增量更新和漂移修复、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
+| `policy` | 双方向同/跨节点直连及本地/远端 Service 策略、verdict 替换与组回收、成员增量更新和漂移修复、源地址防伪与未批准 Endpoint、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
 
 API fixture 使用独立临时 JSON 状态模拟 List/Watch 对象，不替换内核数据面。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM。若清理失败，按输出的具体名称检查残留；不要清空宿主机路由表、nftables ruleset 或共享 CNI 目录。
 

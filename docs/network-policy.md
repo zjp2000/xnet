@@ -21,31 +21,74 @@ XNet 的 IPv4 nftables NetworkPolicy 仍是实验功能，在 Kubernetes 和 Hel
 
 `policy.Run` 使用 client-go Informer 监听全集群的 Pod、Namespace 和 NetworkPolicy，过滤无关更新，通过容量为 1 的 channel 合并事件。先等待三个事件处理器同步及本机数据面初始化，再执行首次协调；规则应用成功后才通知 Agent Ready。
 
-控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），结合已验证的 Endpoint 构建临时 Snapshot，全量计算 Selector 集合、隔离范围和允许规则，再生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
+控制器使用单个协调循环，每秒轮询本机 Endpoint，发现资源或登记变化、上次失败或审计到期时才重新计算。每轮从 Informer Cache 的 Lister 读取当前资源（不额外访问 API Server），结合已验证的 Endpoint 构建临时 Snapshot，先绑定本机策略目标，再编译被引用的规则片段和成员集合，最后生成宿主机与 Pod netns 的 nftables 期望状态。失败时保留待协调标志，下次轮询读取最新状态重试。
 
 - 对本机，Endpoint 的 IP 必须属于本节点分配池，Pod 的 Namespace、Name、UID、NodeName 与 API 对象对应，netns 的设备号和 inode 必须对应当前打开的句柄。可在 kubelet 尚未更新 `status.podIP` 时完成初始规则。对远端，只使用满足安全条件且有有效 IPv4 的非终止 Pod；冲突地址不参与 selector 放行。
-- 每个 Namespace 分别编译各方向的隔离集合与允许规则。`podSelector` 单独出现时使用策略所属 Namespace；与 `namespaceSelector` 同时出现时，两个条件都要满足。多条策略的允许规则做并集，不用后一条覆盖前一条。
-- 普通 selector 用地址集合；命名端口按目标 Pod 的端口定义、传输协议和数字端口匹配。`ipBlock` 编译为 IPv4 地址匹配并排除 `except` 前缀；端口范围在规则中表示。Service 路径的宿主机匹配基于转换后的后端，而非 ClusterIP。
+- 仅在存在有效本机 Endpoint 的 Namespace 解析策略的顶层 selector。一条策略只有选中本机 Endpoint 才编译该方向的允许片段；远端 Pod 仍参与活跃片段的 Peer 成员计算。顶层 selector 非法时，该 Namespace 的有效本机 Endpoint 双向隔离，不保留其他策略的 Allow。
+- 每个本机 IP 分别绑定 Ingress 和 Egress 的有序策略组合。未选中该方向的策略时显式返回；选中但无允许规则时默认拒绝（保留回复例外）。多条策略的 Allow 取并集，单条规则内的 Peer 并集与 Port 并集取交集；不同规则之间不交叉组合。
+- `podSelector` 单独出现时使用策略所属 Namespace；与 `namespaceSelector` 同时出现时，两个条件都要满足。普通 Peer selector 使用共享地址集合，没有普通 target 或隔离范围集合。命名端口用目的 IP、传输协议和实际数字端口组成的元组匹配，Ingress 仍使用被选中目标的命名端口。`ipBlock` 编译为 IPv4 地址匹配并排除 `except` 前缀；端口范围在规则中表示。Service 路径的宿主机匹配基于转换后的后端，而非 ClusterIP。
 
 ## nftables 对象与增量更新
 
-宿主机和 Pod 都使用 `inet xnet_policy`。宿主机 `host_in`、`host_out`、`host_fwd` 把属于本节点分配池的流量送入方向链。宿主机规则使用 Pod IP → verdict map 分派到相应命名空间链，或返回。没有有效登记或未获批准的本机 IP 不会因为缺少一条隔离策略就被放行。以下仅展示分派关系：
+宿主机和 Pod 都使用 `inet xnet_policy`。宿主机 `host_in`、`host_out`、`host_fwd` 把属于本节点分配池的流量 `jump` 到方向链。Pod IP → verdict map 中每个已验证 IP 有明确的 `return`（未隔离）或 `goto ig_<hash>` / `goto eg_<hash>`（隔离组合）。同方向、同一组完整策略身份共享一个执行链；组合名不依赖 IP、UID、成员或规则内容。无有效登记或未获批准的本机 IP 不存在于分发表中，未命中即拒绝。以下为简化示例：
 
 ```nft
-map ingress_by_pod_ip { type ipv4_addr : verdict; }
+map ingress_by_pod_ip {
+    type ipv4_addr : verdict;
+    elements = { 172.24.1.2 : goto ig_example, 172.24.1.3 : return }
+}
 chain incoming {
     ip daddr vmap @ingress_by_pod_ip
     counter drop
 }
+chain ig_example {
+    ct direction reply ct state { established, related } return
+    ip saddr @peer_frontend tcp dport 8080 return
+    counter drop
+}
 ```
 
-Pod 的 `pod_in` / `pod_out` 执行同节点检查，阻止接口上的 IPv6，并在 `pod_out` 校验 IPv4 源地址。Pod 表使用本地相关成员；宿主机表维护需要的跨节点成员。
+组合内展开各策略片段并去重，允许时直接 `return` 而非 `accept`。`jump` 入口、`goto` 组合与 `return` 的配合，确保本地 Service 在 Egress 放行之后仍检查 Ingress；不能用一个命中和未命中都返回的独立子链表达允许结果。只有隔离链中的已建立/关联回复方向享有回复例外，原请求方向继续受当前规则约束。
 
-对象键、名称和规则顺序稳定。同一轮编译共享语义相同的 Selector Set。Agent 比较期望状态与上一次成功应用的状态，增量下发变化的 Chain、Set 和 Verdict Map 元素；标签更新通常只修改成员。相同输入不会重复写入，未变化的链不重建。
+Pod 的 `pod_in` / `pod_out` 执行同节点检查，阻止接口上的 IPv6，并在 `pod_out` 校验 IPv4 源地址。Pod 仅将自己的两方向组合直接展开到固定 `incoming` / `outgoing`，不复制宿主机 map 或其他组合；未批准 Endpoint 保留双向隔离路径。每个被引用的唯一 Set 只计算一次成员，宿主机使用全体有效 Peer，Pod 使用本机成员视图。
 
-控制面采用全量计算，成本随 Pod 和 Selector 数量增加；事件过滤、合并及空闲快速返回减少无谓计算，数据面仍进行增量更新。不承诺未经验证的大规模集群性能。多个 Informer Cache 之间不提供事务一致性，依靠后续事件收敛；单个 netns 内一次 nftables 批处理原子提交，不承诺所有节点、netns 同时生效。
+对象键、名称和规则顺序稳定。Agent 比较期望状态与上一次成功应用的状态：纯 Peer 标签或 IP 变化只更新相关 Set 元素；远端成员不会改变 Pod 的本地 Set。目标变化可以替换一个方向的 verdict；新建组合先创建链，替换同 IP 的 verdict 先删旧元素再加新值，删除链或 Set 前先解除引用。端口修改不改变组合身份，只更新受影响的链和 Pod；最后一个引用消失后回收不再使用的链和 Set。相同输入在非审计轮不写入 nftables。
+
+控制面仍采用每轮临时全量计算，不维护长期依赖索引。无本地目标的策略没有专属内核对象，也不计算其 Peer 成员；普通 Peer Set 跨策略及方向共享。同一策略片段只编译一次，但可能展开于多个不同组合（并非每条策略在内核中永远只有一份）：高度重叠时，宿主机规则数随实际组合数和各组不同 Allow 数量之和增长，理论组合数可呈指数增长，实际组数不超过本地 Endpoint 数（每方向）。见[实测规模对照](#规模对照)。
+
+多个 Informer Cache 之间不提供事务一致性，依靠后续事件收敛；单个 netns 内由 `nft -f -` 一次批处理原子提交。Pod 表先应用，再应用宿主机表；两层都成功才写本轮 Endpoint 确认。成功的 Pod 状态在后续表失败时保留，失败或提交后读回失败的表状态失效并重试。不承诺所有节点、netns 同时生效。
 
 Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重建被删除或篡改的自有表。普通策略收敛和 Endpoint 登记轮询不会等到审计周期。避免使用会清空整个 nftables ruleset 的外部防火墙命令。
+
+### 规模对照
+
+`TestScalePolicyCounts` 和 `BenchmarkScalePolicy` 使用同一批合成数据：100 个本机 Pod、100 个远端 Pod，单 Namespace；`shared` 有 1 个活跃策略和 100 个仅选中远端 Pod 的策略，`ten` 为 10 个互斥组合，`overlap` 为基础策略加 7 个重叠 selector（产生 100 个实际组合）。修改前在 `3d8bb2e` 上加入同一测试数据及 benchmark 计数，未在生产代码保留旧编译器。
+
+以下是实际生成的期望 nftables 对象数量，Ch = 链（含固定入口及 Hook），R = 规则，S = Set（不含 Map）。各场景宿主机都有 2 个 Map、各 100 个元素；代表性 Pod 表均无 Map。
+
+| 分布 | 宿主机 Ch / R / S（旧 → 新） | Pod Ch / R / S（旧 → 新） | 新宿主机隔离组合 |
+| --- | --- | --- | ---: |
+| shared | 6 / 112 / 203 → 6 / 11 / 1 | 4 / 110 / 203 → 4 / 9 / 1 | 1 |
+| ten | 6 / 21 / 21 → 15 / 38 / 10 | 4 / 19 / 21 → 4 / 9 / 1 | 10 |
+| overlap | 6 / 19 / 17 → 105 / 624 / 8 | 4 / 17 / 17 → 4 / 15 / 7 | 100 |
+
+三个场景中，新增一个匹配活跃 Peer 的远端 Pod，宿主机均只写一条 `add element`（一个元素、一个 Set），Pod 无写入；相同输入的差分为空。`shared` 中 100 条未命中本机目标的策略不生成对象。`overlap` 的不同组合会重复展开相同片段，624 条宿主机规则中包含组合链入口的回复例外和末尾 drop；没有重复计算每个组合的 Peer 成员，也没有为每个 Pod 复制全部 Set。
+
+同一 Linux amd64 环境，Go 1.27.4，Intel Xeon E5-2673 v3（12 logical CPUs），`-benchmem -count=3`，以下为三次中位数（旧 → 新）。render 计时只生成宿主机和一个代表性 Pod 的期望状态，script 只计算两个已渲染的等价状态之间的差分，均不包含实际 nft 命令或 API 处理。
+
+| 分布 / 阶段 | ns/op | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| shared / compile | 3,252,040 → 660,151 | 420,787 → 119,373 | 8,000 → 2,511 |
+| shared / render | 102,853 → 8,576 | 73,259 → 3,765 | 103 → 76 |
+| shared / script | 286,026 → 23,756 | 38,592 → 1,536 | 76 → 48 |
+| ten / compile | 505,117 → 465,097 | 109,492 → 104,867 | 1,684 → 2,050 |
+| ten / render | 20,480 → 19,704 | 11,641 → 8,379 | 93 → 138 |
+| ten / script | 83,316 → 33,249 | 5,312 → 2,816 | 64 → 54 |
+| overlap / compile | 559,036 → 657,184 | 175,572 → 185,634 | 2,206 → 3,127 |
+| overlap / render | 19,609 → 150,206 | 11,403 → 50,811 | 93 → 682 |
+| overlap / script | 128,454 → 88,191 | 5,312 → 11,200 | 64 → 66 |
+
+重叠场景的 Host 渲染明显变慢，主要成本是为每个实际组合生成各自的执行链和展开规则；Set 成员仍共享不可变视图，Pod 渲染仍只涉及自己的方向。以上为合成编译和对象度量，不是内核吞吐量或生产负载性能承诺。
 
 ## Endpoint 生命周期
 
@@ -91,6 +134,8 @@ sudo nft list map inet xnet_policy egress_by_pod_ip
 sudo nft list map inet xnet_policy ingress_by_pod_ip
 sudo nsenter --net="$NETNS" -- nft -a list table inet xnet_policy
 ```
+
+先用 Pod IP 查询两个方向 Map：`return` 表示该方向不隔离，`goto` 指向当前组合，IP 缺失表示未批准。查看对应 `ig_*` / `eg_*` 链的规则和引用的 Peer/NamedPort Set（Pod netns 则查看固定 `incoming` / `outgoing`）。同节点直投与本地 Service 回流应分别检查 Pod 和宿主机路径；不要假定同 Namespace 的 Pod 共享相同组合。
 
 有 NetworkPolicy API 对象不等于两侧规则都已安装。卡在 ADD 时检查目标节点 Agent 日志、配置中 `policyDir` 和登记的 UID / netns。开启策略后，不要为了排障放宽业务容器权限。
 
