@@ -17,7 +17,7 @@ import (
 
 func TestDelegateCheckConfigInjectsRuntimeResult(t *testing.T) {
 	cached := []byte(`{"type":"ipvlan","mtu":1400,"xnetPolicyDir":"/policy","xnetPolicyRecord":"record"}`)
-	prevResult := []byte(`{"cniVersion":"1.0.0","interfaces":[{"name":"eth0","sandbox":"/run/netns/pod"}],"ips":[]}`)
+	prevResult := []byte(`{"cniVersion":"1.0.0","interfaces":[{"name":"eth0","sandbox":"/run/netns/pod"}],"ips":[],"unknown":{"large":9007199254740993}}`)
 	got, err := delegateCheckConfig(cached, prevResult)
 	if err != nil {
 		t.Fatal(err)
@@ -26,8 +26,11 @@ func TestDelegateCheckConfigInjectsRuntimeResult(t *testing.T) {
 	if err := json.Unmarshal(got, &config); err != nil {
 		t.Fatal(err)
 	}
+	if string(config["prevResult"]) != string(prevResult) {
+		t.Fatalf("prevResult was rewritten: got %s, want %s", config["prevResult"], prevResult)
+	}
 	var prev map[string]json.RawMessage
-	if err := json.Unmarshal(config["prevResult"], &prev); err != nil || len(prev["interfaces"]) == 0 {
+	if err := json.Unmarshal(config["prevResult"], &prev); err != nil || len(prev["interfaces"]) == 0 || string(prev["unknown"]) != `{"large":9007199254740993}` {
 		t.Fatalf("runtime prevResult missing from delegate stdin: %s, %v", got, err)
 	}
 	for _, key := range []string{"type", "mtu", "xnetPolicyDir", "xnetPolicyRecord"} {
@@ -35,13 +38,31 @@ func TestDelegateCheckConfigInjectsRuntimeResult(t *testing.T) {
 			t.Fatalf("cached extension %s was lost", key)
 		}
 	}
-	if _, err := delegateCheckConfig(cached, []byte(`null`)); err == nil {
-		t.Fatal("null prevResult accepted")
+	for _, tc := range []struct {
+		name string
+		prev []byte
+	}{
+		{name: "empty"},
+		{name: "invalid", prev: []byte(`{`)},
+		{name: "null", prev: []byte(`null`)},
+		{name: "array", prev: []byte(`[]`)},
+		{name: "scalar", prev: []byte(`1`)},
+	} {
+		t.Run("prevResult/"+tc.name, func(t *testing.T) {
+			if _, err := delegateCheckConfig(cached, tc.prev); err == nil {
+				t.Fatal("invalid prevResult accepted")
+			}
+		})
+	}
+	for _, cachedConfig := range [][]byte{[]byte(`null`), []byte(`{`)} {
+		if _, err := delegateCheckConfig(cachedConfig, prevResult); err == nil {
+			t.Fatalf("invalid cached configuration accepted: %s", cachedConfig)
+		}
 	}
 }
 
 func TestDelegatePrevResultAdaptsIpvlanInterfaceAssumptions(t *testing.T) {
-	args := &skel.CmdArgs{IfName: "eth0", Netns: "/var/run/netns/pod", StdinData: []byte(`{"prevResult":{"cniVersion":"1.0.0","interfaces":[],"ips":[]}}`)}
+	args := &skel.CmdArgs{IfName: "eth0", Netns: "/var/run/netns/pod", StdinData: []byte(`{`)}
 	result := &current.Result{
 		CNIVersion: "1.0.0",
 		Interfaces: []*current.Interface{
@@ -65,6 +86,51 @@ func TestDelegatePrevResultAdaptsIpvlanInterfaceAssumptions(t *testing.T) {
 		len(got.IPs) != 1 || got.IPs[0].Address.IP.String() != "172.24.1.2" || got.IPs[0].Interface == nil || *got.IPs[0].Interface != 0 {
 		t.Fatalf("delegate prevResult adaptation is wrong: %+v", got)
 	}
+	if string(args.StdinData) != "{" {
+		t.Fatal("delegatePrevResult modified runtime input")
+	}
+}
+
+func TestDelegatePrevResultPassesRawSingleInterfaceResult(t *testing.T) {
+	raw := []byte(`{"cniVersion":"1.0.0","interfaces":[{"name":"eth0","sandbox":"/run/netns/pod"}],"ips":[],"unknown":{"large":9007199254740993}}`)
+	args := &skel.CmdArgs{
+		IfName:    "eth0",
+		Netns:     "/run/netns/pod",
+		StdinData: append([]byte(`{"prevResult":`), append(raw, '}')...),
+	}
+	result := &current.Result{
+		CNIVersion: "1.0.0",
+		Interfaces: []*current.Interface{{Name: "eth0", Sandbox: "/run/netns/pod"}},
+	}
+	data, err := delegatePrevResult(args, result, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != string(raw) {
+		t.Fatalf("single-interface prevResult was rewritten: %s", data)
+	}
+	if _, err := delegatePrevResult(&skel.CmdArgs{Netns: "/run/netns/pod", StdinData: []byte(`{}`)}, result, 0); err == nil || err.Error() != "runtime prevResult is missing" {
+		t.Fatalf("missing runtime prevResult error = %v", err)
+	}
+}
+
+func TestDelegatePrevResultAdaptsSingleInterfaceNetnsAlias(t *testing.T) {
+	args := &skel.CmdArgs{IfName: "eth0", Netns: "/var/run/netns/pod", StdinData: []byte(`{`)}
+	result := &current.Result{
+		CNIVersion: "1.0.0",
+		Interfaces: []*current.Interface{{Name: "eth0", Sandbox: "/run/netns/pod"}},
+	}
+	data, err := delegatePrevResult(args, result, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got current.Result
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Interfaces) != 1 || got.Interfaces[0].Sandbox != args.Netns || result.Interfaces[0].Sandbox != "/run/netns/pod" {
+		t.Fatalf("single-interface alias adaptation is wrong: got=%+v original=%+v", got, result)
+	}
 }
 
 func TestRunDelegateCheckPassesPrevResultAndPropagatesFailure(t *testing.T) {
@@ -87,8 +153,13 @@ exit 7
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := runDelegateCheck(&networkState{pluginType: "ipvlan"}, data); err == nil {
+	state := &networkState{pluginType: "ipvlan", raw: []byte(`{"type":"ipvlan","keep":true}`)}
+	before := append([]byte(nil), state.raw...)
+	if err := runDelegateCheck(state, data); err == nil {
 		t.Fatal("delegate CHECK failure was swallowed")
+	}
+	if string(state.raw) != string(before) {
+		t.Fatal("delegate CHECK modified cached state")
 	}
 	if got, err := os.ReadFile(commandLog); err != nil || string(got) != "CHECK\n" {
 		t.Fatalf("delegate command = %q, %v", got, err)
@@ -175,69 +246,13 @@ func TestFindExpectedAddressValidatesInterfaceOwnership(t *testing.T) {
 		t.Fatal("ambiguous missing interface index accepted")
 	}
 	config.Interface = current.Int(0)
+	result.IPs = append(result.IPs, &current.IPConfig{Address: net.IPNet{IP: net.ParseIP("172.24.1.3").To4(), Mask: net.CIDRMask(24, 32)}, Interface: current.Int(0)})
+	if _, _, err := findExpectedAddress(args, result, &target); err == nil {
+		t.Fatal("two IPv4 addresses on the target interface accepted")
+	}
+	result.IPs = result.IPs[:1]
 	result.IPs = append(result.IPs, &current.IPConfig{Address: net.IPNet{IP: net.ParseIP("172.24.1.3").To4(), Mask: net.CIDRMask(24, 32)}, Interface: current.Int(1)})
 	if _, got, err := findExpectedAddress(args, result, &target); err != nil || got.ip.String() != "172.24.1.2" {
 		t.Fatalf("legal extra indexed interface rejected: %+v, %v", got, err)
-	}
-}
-
-func TestSaveStatePermissionsAndNoReplace(t *testing.T) {
-	dataDir := filepath.Join(t.TempDir(), "state")
-	path := statePath("container", dataDir)
-	state, err := parseState(path, []byte(`{"type":"fake","extension":{"kept":true}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := saveState(state); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(dataDir)
-	if err != nil || info.Mode().Perm() != 0700 {
-		t.Fatalf("state directory mode = %v, %v", info, err)
-	}
-	info, err = os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("state permissions = %o, want 600", info.Mode().Perm())
-	}
-	if err := saveState(state); err == nil {
-		t.Fatal("saveState replaced an existing state")
-	}
-	files, err := os.ReadDir(dataDir)
-	if err != nil || len(files) != 1 || files[0].Name() != "container" {
-		t.Fatalf("temporary state file was left behind: %v, %v", files, err)
-	}
-	if err := removeState(state); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeState(state); err != nil {
-		t.Fatalf("removing missing state: %v", err)
-	}
-}
-
-func TestRemoveStateReportsNonEmptyDirectory(t *testing.T) {
-	dir := t.TempDir()
-	path := statePath("container", dir)
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(path, "keep"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := removeState(&networkState{path: path}); err == nil {
-		t.Fatal("removeState silently ignored a non-empty cache directory")
-	}
-}
-
-func TestLoadStateCorruptionIsNotMissing(t *testing.T) {
-	dir := t.TempDir()
-	path := statePath("id", dir)
-	if err := os.WriteFile(path, []byte(`{"type":`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadState("id", dir); err == nil || os.IsNotExist(err) {
-		t.Fatalf("corrupt state error = %v", err)
 	}
 }

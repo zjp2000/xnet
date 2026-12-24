@@ -93,12 +93,15 @@ func delegateCheckConfig(cached, prev []byte) ([]byte, error) {
 	if err := json.Unmarshal(cached, &config); err != nil {
 		return nil, err
 	}
+	if config == nil {
+		return nil, errors.New("cached configuration must be an object")
+	}
 	var object map[string]json.RawMessage
-	if err := json.Unmarshal(prev, &object); err != nil || object == nil {
-		if err == nil {
-			err = errors.New("prevResult must be an object")
-		}
+	if err := json.Unmarshal(prev, &object); err != nil {
 		return nil, err
+	}
+	if object == nil {
+		return nil, errors.New("prevResult must be an object")
 	}
 	config["prevResult"] = prev
 	return json.Marshal(config)
@@ -108,23 +111,17 @@ func delegatePrevResult(args *skel.CmdArgs, result *current.Result, targetIndex 
 	if result == nil || targetIndex < 0 || targetIndex >= len(result.Interfaces) || result.Interfaces[targetIndex] == nil {
 		return nil, errors.New("target interface is invalid")
 	}
-	var runtime map[string]json.RawMessage
-	if err := json.Unmarshal(args.StdinData, &runtime); err != nil {
-		return nil, err
-	}
-	prev, ok := runtime["prevResult"]
-	if !ok || len(prev) == 0 || string(prev) == "null" {
-		return nil, errors.New("runtime prevResult is missing")
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(prev, &object); err != nil || object == nil {
-		if err == nil {
-			err = errors.New("prevResult must be an object")
-		}
-		return nil, err
-	}
 	if len(result.Interfaces) == 1 && targetIndex == 0 && result.Interfaces[0].Sandbox == args.Netns {
-		return prev, nil
+		var runtime struct {
+			PrevResult json.RawMessage `json:"prevResult"`
+		}
+		if err := json.Unmarshal(args.StdinData, &runtime); err != nil {
+			return nil, err
+		}
+		if len(runtime.PrevResult) == 0 {
+			return nil, errors.New("runtime prevResult is missing")
+		}
+		return runtime.PrevResult, nil
 	}
 
 	// ipvlan CHECK validates every prevResult IP against CNI_IFNAME and compares Sandbox paths as strings.

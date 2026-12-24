@@ -71,14 +71,15 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	if err != nil {
 		return fmt.Errorf("parse delegate ADD result: %w", err)
 	}
-	if err := validateAddResult(result); err != nil {
+	address, err := validateAddResult(result)
+	if err != nil {
 		return fmt.Errorf("validate delegate ADD result: %w", err)
 	}
 	if err := configurePodDefaultRoute(args, result); err != nil {
 		return err
 	}
 	if state.policyDir != "" {
-		if err := registerPolicyEndpoint(state.policyDir, state.policyRecord, ep, result); err != nil {
+		if err := registerPolicyEndpoint(state.policyDir, state.policyRecord, ep, address); err != nil {
 			return fmt.Errorf("register policy endpoint: %w", err)
 		}
 	}
@@ -88,19 +89,30 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	return nil
 }
 
-func validateAddResult(result *current.Result) error {
-	if result == nil || len(result.IPs) == 0 {
-		return errors.New("delegate returned no IP configuration")
+func validateAddResult(result *current.Result) (netip.Addr, error) {
+	if result == nil {
+		return netip.Addr{}, errors.New("delegate returned nil result")
 	}
-	for i, ipc := range result.IPs {
-		if ipc == nil || ipc.Address.IP.To4() == nil {
-			return fmt.Errorf("delegate returned invalid IPv4 configuration at index %d", i)
-		}
-		if ones, bits := ipc.Address.Mask.Size(); bits != 32 || ones < 0 {
-			return fmt.Errorf("delegate returned invalid IPv4 prefix at index %d", i)
-		}
+	if len(result.IPs) != 1 {
+		return netip.Addr{}, fmt.Errorf("delegate returned %d IP configurations; expected exactly one IPv4 address", len(result.IPs))
 	}
-	return nil
+	ipc := result.IPs[0]
+	if ipc == nil {
+		return netip.Addr{}, errors.New("delegate returned a nil IPv4 configuration")
+	}
+	ip := ipc.Address.IP.To4()
+	if ip == nil {
+		return netip.Addr{}, errors.New("delegate returned a non-IPv4 address")
+	}
+	prefix, bits := ipc.Address.Mask.Size()
+	if bits != 32 || prefix < 0 || prefix > 32 {
+		return netip.Addr{}, fmt.Errorf("delegate returned an invalid IPv4 prefix: %d/%d", prefix, bits)
+	}
+	address, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, errors.New("delegate returned an invalid IPv4 address")
+	}
+	return address, nil
 }
 
 func cmdDel(args *skel.CmdArgs) error {
@@ -138,11 +150,8 @@ func policyEndpoint(args *skel.CmdArgs) (endpoint.Endpoint, error) {
 	return ep, err
 }
 
-func registerPolicyEndpoint(dir, record string, ep endpoint.Endpoint, result *current.Result) error {
-	if result == nil || len(result.IPs) != 1 || result.IPs[0] == nil || result.IPs[0].Address.IP.To4() == nil {
-		return errors.New("NetworkPolicy requires exactly one IPv4 address")
-	}
-	ep.IP, _ = netip.AddrFromSlice(result.IPs[0].Address.IP.To4())
+func registerPolicyEndpoint(dir, record string, ep endpoint.Endpoint, address netip.Addr) error {
+	ep.IP = address
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return endpoint.Register(ctx, dir, record, ep)

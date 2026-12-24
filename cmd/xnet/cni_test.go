@@ -2,12 +2,15 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	current "github.com/containernetworking/cni/pkg/types/100"
 
 	"github.com/zjp2000/xnet/internal/policy/endpoint"
 	"github.com/zjp2000/xnet/internal/subnet"
@@ -147,9 +150,15 @@ echo called >> "$CALL_LOG"
 }
 
 func TestAddDelegateFailuresRollbackExactlyOnce(t *testing.T) {
-	for _, invalidResult := range []bool{false, true} {
-		t.Run(fmt.Sprintf("invalidResult=%v", invalidResult), func(t *testing.T) {
-			args, dir, marker, calls := addFailureFixture(t, false, invalidResult)
+	for _, tc := range []struct {
+		name      string
+		addResult string
+	}{
+		{name: "delegate failure"},
+		{name: "invalid result", addResult: "{"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, dir, marker, calls := addFailureFixture(t, false, tc.addResult)
 			if err := cmdAdd(args); err == nil {
 				t.Fatal("ADD succeeded unexpectedly")
 			}
@@ -166,8 +175,83 @@ func TestAddDelegateFailuresRollbackExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestAddRejectsMultipleIPv4BeforeRouteConfiguration(t *testing.T) {
+	args, dir, marker, calls := addFailureFixture(t, false, `{"cniVersion":"1.0.0","ips":[{"address":"172.24.1.2/24"},{"address":"172.24.1.3/24"}]}`)
+	err := cmdAdd(args)
+	if err == nil || !strings.Contains(err.Error(), "validate delegate ADD result") || !strings.Contains(err.Error(), "returned 2") {
+		t.Fatalf("ADD error = %v, want delegate address-count validation", err)
+	}
+	if strings.Contains(err.Error(), "configure Pod default route") {
+		t.Fatalf("ADD reached route configuration: %v", err)
+	}
+	if got, want := strings.TrimSpace(readFile(t, calls)), "ADD\nDEL"; got != want {
+		t.Fatalf("delegate calls = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("allocation marker remains after rollback: %v", err)
+	}
+	if _, err := os.Stat(statePath(args.ContainerID, filepath.Join(dir, "cache"))); !os.IsNotExist(err) {
+		t.Fatalf("cache remains after rollback: %v", err)
+	}
+}
+
+func TestValidateAddResult(t *testing.T) {
+	ipConfig := func(ip net.IP, mask net.IPMask) *current.IPConfig {
+		return &current.IPConfig{Address: net.IPNet{IP: ip, Mask: mask}}
+	}
+	validIP := net.ParseIP("172.24.1.2").To4()
+	tests := []struct {
+		name    string
+		result  *current.Result
+		want    netip.Addr
+		wantErr bool
+	}{
+		{name: "nil result", wantErr: true},
+		{name: "empty list", result: &current.Result{}, wantErr: true},
+		{name: "nil entry", result: &current.Result{IPs: []*current.IPConfig{nil}}, wantErr: true},
+		{name: "two legal IPv4", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(validIP, net.CIDRMask(24, 32)), ipConfig(net.ParseIP("172.24.1.3").To4(), net.CIDRMask(24, 32)),
+		}}, wantErr: true},
+		{name: "IPv4 and IPv6", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(validIP, net.CIDRMask(24, 32)), ipConfig(net.ParseIP("2001:db8::2"), net.CIDRMask(64, 128)),
+		}}, wantErr: true},
+		{name: "single IPv6", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(net.ParseIP("2001:db8::2"), net.CIDRMask(64, 128)),
+		}}, wantErr: true},
+		{name: "empty IP", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(nil, net.CIDRMask(24, 32)),
+		}}, wantErr: true},
+		{name: "non-contiguous mask", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(validIP, net.IPMask{255, 0, 255, 0}),
+		}}, wantErr: true},
+		{name: "mask wider than IPv4", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(validIP, net.CIDRMask(24, 128)),
+		}}, wantErr: true},
+		{name: "normal IPv4", result: &current.Result{IPs: []*current.IPConfig{
+			ipConfig(validIP, net.CIDRMask(24, 32)),
+		}}, want: netip.MustParseAddr("172.24.1.2")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := validateAddResult(tc.result)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("validateAddResult accepted invalid result")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Is4() || got != tc.want {
+				t.Fatalf("validateAddResult = %v, want IPv4 %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAddAndRollbackFailurePreservesCacheForDelRetry(t *testing.T) {
-	args, dir, marker, calls := addFailureFixture(t, true, false)
+	args, dir, marker, calls := addFailureFixture(t, true, "")
 	err := cmdAdd(args)
 	if err == nil || !strings.Contains(err.Error(), "ADD failed") || !strings.Contains(err.Error(), "DEL failed") {
 		t.Fatalf("ADD/rollback errors not both preserved: %v", err)
@@ -268,24 +352,21 @@ echo called >> "$CALL_LOG"
 	}
 }
 
-func addFailureFixture(t *testing.T, failDel, invalidResult bool) (*skel.CmdArgs, string, string, string) {
+func addFailureFixture(t *testing.T, failDel bool, addResult string) (*skel.CmdArgs, string, string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("CNI_PATH", dir)
 	marker, calls := filepath.Join(dir, "allocated"), filepath.Join(dir, "calls")
 	t.Setenv("ALLOC_MARKER", marker)
 	t.Setenv("CALL_LOG", calls)
+	t.Setenv("ADD_RESULT", addResult)
 	del := `rm -f "$ALLOC_MARKER"`
 	if failDel {
 		del = `echo 'DEL failed' >&2; exit 1`
 	}
-	add := `echo 'ADD failed' >&2; exit 1`
-	if invalidResult {
-		add = `printf '{\n'`
-	}
 	script := `#!/bin/sh
 case "$CNI_COMMAND" in
-  ADD) echo ADD >> "$CALL_LOG"; touch "$ALLOC_MARKER"; ` + add + `;;
+  ADD) echo ADD >> "$CALL_LOG"; touch "$ALLOC_MARKER"; if [ -n "$ADD_RESULT" ]; then printf '%s\n' "$ADD_RESULT"; else echo 'ADD failed' >&2; exit 1; fi;;
   DEL) echo DEL >> "$CALL_LOG"; ` + del + `;;
   *) exit 2;;
 esac
