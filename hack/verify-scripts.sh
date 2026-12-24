@@ -27,12 +27,23 @@ assert sorted(node['role'] for node in kind['nodes']) == ['control-plane', 'work
 
 for path in Path('test').rglob('*.py'):
     compile(path.read_text(), str(path), 'exec')  # no __pycache__
-for directory, kind in [('test/e2e/manifests', 'Pod'), ('examples/network-policy', 'NetworkPolicy')]:
+for directory, expected_kind in [('test/e2e/manifests', 'Pod')]:
     files = sorted(Path(directory).glob('*.yaml'))
     assert files, directory
     for path in files:
         docs = list(yaml.safe_load_all(path.read_text()))
-        assert docs and all(isinstance(doc, dict) and doc.get('kind') == kind and
+        assert docs and all(isinstance(doc, dict) and doc.get('kind') == expected_kind and
                             doc.get('metadata', {}).get('name') and 'spec' in doc for doc in docs), path
+
+policy_dir = Path('examples/network-policy')
+workloads = policy_dir / 'workloads.yaml'
+files = sorted(policy_dir.glob('*.yaml'))
+assert workloads.is_file()
+assert files, policy_dir
+for path in files:
+    expected_kind = 'Pod' if path == workloads else 'NetworkPolicy'
+    docs = list(yaml.safe_load_all(path.read_text()))
+    assert docs and all(isinstance(doc, dict) and doc.get('kind') == expected_kind and
+                        doc.get('metadata', {}).get('name') and 'spec' in doc for doc in docs), path
 PY
 printf '通过：Shell、Python、JSON 和 YAML 检查\n'
