@@ -12,26 +12,46 @@ import (
 
 func TestDelegateIPAM(t *testing.T) {
 	conf, err := loadNetConf([]byte(`{"name":"xnet-net","type":"xnet","cniVersion":"1.0.0",
-		"delegate":{"type":"macvlan","mode":"bridge","master":"wrong","ipam":{"type":"other"},"mtu":1400}}`))
+		"delegate":{"type":"macvlan","mode":"bridge","master":"wrong","ipam":{"type":"other"},"mtu":1400,"xnetPolicyDir":"fake","xnetPolicyRecord":"fake","prevResult":{"bad":true}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	network := subnet.Config{
 		PodCIDR: "172.24.0.0/21", NodeCIDR: "172.24.1.0/24", ServiceCIDR: "172.23.0.0/24", MasterInterface: "eth0",
 	}
-	if err := genDelegateInfo(conf, &network); err != nil {
+	data, err := buildDelegateConfig(conf, &network, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delegate map[string]interface{}
+	if err := json.Unmarshal(data, &delegate); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]interface{}{
 		"type": "ipvlan", "mode": "l3s", "master": "eth0", "name": "xnet-net", "cniVersion": "1.0.0", "mtu": float64(1400),
 	} {
-		if got := conf.Delegate[key]; got != want {
+		if got := delegate[key]; got != want {
 			t.Fatalf("delegate %s = %v, want %v", key, got, want)
 		}
 	}
-	data, err := json.Marshal(conf.Delegate)
+	for _, key := range []string{"xnetPolicyDir", "xnetPolicyRecord", "prevResult"} {
+		if _, ok := delegate[key]; ok {
+			t.Fatalf("untrusted %s was retained", key)
+		}
+	}
+	if conf.Delegate["type"] != "macvlan" || conf.Delegate["master"] != "wrong" {
+		t.Fatalf("buildDelegateConfig mutated input: %#v", conf.Delegate)
+	}
+	policyData, err := buildDelegateConfig(conf, &network, "/trusted/policy", "trusted-record")
 	if err != nil {
 		t.Fatal(err)
+	}
+	var policyDelegate map[string]interface{}
+	if err := json.Unmarshal(policyData, &policyDelegate); err != nil {
+		t.Fatal(err)
+	}
+	if policyDelegate["xnetPolicyDir"] != "/trusted/policy" || policyDelegate["xnetPolicyRecord"] != "trusted-record" {
+		t.Fatalf("trusted policy metadata missing: %#v", policyDelegate)
 	}
 	ipam, _, err := allocator.LoadIPAMConfig(data, "")
 	if err != nil {

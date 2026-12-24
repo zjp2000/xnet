@@ -176,6 +176,26 @@ func Register(ctx context.Context, dir, record string, e Endpoint) error {
 	}
 }
 
+// ReadRecord reads one registration only after verifying that its basename belongs to the container ID.
+func ReadRecord(dir, containerID, name string) (Endpoint, error) {
+	if utils.ValidateContainerID(containerID) != nil || parseRecordID(name) != recordID(containerID) {
+		return Endpoint{}, fmt.Errorf("invalid NetworkPolicy record name %q", name)
+	}
+	path := filepath.Join(dir, name+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("read endpoint record %s: %w", name, err)
+	}
+	var e Endpoint
+	if err := json.Unmarshal(data, &e); err != nil {
+		return Endpoint{}, fmt.Errorf("parse endpoint record %s: %w", name, err)
+	}
+	if !e.valid() || e.Ticket == "" || !validPodName(e.Namespace, e.Name) || name != recordName(e.Namespace, e.Name, recordID(containerID)) {
+		return Endpoint{}, fmt.Errorf("invalid endpoint record %s", name)
+	}
+	return e, nil
+}
+
 func Forget(dir, containerID, name string) error {
 	if utils.ValidateContainerID(containerID) != nil || parseRecordID(name) != recordID(containerID) {
 		return fmt.Errorf("invalid NetworkPolicy record name %q", name)

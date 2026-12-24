@@ -17,6 +17,11 @@ for node in a b; do
     ip netns exec "${!node}" nft list table inet xnet_policy >/dev/null
 done
 add_baseline_pods
+cp -- "$work/cache/$pa" "$work/policy-check-cache.before"
+cni CHECK a "$pa"
+cmp -s "$work/policy-check-cache.before" "$work/cache/$pa" || fail '策略 CHECK 修改了 Delegate Cache'
+cni CHECK a "$pa2"
+cni CHECK b "$pb"
 listen_tcp "$pa"
 listen_tcp "$pa2"
 listen_tcp "$pb"

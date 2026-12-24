@@ -17,11 +17,30 @@ require_cni() {
 cni() {
     local command=$1 node=$2 pod=$3 identity=${4:-$3} uid=${5:-uid-${4:-$3}} requested_ip=${6:-}
     local container=${7:-$pod} args="IgnoreUnknown=1;K8S_POD_NAMESPACE=lab;K8S_POD_NAME=$identity;K8S_POD_UID=$uid"
+    local config output result_file prev rc
     if [[ -n $requested_ip ]]; then args+=";IP=$requested_ip"; fi
-    jq -n --arg name "$name" --arg file "$work/$node.json" --arg dir "$work/cache" \
-        '{cniVersion:"1.0.0",name:$name,type:"xnet",subnetFile:$file,dataDir:$dir}' |
+    config=$(jq -n --arg name "$name" --arg file "$work/$node.json" --arg dir "$work/cache" \
+        '{cniVersion:"1.0.0",name:$name,type:"xnet",subnetFile:$file,dataDir:$dir}')
+    if [[ $command == CHECK ]]; then
+        result_file=$work/add-results/$node/$container.json
+        [[ -s $result_file ]] || fail "CHECK 缺少容器 $container 的 ADD Result"
+        prev=$(jq -c . "$result_file")
+        config=$(jq --argjson result "$prev" '. + {prevResult:$result}' <<<"$config")
+    fi
+    if output=$(jq -n --argjson conf "$config" '$conf' |
         timeout 25 ip netns exec "${!node}" env CNI_COMMAND="$command" CNI_CONTAINERID="$container" CNI_ARGS="$args" \
-            CNI_NETNS="/var/run/netns/$pod" CNI_IFNAME=eth0 "$bin_dir/xnet" | tee -a "$work/cni.log"
+            CNI_NETNS="/var/run/netns/$pod" CNI_IFNAME=eth0 "$bin_dir/xnet" | tee -a "$work/cni.log"); then
+        if [[ $command == ADD ]]; then
+            result_file=$work/add-results/$node/$container.json
+            mkdir -p "$(dirname "$result_file")"
+            printf '%s\n' "$output" >"$result_file"
+        fi
+        [[ -z $output ]] || printf '%s\n' "$output"
+    else
+        rc=$?
+        [[ -z $output ]] || printf '%s\n' "$output"
+        return "$rc"
+    fi
 }
 
 assert_pod() {

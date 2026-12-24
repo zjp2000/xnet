@@ -48,6 +48,35 @@ func TestRecordNameRejectsInvalidIdentity(t *testing.T) {
 	}
 }
 
+func TestReadRecordValidatesContainerOwnership(t *testing.T) {
+	dir := t.TempDir()
+	const containerID = "sandbox"
+	ep := Endpoint{Namespace: "demo", Name: "web", UID: "uid", NetNS: "/netns/test", IfName: "eth0",
+		IP: netip.MustParseAddr("10.0.0.2"), Ticket: "ticket"}
+	record := mustRecordName(t, containerID, ep)
+	data, err := json.Marshal(ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, record+".json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadRecord(dir, containerID, record)
+	if err != nil || got.UID != ep.UID || got.IP != ep.IP {
+		t.Fatalf("ReadRecord = %+v, %v", got, err)
+	}
+	if _, err := ReadRecord(dir, "another-container", record); err == nil {
+		t.Fatal("record ownership mismatch accepted")
+	}
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRecord(dir, containerID, record); err == nil {
+		t.Fatal("corrupt record accepted")
+	}
+}
+
 func TestReadAndForgetCurrentRecords(t *testing.T) {
 	dir := t.TempDir()
 	ep := Endpoint{Namespace: "demo", Name: "web", UID: "uid", NetNS: "/netns/test", IfName: "eth0",

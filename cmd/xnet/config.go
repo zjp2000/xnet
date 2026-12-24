@@ -9,15 +9,6 @@ import (
 	"github.com/zjp2000/xnet/internal/subnet"
 )
 
-/*
-NetConf 文件格式
-{
-	"cniVersion": "1.0.0",
-	"name": "xnet-net",
-	"type": "xnet"
-}
-*/
-
 const defaultDataDir = "/var/lib/cni/xnet"
 
 type NetConf struct {
@@ -28,20 +19,13 @@ type NetConf struct {
 	DataDir    string                 `json:"dataDir"`
 }
 
-// 加载cni配置
-func loadNetConf(bytes []byte) (*NetConf, error) {
-	n := &NetConf{
-		SubnetFile: subnet.DefaultFile,
-		DataDir:    defaultDataDir,
+func loadNetConf(data []byte) (*NetConf, error) {
+	n := &NetConf{SubnetFile: subnet.DefaultFile, DataDir: defaultDataDir}
+	if err := json.Unmarshal(data, n); err != nil {
+		return nil, fmt.Errorf("parse CNI configuration: %w", err)
 	}
-	if err := json.Unmarshal(bytes, n); err != nil {
-		return nil, fmt.Errorf("failed to load netconf: %v", err)
-	}
-
 	if n.Delegate == nil {
 		n.Delegate = make(map[string]interface{})
 	}
-
-	n.Delegate["cniVersion"] = n.CNIVersion
 	return n, nil
 }

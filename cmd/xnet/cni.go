@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -19,23 +18,20 @@ import (
 )
 
 func cmdAdd(args *skel.CmdArgs) (err error) {
-	// 运行时从标准输入提供 CNI 配置；节点网段和父接口由 xnetd 另行发布。
 	n, err := loadNetConf(args.StdinData)
 	if err != nil {
 		return err
 	}
+	if _, stateErr := loadState(args.ContainerID, n.DataDir); stateErr == nil {
+		return fmt.Errorf("CNI state already exists for container %s; complete the previous DEL before ADD", args.ContainerID)
+	} else if !errors.Is(stateErr, os.ErrNotExist) {
+		return fmt.Errorf("check existing CNI state: %w", stateErr)
+	}
 
 	conf, err := subnet.ReadConf(n.SubnetFile)
 	if err != nil {
-		return err
+		return fmt.Errorf("read subnet configuration: %w", err)
 	}
-
-	if err := genDelegateInfo(n, conf); err != nil {
-		return fmt.Errorf("failed to generate delegate info: %w", err)
-	}
-
-	delete(n.Delegate, "xnetPolicyDir")
-	delete(n.Delegate, "xnetPolicyRecord")
 	var ep endpoint.Endpoint
 	var record string
 	if conf.PolicyDir != "" {
@@ -45,119 +41,109 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		}
 		record, err = endpoint.RecordName(args.ContainerID, ep)
 		if err != nil {
-			return err
+			return fmt.Errorf("build policy endpoint record: %w", err)
 		}
-		n.Delegate["xnetPolicyDir"] = conf.PolicyDir
-		n.Delegate["xnetPolicyRecord"] = record
 	}
-	// 先写缓存再创建网络，避免在缓存写入失败后留下无法按原配置清理的资源。
-	buf, _ := json.Marshal(n.Delegate)
-	path, err := saveContNetConf(args.ContainerID, n.DataDir, buf)
+	delegateBytes, err := buildDelegateConfig(n, conf, conf.PolicyDir, record)
 	if err != nil {
 		return err
 	}
-
-	result, err := invoke.DelegateAdd(context.TODO(), n.Delegate["type"].(string), buf, nil)
+	state, err := parseState(statePath(args.ContainerID, n.DataDir), delegateBytes)
 	if err != nil {
-		_ = os.Remove(path)
-		return err
+		return fmt.Errorf("build CNI state: %w", err)
 	}
-
-	// 委托 ADD 已成功，后续配置失败时回收接口和 IPAM；DEL 失败则保留缓存供重试。
+	if err := saveState(state); err != nil {
+		return fmt.Errorf("save CNI state: %w", err)
+	}
 	defer func() {
 		if err != nil {
-			if conf.PolicyDir != "" {
-				if forgetErr := endpoint.Forget(conf.PolicyDir, args.ContainerID, record); forgetErr != nil {
-					err = errors.Join(err, forgetErr)
-					return
-				}
+			if cleanupErr := teardown(args, state); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("rollback ADD: %w", cleanupErr))
 			}
-			delErr := invoke.DelegateDel(context.TODO(), n.Delegate["type"].(string), buf, nil)
-			if delErr == nil {
-				delErr = os.Remove(path)
-			}
-			err = errors.Join(err, delErr)
 		}
 	}()
-	result, err = configurePodDefaultRoute(args, result)
+
+	delegated, err := invoke.DelegateAdd(context.Background(), state.pluginType, state.raw, nil)
 	if err != nil {
+		return fmt.Errorf("delegate ADD: %w", err)
+	}
+	result, err := current.NewResultFromResult(delegated)
+	if err != nil {
+		return fmt.Errorf("parse delegate ADD result: %w", err)
+	}
+	if err := validateAddResult(result); err != nil {
+		return fmt.Errorf("validate delegate ADD result: %w", err)
+	}
+	if err := configurePodDefaultRoute(args, result); err != nil {
 		return err
 	}
-	if conf.PolicyDir != "" {
-		if err := registerPolicyEndpoint(conf.PolicyDir, record, ep, result); err != nil {
-			return err
+	if state.policyDir != "" {
+		if err := registerPolicyEndpoint(state.policyDir, state.policyRecord, ep, result); err != nil {
+			return fmt.Errorf("register policy endpoint: %w", err)
 		}
 	}
-	return types.PrintResult(result, n.CNIVersion)
+	if err := types.PrintResult(result, n.CNIVersion); err != nil {
+		return fmt.Errorf("print CNI ADD result: %w", err)
+	}
+	return nil
 }
 
-func cmdDel(args *skel.CmdArgs) (err error) {
+func validateAddResult(result *current.Result) error {
+	if result == nil || len(result.IPs) == 0 {
+		return errors.New("delegate returned no IP configuration")
+	}
+	for i, ipc := range result.IPs {
+		if ipc == nil || ipc.Address.IP.To4() == nil {
+			return fmt.Errorf("delegate returned invalid IPv4 configuration at index %d", i)
+		}
+		if ones, bits := ipc.Address.Mask.Size(); bits != 32 || ones < 0 {
+			return fmt.Errorf("delegate returned invalid IPv4 prefix at index %d", i)
+		}
+	}
+	return nil
+}
+
+func cmdDel(args *skel.CmdArgs) error {
 	n, err := loadNetConf(args.StdinData)
 	if err != nil {
 		return err
 	}
-
-	// 使用 ADD 时的委托配置，不依赖可能已变更或被撤下的节点子网文件。
-	cleanup, netConfBytes, err := consumeContNetConf(args.ContainerID, n.DataDir)
+	state, err := loadState(args.ContainerID, n.DataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// 缓存已不存在时，允许重复调用 DEL。
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
+	return teardown(args, state)
+}
 
-	defer func() {
-		cleanup(err)
-	}()
-
-	var ncToDel struct {
-		types.NetConf
-		PolicyDir    string `json:"xnetPolicyDir"`
-		PolicyRecord string `json:"xnetPolicyRecord"`
-	}
-	if err = json.Unmarshal(netConfBytes, &ncToDel); err != nil {
-		return fmt.Errorf("failed to parse netconf: %v", err)
-	}
-	if ncToDel.PolicyDir != "" {
-		if err := endpoint.Forget(ncToDel.PolicyDir, args.ContainerID, ncToDel.PolicyRecord); err != nil {
-			return err
+func teardown(args *skel.CmdArgs, state *networkState) error {
+	if state.policyDir != "" {
+		if err := endpoint.Forget(state.policyDir, args.ContainerID, state.policyRecord); err != nil {
+			return fmt.Errorf("forget policy endpoint %s: %w", state.policyRecord, err)
 		}
 	}
-	return invoke.DelegateDel(context.TODO(), ncToDel.Type, netConfBytes, nil)
+	if err := invoke.DelegateDel(context.Background(), state.pluginType, state.raw, nil); err != nil {
+		return fmt.Errorf("delegate DEL (network release): %w", err)
+	}
+	if err := removeState(state); err != nil {
+		return fmt.Errorf("network released but CNI cache removal failed: %w", err)
+	}
+	return nil
 }
 
 func policyEndpoint(args *skel.CmdArgs) (endpoint.Endpoint, error) {
-	meta := struct {
-		types.CommonArgs
-		K8S_POD_NAMESPACE types.UnmarshallableString
-		K8S_POD_NAME      types.UnmarshallableString
-		K8S_POD_UID       types.UnmarshallableString
-	}{CommonArgs: types.CommonArgs{IgnoreUnknown: true}}
-	if err := types.LoadArgs(args.Args, &meta); err != nil {
-		return endpoint.Endpoint{}, fmt.Errorf("read Kubernetes CNI args: %w", err)
-	}
-	return endpoint.Endpoint{
-		Namespace: string(meta.K8S_POD_NAMESPACE), Name: string(meta.K8S_POD_NAME), UID: string(meta.K8S_POD_UID),
-		NetNS: args.Netns, IfName: args.IfName,
-	}, nil
+	ep, _, err := requestedPolicyEndpoint(args)
+	return ep, err
 }
 
-func registerPolicyEndpoint(dir, record string, ep endpoint.Endpoint, result types.Result) error {
-	res, err := current.NewResultFromResult(result)
-	if err != nil {
-		return err
+func registerPolicyEndpoint(dir, record string, ep endpoint.Endpoint, result *current.Result) error {
+	if result == nil || len(result.IPs) != 1 || result.IPs[0] == nil || result.IPs[0].Address.IP.To4() == nil {
+		return errors.New("NetworkPolicy requires exactly one IPv4 address")
 	}
-	if len(res.IPs) != 1 || res.IPs[0].Address.IP.To4() == nil {
-		return fmt.Errorf("NetworkPolicy requires exactly one IPv4 address")
-	}
-	ep.IP, _ = netip.AddrFromSlice(res.IPs[0].Address.IP.To4())
+	ep.IP, _ = netip.AddrFromSlice(result.IPs[0].Address.IP.To4())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return endpoint.Register(ctx, dir, record, ep)
-}
-
-func cmdCheck(args *skel.CmdArgs) error {
-	// shortcut: CHECK 目前不检查网络状态；生产使用前需实现对委托插件状态的校验。
-	return nil
 }

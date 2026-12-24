@@ -10,6 +10,19 @@ setup_datapath
 route_present "$a" 172.24.1.0/24 192.0.2.102
 route_present "$b" 172.24.0.0/24 192.0.2.101
 add_baseline_pods
+cp -- "$work/cache/$pa" "$work/check-cache.before"
+cni CHECK a "$pa"
+cmp -s "$work/check-cache.before" "$work/cache/$pa" || fail '成功 CHECK 修改了 Delegate Cache'
+[[ -s /var/lib/cni/networks/$name/172.24.0.2 ]] || fail 'CHECK 释放了 host-local 租约'
+ip -n "$pa" route del default dev eth0
+if cni CHECK a "$pa" >"$work/check-drift.log" 2>&1; then
+    fail '删除直连默认路由后 CHECK 应失败'
+fi
+grep -F 'Expected Route' "$work/check-drift.log" >/dev/null || fail 'CHECK 未报告默认路由缺失'
+[[ -z $(ip -n "$pa" -4 route show default) ]] || fail 'CHECK 修复了被删除的默认路由'
+cmp -s "$work/check-cache.before" "$work/cache/$pa" || fail '失败 CHECK 修改了 Delegate Cache'
+[[ -s /var/lib/cni/networks/$name/172.24.0.2 ]] || fail '失败 CHECK 释放了 host-local 租约'
+ip -n "$pa" route add default dev eth0 scope link
 cni CHECK a "$pa"
 
 check_ping "$a" 172.24.0.2
@@ -111,5 +124,34 @@ done
 
 remove_baseline_pods
 assert_rollback
+output_pod=$name-output
+new_ns "$output_pod"
+output_plugins=$work/output-plugins
+mkdir -p "$output_plugins"
+real_ipvlan='' real_host_local=''
+IFS=: read -ra plugin_dirs <<<"$CNI_PATH"
+for plugin_dir in "${plugin_dirs[@]}"; do
+    [[ -x $plugin_dir/ipvlan && -z $real_ipvlan ]] && real_ipvlan=$plugin_dir/ipvlan
+    [[ -x $plugin_dir/host-local && -z $real_host_local ]] && real_host_local=$plugin_dir/host-local
+done
+[[ -n $real_ipvlan && -n $real_host_local ]] || fail '输出故障测试找不到标准 CNI 插件'
+ln -s "$real_host_local" "$output_plugins/host-local"
+cat >"$output_plugins/ipvlan" <<'SH'
+#!/bin/sh
+printf '%s\n' "$CNI_COMMAND" >>"$PLUGIN_LOG"
+exec "$REAL_IPVLAN"
+SH
+chmod 0755 "$output_plugins/ipvlan"
+if jq -n --arg name "$name" --arg file "$work/a.json" --arg dir "$work/cache" \
+    '{cniVersion:"1.0.0",name:$name,type:"xnet",subnetFile:$file,dataDir:$dir}' |
+    timeout 25 ip netns exec "$a" env CNI_PATH="$output_plugins" REAL_IPVLAN="$real_ipvlan" PLUGIN_LOG="$work/output-plugin.log" \
+        CNI_COMMAND=ADD CNI_CONTAINERID="$output_pod" CNI_ARGS=IgnoreUnknown=1 \
+        CNI_NETNS="/var/run/netns/$output_pod" CNI_IFNAME=eth0 "$bin_dir/xnet" >/dev/full 2>"$work/output-failure.log"; then
+    fail 'CNI 输出失败时 ADD 应回滚'
+fi
+[[ $(<"$work/output-plugin.log") == $'ADD\nDEL' ]] || fail '输出失败未调用 Delegate ADD/DEL 各一次'
+grep -F 'Error writing error JSON to stdout' "$work/output-failure.log" >/dev/null || fail '未触发 CNI stdout 写入失败'
+assert_pod_removed "$output_pod"
+assert_ipam_released ""
 stop_agents_and_cleanup_routes
 printf '通过：IPvLAN L3S、Host-GW、SNAT、异常恢复及 CNI 生命周期\n'

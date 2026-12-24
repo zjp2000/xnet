@@ -11,26 +11,42 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-func configurePodDefaultRoute(args *skel.CmdArgs, result types.Result) (types.Result, error) {
-	res, err := current.NewResultFromResult(result)
-	if err != nil {
-		return nil, err
-	}
+func configurePodDefaultRoute(args *skel.CmdArgs, result *current.Result) error {
 	dst := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
-	err = ns.WithNetNSPath(args.Netns, func(_ ns.NetNS) error {
+	err := ns.WithNetNSPath(args.Netns, func(_ ns.NetNS) error {
 		link, err := netlink.LinkByName(args.IfName)
 		if err != nil {
-			return err
+			return fmt.Errorf("find interface %s: %w", args.IfName, err)
 		}
 		return netlink.RouteAdd(&netlink.Route{Dst: &dst, LinkIndex: link.Attrs().Index, Scope: netlink.SCOPE_LINK})
 	})
 	if err != nil {
-		return nil, fmt.Errorf("configure Pod default route: %w", err)
+		return fmt.Errorf("configure Pod default route: %w", err)
 	}
-	for _, ipc := range res.IPs {
+	setPodDefaultRoute(result)
+	return nil
+}
+
+func setPodDefaultRoute(result *current.Result) {
+	for _, ipc := range result.IPs {
 		ipc.Gateway = nil
 	}
+	dst := net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}
 	scope := int(netlink.SCOPE_LINK)
-	res.Routes = append(res.Routes, &types.Route{Dst: dst, Scope: &scope})
-	return res, nil
+	routes := result.Routes[:0]
+	for _, route := range result.Routes {
+		if route != nil && isIPv4Default(&route.Dst) {
+			continue
+		}
+		routes = append(routes, route)
+	}
+	result.Routes = append(routes, &types.Route{Dst: dst, Scope: &scope})
+}
+
+func isIPv4Default(dst *net.IPNet) bool {
+	if dst == nil {
+		return true
+	}
+	prefix, bits := dst.Mask.Size()
+	return dst.IP.To4() != nil && bits == 32 && prefix == 0
 }

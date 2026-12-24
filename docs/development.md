@@ -117,9 +117,9 @@ flowchart LR
 | 套件 | 主要验证 |
 | --- | --- |
 | `agent` | 通过 Kubernetes API fixture 启停、显式父接口和 IPv4 默认路由发现、地址和 NAT、外部表/路由/设备保护、TERM 保留并接管、启动校验/冲突零写入、真实下一跳替换、幂等显式清理以及 NAT 原子性 |
-| `datapath` | IPvLAN L3S、Node 路由收敛和手动删路由后的周期修复；真实 TCP 验证直连、出站 SNAT、本地和远端 Service、LOCAL 源及 DNAT 到外部地址的排除条件；SIGKILL 路由保留和接管、CNI/IPAM 生命周期 |
+| `datapath` | IPvLAN L3S、有效 CNI CHECK 和删除/恢复 Pod 直连默认路由后的 CHECK 失败与恢复、Node 路由收敛和手动删路由后的周期修复；真实 TCP 验证直连、出站 SNAT、本地和远端 Service、LOCAL 源及 DNAT 到外部地址的排除条件；SIGKILL 路由保留和接管、CNI/IPAM 生命周期 |
 | `hooks` | Netfilter 挂点与绕过路径、TCP DNAT、Hairpin SNAT、nftables 命中计数 |
-| `policy` | 策略开启时的出口和回流 SNAT、双方向同/跨节点直连及本地/远端 Service 策略、verdict 替换与组回收、成员增量更新和漂移修复、源地址防伪与未批准 Endpoint、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
+| `policy` | 策略开启时的 CNI CHECK 与 Endpoint 登记校验、出口和回流 SNAT、双方向同/跨节点直连及本地/远端 Service 策略、verdict 替换与组回收、成员增量更新和漂移修复、源地址防伪与未批准 Endpoint、CNI ADD 后首条受控流量、Ready 写入失败重试、IP 复用与延迟 DEL、API 断线和 Agent 停机保护 |
 
 API fixture 提供 `kubeadm-config` 和基于独立临时 JSON 状态的 Kubernetes List/Watch；Agent 使用独立 kubeconfig 与 `NODE_NAME`，并设置 `XNET_INSTALL_CNI=false`。基础套件显式关闭策略。模拟 Service DNAT 只装在源节点 netns 的 `ip xnet_test_service` OUTPUT NAT 基链（`dstnat`，即 `-100`）；不使用真实 kube-proxy。失败时保存各测试 netns 的 `nft -a list ruleset`、地址、路由及日志。每组只清理自己的 PID、netns、临时目录和测试网络名对应的 IPAM；不要清空宿主机 ruleset、路由表或共享 CNI 目录。
 

@@ -113,6 +113,12 @@ sequenceDiagram
 
 DEL 不读当前 `subnet.json`，因此 Agent 不在线或配置已撤下时，仍能按 ADD 时的网段和委托参数清理。**先撤下 Endpoint，再归还 IP**；若记录名缺失、非法或文件删除失败，不猜测、不释放 IP，保留缓存供重试。有效记录已经不存在时，可重复清理。Pod netns 已消失时同样需要 DEL 释放 IPAM。
 
+## CNI CHECK 的边界
+
+CHECK 需要运行时提供成功 ADD 的 `prevResult`，并读取 ADD 缓存；它不读当前 subnet 文件、不改缓存、不修复网络，也不清理资源。XNet 把本次 `prevResult` 注入缓存委托配置并调用 `ipvlan CHECK`（由 ipvlan 检查 host-local 租约），然后检查目标 netns 中的 IPvLAN L3S、接口状态、预期 IPv4/掩码及主路由表直连默认路由。策略启用时只读取对应容器的 Endpoint 登记并核对地址、接口、netns inode 与可用的 Pod 身份，不以 `.ready` 证明当前 nftables 规则正确；规则漂移仍由 Agent 校准。
+
+CHECK 若提示缺少 `prevResult`，应检查运行时是否保留并传入 ADD Result。缓存读取或解析失败时先排查缓存与资源状态；不能直接删缓存代替正常 DEL。正常 DEL 的委托清理或缓存删除失败会明确报错并保留可重试状态。CNI 仍不实现 `GC` / `STATUS`，也不负责验证跨节点连通性。
+
 ## 状态的位置与所有权
 
 | 状态 | 位置 | 用途 |

@@ -72,6 +72,8 @@ Agent 定期审计（约 30 秒），比较无计数器的状态，必要时重�
 
 登记包含 Pod UID、IPv4、netns 路径、设备号与 inode、接口名和本次登记票据。CNI 原子发布登记；登记、注销与 ACK 写入互斥。Agent 写前后都核对登记，使用同一票据返回 `ok` 或拒绝原因，且不清理属于新票据的确认。相同 Pod 名的新 sandbox 具有独立记录；先注销本次 Endpoint 并删除确认文件，再委托回收 IP。netns 消失或被替换时，不再把它作为有效登记下发规则。
 
+CNI CHECK 只读取对应 ContainerID 的单条登记，核对记录归属、登记 IP、接口、netns device/inode，以及运行时提供时的 Pod namespace/name/UID。它不要求 `.ready` 存在，也不把 `.ready` 当作当前 nftables 规则正确的证明；规则漂移仍由 Agent 审计修复。CHECK 不遍历全目录，也不触碰 nftables。
+
 ## 首包隔离
 
 1. Agent 先同步策略缓存并安装宿主机基础规则，再发布带 `policyDir` 的子网配置。

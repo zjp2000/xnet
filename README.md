@@ -75,7 +75,8 @@ make deploy IMAGE=registry.example.com/xnet:dev K8S_CONTEXT=xnet-test MASTER_INT
 - 策略只覆盖经 XNet 管理的 IPv4 Pod 接口，不覆盖 `hostNetwork` 和额外网卡。本节点流量有 Kubernetes 节点例外，不能用作宿主机防火墙。
 - 出口 SNAT 仅覆盖从指定父接口出站的流量；本节点 PodCIDR 变化前应先排空节点。
 - 不提供 HostPort 端口映射；Kubernetes Service 仍由 kube-proxy 处理。
-- CNI `CHECK` 目前不校验网络状态，不实现 CNI 1.1 的 `GC` 和 `STATUS`。
+- CNI `CHECK` 需要运行时传入成功 ADD 的 `prevResult`，会校验委托插件、Pod IPvLAN/IPv4 地址和直连默认路由；策略开启时只核对该容器的 Endpoint 登记，不检查跨节点连通性或 nftables 规则。CHECK 不实现 CNI 1.1 的 `GC` 和 `STATUS`。
+- `DEL` 按 ADD 缓存中的原始委托配置清理，失败时保留缓存并可重试。若缓存损坏，应先检查日志并恢复/排查委托与 IPAM 状态；不要直接删除缓存来代替资源释放。
 
 ## 技术文档
 
