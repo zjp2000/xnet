@@ -83,17 +83,17 @@ func newController(node string, conf subnet.Config) (*controller, error) {
 }
 
 func (c *controller) reconcile(ctx context.Context, changed bool) error {
-	c.dirty = c.dirty || changed
+	needsSync := c.dirty || changed
+	c.dirty = true
 	records, err := c.readEndpointRecords()
 	if err != nil {
-		c.dirty = true
 		return err
 	}
 	auditDue := !time.Now().Before(c.nextAudit)
-	if !auditDue && !c.dirty && maps.Equal(c.records, records) {
+	if !needsSync && !auditDue && maps.Equal(c.records, records) {
+		c.dirty = false
 		return nil
 	}
-	c.dirty = true
 
 	active, err := openEndpoints(records, endpoint.Endpoint.OpenNS)
 	if err != nil {
@@ -171,6 +171,32 @@ func closeEndpoints(active []activeEndpoint) {
 	}
 }
 
+func endpointDecision(ep activeEndpoint, s *snapshot, compiled *compiledPolicy) (*podBinding, string, error) {
+	record := ep.record
+	if s.pods[record.IP].local {
+		if bound, ok := compiled.bindings[record.IP]; ok {
+			return &bound, "ok:" + record.Ticket, nil
+		}
+		return nil, "", fmt.Errorf("missing NetworkPolicy binding for approved endpoint %s/%s (%s)", record.Namespace, record.Name, record.IP)
+	}
+	if s.rejected[ep.path] {
+		return nil, "reject:" + record.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged", nil
+	}
+	return nil, "", nil
+}
+
+func acknowledgeEndpoints(active []activeEndpoint, acks []string) error {
+	for i, ep := range active {
+		if acks[i] == "" {
+			continue
+		}
+		if err := endpoint.Acknowledge(ep.path, ep.record, acks[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledPolicy, active []activeEndpoint, audit bool) error {
 	// Discard removed registrations even when a subsequent table fails to sync.
 	live := make(map[string]appliedTable, len(active))
@@ -185,23 +211,16 @@ func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledP
 	acks := make([]string, len(active))
 	var missingBinding error
 	for i, ep := range active {
-		record := ep.record
-		var binding *podBinding
-		if s.pods[record.IP].local {
-			if bound, ok := compiled.bindings[record.IP]; ok {
-				binding = &bound
-				acks[i] = "ok:" + record.Ticket
-			} else {
-				missingBinding = fmt.Errorf("missing NetworkPolicy binding for approved endpoint %s/%s (%s)", record.Namespace, record.Name, record.IP)
-			}
-		} else if s.rejected[ep.path] {
-			acks[i] = "reject:" + record.Ticket + "\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged"
+		binding, ack, err := endpointDecision(ep, s, compiled)
+		if err != nil {
+			missingBinding = err
 		}
+		acks[i] = ack
 		key := ep.cacheKey()
 		state := c.applied[key]
-		if err := state.sync(ctx, ep.netns, compiled.podRules(c.pool, record, binding), audit); err != nil {
+		if err := state.sync(ctx, ep.netns, compiled.podRules(c.pool, ep.record, binding), audit); err != nil {
 			delete(c.applied, key)
-			return errors.Join(missingBinding, fmt.Errorf("apply NetworkPolicy in %s/%s: %w", record.Namespace, record.Name, err))
+			return errors.Join(missingBinding, fmt.Errorf("apply NetworkPolicy in %s/%s: %w", ep.record.Namespace, ep.record.Name, err))
 		}
 		// Keep successful Pod state even if a later table fails to sync.
 		c.applied[key] = state
@@ -213,14 +232,6 @@ func (c *controller) apply(ctx context.Context, s *snapshot, compiled *compiledP
 		// Both tables now isolate the unbound IP; retry without confirming any registration.
 		return missingBinding
 	}
-
 	// CNI ADD can finish only after both Pod and host rules are installed.
-	for i, ep := range active {
-		if ack := acks[i]; ack != "" {
-			if err := endpoint.Acknowledge(ep.path, ep.record, ack); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return acknowledgeEndpoints(active, acks)
 }

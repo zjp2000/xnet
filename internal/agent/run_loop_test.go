@@ -40,7 +40,7 @@ func TestRunLoopRetriesRemoteRouteFailureWithoutNodeEvent(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	c.wake <- struct{}{}
-	go func() { done <- runLoopWithIntervals(ctx, c, n, nil, nil, time.Hour, 5*time.Millisecond) }()
+	go func() { done <- runLoopWithIntervals(ctx, c, n, nil, time.Hour, 5*time.Millisecond) }()
 	deadline := time.After(2 * time.Second)
 	for calls.Load() < 2 {
 		select {
@@ -72,7 +72,7 @@ func TestRunLoopPeriodicallyRechecksWithoutNodeEvent(t *testing.T) {
 		cancel()
 		return nil
 	})
-	if err := runLoopWithIntervals(ctx, c, n, nil, nil, 10*time.Millisecond, time.Hour); !errors.Is(err, context.Canceled) || !checked {
+	if err := runLoopWithIntervals(ctx, c, n, nil, 10*time.Millisecond, time.Hour); !errors.Is(err, context.Canceled) || !checked {
 		t.Fatalf("periodic sync=%t, err=%v", checked, err)
 	}
 }
@@ -92,7 +92,7 @@ func TestRunLoopWaitsForSuccessfulRouteRecheckBeforePolicyPublish(t *testing.T) 
 	ready := make(chan struct{})
 	close(ready)
 	done := make(chan error, 1)
-	go func() { done <- runLoopWithIntervals(ctx, c, n, ready, nil, time.Second, 5*time.Millisecond) }()
+	go func() { done <- runLoopWithIntervals(ctx, c, n, ready, time.Second, 5*time.Millisecond) }()
 	deadline := time.After(2 * time.Second)
 	for {
 		if _, err := os.Stat(path); err == nil {
@@ -129,7 +129,97 @@ func TestRunLoopLocalCIDRFailureIsFatal(t *testing.T) {
 		t.Fatal("route write after invalid local state")
 		return nil
 	}}
-	if err := runLoopWithIntervals(ctx, c, n, nil, nil, time.Millisecond, time.Millisecond); err == nil {
+	if err := runLoopWithIntervals(ctx, c, n, nil, time.Millisecond, time.Millisecond); err == nil {
 		t.Fatal("local CIDR change was ignored")
+	}
+}
+
+func TestRunLoopProcessesRoutesBeforePolicyReadyWithoutPublishing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "subnet.json")
+	n := &NodeNetwork{subnetFile: path, conf: subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", NodeCIDR: "172.24.0.0/24", MasterInterface: "eth0"}}
+	called := make(chan struct{}, 1)
+	c := runtimeController(t, n, func(subnet.Config, string, []datapath.HostGWPeer) error {
+		called <- struct{}{}
+		return nil
+	})
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	c.wake <- struct{}{}
+	go func() { done <- runLoopWithIntervals(ctx, c, n, ready, time.Hour, time.Hour) }()
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("route event was not processed before policy readiness")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("subnet published before policy readiness: %v", err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("run loop stop = %v", err)
+	}
+}
+
+func TestRunLoopPublishesOnlyOnceAfterReady(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "subnet.json")
+	n := &NodeNetwork{subnetFile: path, conf: subnet.Config{PodCIDR: "172.24.0.0/21", ServiceCIDR: "172.23.0.0/24", NodeCIDR: "172.24.0.0/24", MasterInterface: "eth0"}}
+	var calls atomic.Int32
+	c := runtimeController(t, n, func(subnet.Config, string, []datapath.HostGWPeer) error {
+		calls.Add(1)
+		return nil
+	})
+	ready := make(chan struct{})
+	close(ready)
+	done := make(chan error, 1)
+	go func() { done <- runLoopWithIntervals(ctx, c, n, ready, time.Hour, time.Hour) }()
+	deadline := time.After(time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("run loop exited before publish: %v", err)
+		case <-deadline:
+			t.Fatal("policy readiness did not publish subnet")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := os.WriteFile(path, []byte("marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	c.wake <- struct{}{}
+	deadline = time.After(time.Second)
+	for calls.Load() == before {
+		select {
+		case err := <-done:
+			t.Fatalf("run loop exited after wake: %v", err)
+		case <-deadline:
+			t.Fatal("wake did not trigger route reconciliation")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "marker" {
+		t.Fatalf("published subnet was rewritten: %q, %v", got, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("run loop stop = %v", err)
+	}
+}
+
+func TestRunLoopReturnsCancellationCause(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cause := errors.New("policy failed")
+	cancel(cause)
+	n := &NodeNetwork{subnetPublished: true}
+	c := runtimeController(t, n, func(subnet.Config, string, []datapath.HostGWPeer) error { return nil })
+	if err := runLoopWithIntervals(ctx, c, n, nil, time.Hour, time.Hour); !errors.Is(err, cause) {
+		t.Fatalf("run loop error = %v, want cause %v", err, cause)
 	}
 }

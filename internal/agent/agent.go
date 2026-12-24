@@ -22,7 +22,6 @@ func Run(parent context.Context, opts Options) (err error) {
 	network := NewNodeNetwork(opts.Config(), opts.SubnetFile, opts.InstallCNI)
 	var nodes *NodeController
 	var policyExited <-chan struct{}
-	var policyErr <-chan error
 	defer func() {
 		cancel(context.Canceled)
 		if nodes != nil && nodes.done != nil {
@@ -76,46 +75,45 @@ func Run(parent context.Context, opts Options) (err error) {
 	if opts.NetworkPolicy {
 		readyCh := make(chan struct{})
 		exited := make(chan struct{})
-		failure := make(chan error, 1)
 		conf := network.conf
 		go func() {
 			defer close(exited)
 			err := policy.Run(ctx, client, nodeName, conf, readyCh)
-			if err == nil && ctx.Err() == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
 				err = errors.New("NetworkPolicy controller stopped unexpectedly")
 			}
-			if err != nil && ctx.Err() == nil {
-				cancel(err)
-			}
-			failure <- err
+			cancel(err)
 		}()
-		ready, policyExited, policyErr = readyCh, exited, failure
+		ready, policyExited = readyCh, exited
 	}
 
 	if ready == nil {
 		if err := nodes.checkLocal(); err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
+		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 		if err := network.publishContext(ctx); err != nil {
 			return err
 		}
 	}
-	return runLoop(ctx, nodes, network, ready, policyErr)
+	return runLoop(ctx, nodes, network, ready)
 }
 
 func (n *NodeNetwork) publish() error { return n.publishContext(context.Background()) }
 
 func (n *NodeNetwork) publishContext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	if err := n.publishSubnet(); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	if err := n.publishCNIConfig(); err != nil {
@@ -125,41 +123,30 @@ func (n *NodeNetwork) publishContext(ctx context.Context) error {
 	return nil
 }
 
-func runLoop(ctx context.Context, nodes *NodeController, network *NodeNetwork, ready <-chan struct{}, policyErr <-chan error) error {
-	return runLoopWithIntervals(ctx, nodes, network, ready, policyErr, 30*time.Second, 5*time.Second)
+func runLoop(ctx context.Context, nodes *NodeController, network *NodeNetwork, ready <-chan struct{}) error {
+	return runLoopWithIntervals(ctx, nodes, network, ready, 30*time.Second, 5*time.Second)
 }
 
-func runLoopWithIntervals(ctx context.Context, nodes *NodeController, network *NodeNetwork, ready <-chan struct{}, policyErr <-chan error, period, retryDelay time.Duration) error {
+func runLoopWithIntervals(ctx context.Context, nodes *NodeController, network *NodeNetwork, ready <-chan struct{}, period, retryDelay time.Duration) error {
 	periodic := time.NewTicker(period)
 	defer periodic.Stop()
-	var retry *time.Timer
 	var retryC <-chan time.Time
-	defer func() {
-		if retry != nil {
-			retry.Stop()
-		}
-	}()
 	var lastRouteErr string
-	scheduleRetry := func() {
-		if retry == nil {
-			retry = time.NewTimer(retryDelay)
-			retryC = retry.C
-		}
-	}
-	stopRetry := func() {
-		if retry != nil {
-			if !retry.Stop() {
-				select {
-				case <-retry.C:
-				default:
-				}
-			}
-			retry = nil
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ready:
+			ready = nil
+		case <-nodes.wake:
+		case <-periodic.C:
+		case <-retryC:
 			retryC = nil
 		}
-	}
-	published := network.subnetPublished
-	reconcile := func() error {
+
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		if err := nodes.SyncRoutes(); err != nil {
 			if _, fatal := errors.AsType[localNodeStateError](err); fatal {
 				return err
@@ -168,47 +155,15 @@ func runLoopWithIntervals(ctx context.Context, nodes *NodeController, network *N
 				klog.ErrorS(err, "Host-gw route reconciliation failed")
 				lastRouteErr = err.Error()
 			}
-			scheduleRetry()
-			return nil
+			if retryC == nil {
+				retryC = time.After(retryDelay)
+			}
+			continue
 		}
 		lastRouteErr = ""
-		stopRetry()
-		if !published && ready == nil {
+		retryC = nil
+		if ready == nil && !network.subnetPublished {
 			if err := network.publishContext(ctx); err != nil {
-				return err
-			}
-			published = true
-		}
-		return nil
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
-			return ctx.Err()
-		case err := <-policyErr:
-			if err != nil && ctx.Err() == nil {
-				return err
-			}
-			policyErr = nil
-		case <-ready:
-			ready = nil
-			if err := reconcile(); err != nil {
-				return err
-			}
-		case <-nodes.wake:
-			if err := reconcile(); err != nil {
-				return err
-			}
-		case <-periodic.C:
-			if err := reconcile(); err != nil {
-				return err
-			}
-		case <-retryC:
-			retry, retryC = nil, nil
-			if err := reconcile(); err != nil {
 				return err
 			}
 		}

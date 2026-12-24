@@ -222,7 +222,7 @@ func TestNodeControllerStopsOnInvalidLocalState(t *testing.T) {
 			}
 			ready := make(chan struct{})
 			close(ready)
-			err := runLoopWithIntervals(t.Context(), c, c.network, ready, nil, time.Hour, time.Hour)
+			err := runLoopWithIntervals(t.Context(), c, c.network, ready, time.Hour, time.Hour)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("controller run = %v, want %q", err, tc.want)
 			}

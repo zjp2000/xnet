@@ -163,6 +163,9 @@ esac
 	if c.host.state.chains != nil {
 		t.Fatal("failed table remained trusted")
 	}
+	if !c.nextAudit.IsZero() {
+		t.Fatal("failed audit advanced the audit deadline")
+	}
 
 	// No new event is needed. Retry must read the cache again, not reuse the failed plan.
 	if err := policies.Delete(policy); err != nil {
@@ -551,6 +554,130 @@ esac
 	defer cancel()
 	if err := c.host.sync(expired, nil, compile(s).hostRules(testPool), false); err == nil || c.host.state.chains != nil {
 		t.Fatalf("timed out transaction was cached: %v", err)
+	}
+}
+
+func TestEndpointDecision(t *testing.T) {
+	approved := policyPod("lab", "web", "172.24.1.2", true, 80)
+	binding := podBinding{}
+	for _, tc := range []struct {
+		name     string
+		ep       activeEndpoint
+		s        *snapshot
+		compiled *compiledPolicy
+		wantBind bool
+		wantAck  string
+		wantErr  string
+	}{
+		{
+			name:     "approved",
+			ep:       activeEndpoint{path: "approved", record: endpoint.Endpoint{Namespace: "lab", Name: "web", IP: approved.ip, Ticket: "ticket"}},
+			s:        &snapshot{pods: map[netip.Addr]podIP{approved.ip: approved}},
+			compiled: &compiledPolicy{bindings: map[netip.Addr]podBinding{approved.ip: binding}},
+			wantBind: true,
+			wantAck:  "ok:ticket",
+		},
+		{
+			name:     "missing binding",
+			ep:       activeEndpoint{path: "missing", record: endpoint.Endpoint{Namespace: "lab", Name: "web", IP: approved.ip, Ticket: "ticket"}},
+			s:        &snapshot{pods: map[netip.Addr]podIP{approved.ip: approved}},
+			compiled: &compiledPolicy{bindings: map[netip.Addr]podBinding{}},
+			wantErr:  "missing NetworkPolicy binding for approved endpoint lab/web (172.24.1.2)",
+		},
+		{
+			name:     "rejected",
+			ep:       activeEndpoint{path: "rejected", record: endpoint.Endpoint{Namespace: "lab", Name: "web", IP: approved.ip, Ticket: "ticket"}},
+			s:        &snapshot{rejected: map[string]bool{"rejected": true}},
+			compiled: &compiledPolicy{bindings: map[netip.Addr]podBinding{}},
+			wantAck:  "reject:ticket\nNetworkPolicy requires all Pod containers to drop ALL capabilities and not be privileged",
+		},
+		{
+			name:     "pending",
+			ep:       activeEndpoint{path: "pending", record: endpoint.Endpoint{Namespace: "lab", Name: "web", IP: approved.ip, Ticket: "ticket"}},
+			s:        &snapshot{},
+			compiled: &compiledPolicy{bindings: map[netip.Addr]podBinding{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotBind, gotAck, err := endpointDecision(tc.ep, tc.s, tc.compiled)
+			if (gotBind != nil) != tc.wantBind || gotAck != tc.wantAck {
+				t.Fatalf("decision binding=%v ack=%q", gotBind, gotAck)
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("decision error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPendingEndpointDoesNotBlockApprovedAcknowledgement(t *testing.T) {
+	fakeNFT(t, `case "$1" in
+    -s) echo 'stateless table';;
+    -f) exit 0;;
+    *) exit 2;;
+esac
+`)
+	dir := t.TempDir()
+	approved := policyPod("lab", "web", "172.24.1.2", true, 80)
+	pending := policyPod("lab", "pending", "172.24.1.3", false, 80)
+	s := &snapshot{pods: map[netip.Addr]podIP{approved.ip: approved}}
+	compiled := compile(s)
+	active := make([]activeEndpoint, 0, 2)
+	for _, p := range []podIP{pending, approved} {
+		path := filepath.Join(dir, p.ip.String())
+		ep := endpointFor(p)
+		ep.Name = p.pod.Labels["role"]
+		ep.Ticket = p.pod.Labels["role"] + "-ticket"
+		writeRecord(t, path, ep)
+		active = append(active, activeEndpoint{path: path, record: ep, netns: testNetNS{}})
+	}
+	c := controller{pool: testPool, applied: make(map[string]appliedTable)}
+	if err := c.apply(t.Context(), s, compiled, active, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(active[0].path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending endpoint was acknowledged: %v", err)
+	}
+	ack, err := os.ReadFile(active[1].path + ".ready")
+	if err != nil || string(ack) != "ok:web-ticket" {
+		t.Fatalf("approved endpoint ACK = %q, %v", ack, err)
+	}
+}
+
+func TestMissingBindingBlocksAllAcknowledgements(t *testing.T) {
+	fakeNFT(t, `case "$1" in
+    -s) echo 'stateless table';;
+    -f) exit 0;;
+    *) exit 2;;
+esac
+`)
+	dir := t.TempDir()
+	a := policyPod("lab", "a", "172.24.1.2", true, 80)
+	b := policyPod("lab", "b", "172.24.1.3", true, 80)
+	s := &snapshot{pods: map[netip.Addr]podIP{a.ip: a, b.ip: b}}
+	compiled := compile(s)
+	delete(compiled.bindings, a.ip)
+	active := make([]activeEndpoint, 0, 2)
+	for _, p := range []podIP{a, b} {
+		path := filepath.Join(dir, p.ip.String())
+		ep := endpointFor(p)
+		ep.Name = p.pod.Labels["role"]
+		ep.Ticket = p.pod.Labels["role"] + "-ticket"
+		writeRecord(t, path, ep)
+		active = append(active, activeEndpoint{path: path, record: ep, netns: testNetNS{}})
+	}
+	c := controller{pool: testPool, applied: make(map[string]appliedTable)}
+	if err := c.apply(t.Context(), s, compiled, active, false); err == nil || !strings.Contains(err.Error(), "missing NetworkPolicy binding") {
+		t.Fatalf("apply error = %v", err)
+	}
+	for _, ep := range active {
+		if _, err := os.Stat(ep.path + ".ready"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ACK written despite missing binding for %s: %v", ep.path, err)
+		}
 	}
 }
 

@@ -369,6 +369,12 @@ func TestCNIPublicationAndCleanup(t *testing.T) {
 			if (err == nil) != success || (!success && !strings.Contains(err.Error(), tc.wantErr)) || published != success {
 				t.Fatalf("publish: published = %t, error = %v; want %q", published, err, tc.wantErr)
 			}
+			if tc.name == "config write failed" {
+				if !n.subnetPublished {
+					t.Fatal("subnet ownership was lost after conflist publication failed")
+				}
+				_ = statFile(t, n.subnetFile)
+			}
 			if success {
 				_ = statFile(t, n.subnetFile)
 			}
