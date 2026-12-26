@@ -52,6 +52,19 @@ make test-e2e SUITE=connectivity KEEP_CLUSTER=1
 | host-local | 每个节点独立分配地址 | Node 必须有互不重叠的 PodCIDR，变更前先排空 |
 | 双侧 nftables | 同时覆盖同节点直投和 Service 转换后的访问 | Agent 需要进入 Pod netns，工作负载须满足[安全要求](docs/network-policy.md#权限和安全要求) |
 
+## 数据面性能
+
+在本次同一台 PVE 主机上的三 VM Kubernetes 实验集群中（Kubernetes v1.35.10、Debian 12、Linux 6.1、每台 VM 4 vCPU / 8 GiB、MTU 1500），按 Pod IPv4 直连、无被选中策略测得：
+
+| CNI | 同节点 1 流 (Gbit/s) | 跨节点 1 流 (Gbit/s) | 同节点 8 流 (Gbit/s) | 跨节点 8 流 (Gbit/s) | 同节点 RTT (ms) | 跨节点 RTT (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| XNet | 23.098 | 20.147 | 61.289 | 17.514 | 0.028 | 0.229 |
+| Flannel host-gw | 23.489 | 19.375 | 61.197 | 17.000 | 0.027 | 0.248 |
+| Calico | 16.768 | 16.770 | 52.424 | 16.598 | 0.047 | 0.247 |
+| Cilium | 20.343 | 16.616 | 65.093 | 16.788 | 0.036 | 0.246 |
+
+TCP 和空闲 ICMP RTT 均报告五轮中位数；跨节点是同一物理主机上的跨 VM，不代表跨物理机结果。五轮范围重叠处不据此做确定性排名。见[完整测试配置、每轮数据和复现步骤](docs/benchmark.md)。
+
 ## 功能范围
 
 | 能力 | 当前支持 |
